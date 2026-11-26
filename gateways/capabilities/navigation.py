@@ -110,8 +110,12 @@ def cancel_navigation(platform, args):
 
 def navigation_state(platform, args):
     state = platform.geometry_state.snapshot()
+    navigation = None
+    if state is not None and state.navigation is not None:
+        navigation = asdict(state.navigation)
+        del navigation["planned_path"], navigation["local_path"]
     return {"running": platform.geometry_state.connected,
-        "navigation": None if state is None or state.navigation is None else asdict(state.navigation),
+        "navigation": navigation,
         "exploration": None if state is None or state.exploration is None else asdict(state.exploration)}
 
 

@@ -81,6 +81,7 @@ class NavigationStatus:
     target: Optional[Pose]
     no_feasible_path: bool
     planned_path: Tuple[Tuple[float, float, float], ...]
+    local_path: Tuple[Tuple[float, float, float], ...]
     exploration_child: bool
 
 
@@ -356,7 +357,7 @@ class GeometryStateView:
                 status = previous
             else:
                 status = NavigationStatus(goal_id, GoalStatus.REPLACED, "目标已不是当前目标",
-                                          0.0, None, False, (), False)
+                                          0.0, None, False, (), (), False)
             yield status
             if status.status.terminal:
                 return

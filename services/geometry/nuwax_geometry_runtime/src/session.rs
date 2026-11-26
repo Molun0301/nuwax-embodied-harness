@@ -1034,6 +1034,7 @@ impl Session {
                 old.status = GoalStatus::Replaced as i32;
                 old.message = "被新目标替换".into();
                 old.planned_path.clear();
+                old.local_path.clear();
             }
             self.state.previous_navigation = self.state.navigation.clone();
         }
@@ -1048,11 +1049,13 @@ impl Session {
                 current.status = GoalStatus::Failed as i32;
                 current.message = error.message().into();
                 current.planned_path.clear();
+                current.local_path.clear();
                 return Err(error);
             }
             current.status = status as i32;
             current.message = "导航已取消".into();
             current.planned_path.clear();
+            current.local_path.clear();
         }
         Ok(())
     }
@@ -1218,6 +1221,7 @@ impl Session {
             goal.status = GoalStatus::Failed as i32;
             goal.message = reason;
             goal.planned_path.clear();
+            goal.local_path.clear();
         }
     }
     async fn fail_exploration(&mut self, reason: String) {
@@ -1266,7 +1270,7 @@ impl Session {
         self.state.reason = reason;
     }
 }
-fn terminal(status: i32) -> bool {
+pub(crate) fn terminal(status: i32) -> bool {
     matches!(
         GoalStatus::try_from(status),
         Ok(GoalStatus::Succeeded

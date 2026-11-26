@@ -329,10 +329,11 @@ message NavigationStatus {
   // 规划中且当前找不到到达目标的完整可行路径（导航栈继续重试）。
   // 网关的区域目标任务据此判断“已在区域内即结束”（总体架构图 flow_nav N7）。
   bool no_feasible_path = 6;
-  repeated Vec3 planned_path = 7;     // 当前规划路径（地图坐标）；终态为空
+  repeated Vec3 planned_path = 7;     // 当前目标的全局路线（导航栈 /nav/path 最近一份，地图坐标）；终态为空
   // 本目标由探索派发（不是 SetGoal）。导航任务只看自己的 goal_id，网页据此区分显示。
   bool exploration_child = 8;
   bool input_unavailable = 9;         // Geometry 本地通道失败，探索反馈不计导航失败次数
+  repeated Vec3 local_path = 10;      // 局部规划预测（导航栈状态里的 local_path，地图坐标）；终态为空
 }
 
 // ============================================================================

@@ -410,9 +410,14 @@ async fn navigation_terminal_and_cancel_do_not_duplicate_previous_navigation() {
     session.state.navigation = Some(NavigationStatus {
         goal_id: "第二".into(),
         status: GoalStatus::WaitingInput as i32,
+        planned_path: vec![Vec3 { x: 1.0, y: 2.0, z: 3.0 }],
+        local_path: vec![Vec3 { x: 4.0, y: 5.0, z: 6.0 }],
         ..Default::default()
     });
     session.cancel("", GoalStatus::Cancelled).await.unwrap();
+    let current = session.state.navigation.as_ref().unwrap();
+    assert!(current.planned_path.is_empty());
+    assert!(current.local_path.is_empty());
     assert_eq!(
         session.state.previous_navigation.as_ref().unwrap().goal_id,
         "当前"
@@ -979,7 +984,11 @@ async fn replacement_sends_new_goal_without_cancel_and_accepts_its_execution() {
     session.nav = NavBridge::with_transport(nuwax_transport::LcmTransport::new(capture.clone()), tx).await.unwrap();
     capture.published.lock().unwrap().clear();
     session.state.navigation = Some(NavigationStatus {
-        goal_id: "旧目标".into(), status: GoalStatus::Executing as i32, ..Default::default()
+        goal_id: "旧目标".into(),
+        status: GoalStatus::Executing as i32,
+        planned_path: vec![Vec3 { x: 1.0, y: 2.0, z: 3.0 }],
+        local_path: vec![Vec3 { x: 4.0, y: 5.0, z: 6.0 }],
+        ..Default::default()
     });
     let new = session.goal(NavigationGoal {
         pose: Some(pose_from_isometry(nalgebra::Isometry3::translation(1., 0., 0.), "map", now_ns())),
@@ -989,6 +998,8 @@ async fn replacement_sends_new_goal_without_cancel_and_accepts_its_execution() {
     assert_eq!(previous.goal_id, "旧目标");
     assert_eq!(previous.status, GoalStatus::Replaced as i32);
     assert_eq!(previous.message, "被新目标替换");
+    assert!(previous.planned_path.is_empty());
+    assert!(previous.local_path.is_empty());
     session.nav.set_input_ready(Ok(()));
     capture.inject_status("", 17, schema::NAVIGATION_GOAL_STATUS_PLANNING);
     tokio::time::timeout(Duration::from_secs(1), async {

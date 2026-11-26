@@ -5,7 +5,7 @@ import { SceneGraphLayer } from './scene-graph3d.js';
 import { OrbitControls } from './OrbitControls.js';
 import { PointCloudProcessor } from './pointcloud-processing.js';
 import { IncrementalPointCloudConnection, mappingEpochFromMap } from './pointcloud-incremental.js';
-import { IncrementalPointCloudLayer } from './pointcloud-pages.js';
+import { IncrementalPointCloudLayer, HEIGHT_BAND_M } from './pointcloud-pages.js';
 import { DensePointCloudLayer } from './dense-pointcloud.js';
 
 const COLORS = {
@@ -66,13 +66,14 @@ function oklabToRgb([L, a, b]) {
     -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
     -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s].map(linearToSrgb);
 }
-// 高度色配置按暗色舞台取：地面暗、家具和墙亮，越高越亮（默认是低彩度青灰色系：地面冷灰、家具钢青、墙顶薄荷白）。
-// 浅色舞台上保持色相与彩度，把 OKLab 明度翻到深色一侧：L' = 1.03 − L。斜率为 −1，相邻两档的色差与暗色舞台相同，
-// 不压缩层次；地面变浅、家具和墙变深。默认色在浅色底上最低一档约 3.5:1，较高三档 9:1 以上。
+// 高度色配置按暗色舞台取，色带从地面起算：地面暗、越高越亮。默认是低彩度青灰色系：地面冷灰、家具高度青色、
+// 墙中段青灰、墙上段钢蓝、顶端浅蓝灰；彩度高低交替，亮色主题明度范围有限时相邻两档也能拉开。
+// 浅色舞台上保持色相与彩度，把 OKLab 明度翻到深色一侧：L' = 1.06 − L。斜率为 −1，相邻两档的色差与暗色舞台相同；
+// 1.06 让默认色在浅色底上最低一档约 3.4:1，最高两档（墙上段、天花板）仍是带色相的深蓝灰和深青，不成纯黑。
 function stageHeightColor(rgb) {
   if (!stageCss() || document.documentElement.dataset.theme === 'dark') return rgb;
   const [L, a, b] = rgbToOklab(rgb);
-  return oklabToRgb([1.03 - L, a, b]);
+  return oklabToRgb([1.06 - L, a, b]);
 }
 // 点的顶点颜色按线性值参与显示，配置里的颜色是网页常用的 sRGB 写法：原样交给顶点会显示得比写的浅一截
 // （深色背景上不明显，浅色背景上整片发白）。换成线性值后，显示出来就是配置的颜色。
@@ -92,7 +93,7 @@ const DEFAULT_POINTCLOUD3D_CONFIG = Object.freeze({
   spacingM: 0.1,
   size: 1.35,
   color: '#cbd5e1',
-  heightColors: Object.freeze(['#5e646b', '#729aa4', '#a0b8ba', '#c2dad7', '#f1f9f5']),
+  heightColors: Object.freeze(['#686b71', '#508f93', '#979e9f', '#9fbdd8', '#c9dfe7']),
   groundColor: '#38bdf8',
   structureColor: '#f8fafc',
   objectColor: '#fbbf24',
@@ -402,7 +403,7 @@ function navigationEventMatchesExploration(detail, identity) {
 
 class PointCloud3DViewer extends PointCloudProcessor {
   constructor() {
-    super({ stylePresets: POINT_STYLE_PRESETS, heightColorStops: HEIGHT_COLOR_STOPS, floorColors: FLOOR_COLORS });
+    super({ stylePresets: POINT_STYLE_PRESETS, heightColorStops: HEIGHT_COLOR_STOPS, heightBandM: HEIGHT_BAND_M, floorColors: FLOOR_COLORS });
     this._container = null;
     this._renderer = null;
     this._scene = null;
@@ -623,6 +624,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
   }
 
   _applyCloudPageState(state = null) {
+    this._syncDenseHeightBand();
     if (!this._incrementalActive || !this._incrementalCloud || this._pointStyle === 'full') return;
     const layer = this._incrementalCloud;
     this._displayedPointCount = layer.displayedPointCount;
@@ -1222,7 +1224,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
     }));
   }
 
-  _renderPointCloudPositions(positions, sourceMeasurement = null, floorContext = null, colors = null) {
+  _renderPointCloudPositions(positions, measurement, colors) {
     if (!this._scene) return;
     const previousBounds = this._pointCloudBounds;
     if (!positions.length) {
@@ -1241,16 +1243,11 @@ class PointCloud3DViewer extends PointCloudProcessor {
       this._requestRender();
       return;
     }
-    const measurement = sourceMeasurement || this._measurePointCloud(positions);
     const preset = POINT_STYLE_PRESETS[this._pointStyle] || POINT_STYLE_PRESETS[DEFAULT_POINT_STYLE];
     const geo = new THREE.BufferGeometry();
     geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
     // 颜色缓冲由预处理结果一次性交给几何；私有调用方不再复用或修改。
-    geo.setAttribute('color', new THREE.BufferAttribute(
-      colors || this._pointCloudColors(positions, measurement, floorContext),
-      3,
-      true,
-    ));
+    geo.setAttribute('color', new THREE.BufferAttribute(colors, 3, true));
     // 工作线程只传普通数值；图形资源及其拥有权留在主线程。
     const { center, radius } = measurement.bounds;
     const bounds = new THREE.Sphere(new THREE.Vector3(center.x, center.y, center.z), radius);
@@ -1377,7 +1374,8 @@ class PointCloud3DViewer extends PointCloudProcessor {
           result.measurement.bounds.center?.z, result.measurement.bounds.radius].every(Number.isFinite))) {
       throw new Error('点云工作线程返回的显示范围非法');
     }
-    const floor = result.floorContext;
+    // 单层等样式的楼层与高度色带的地面同样跟随机器人所在楼层。
+    const floor = result.floorContext || result.heightFloor;
     if (floor && this._selectFloorLevel(floor.levels, this._robotPose?.z) !== floor.floorZ) {
       // 计算期间机器人换层；不把旧层安装到当前视图，也不在主线程重扫点云。
       if (job.positions === this._allPositions) {
@@ -1395,7 +1393,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
     this._renderedCloudMapRevision = job.revision;
     this._renderedCloudSourceKey = this._cloudSourceKey;
     this._renderedPointCloudSourcePoints = job.positions.length / 3;
-    this._renderPointCloudPositions(result.positions, result.measurement, floor, result.colors);
+    this._renderPointCloudPositions(result.positions, result.measurement, result.colors);
     window.dispatchEvent(new CustomEvent('pointcloud3d:diagnostic', {
       detail: {
         pointcloudComputeMode: job.mode,
@@ -1404,6 +1402,16 @@ class PointCloud3DViewer extends PointCloudProcessor {
         pointcloudWorkerRoundTripMs: job.startedAt == null ? null : performance.now() - job.startedAt,
       },
     }));
+  }
+
+  // 完整点云与“高度”样式用同一条色带：当前楼层地面向上 HEIGHT_BAND_M 米。地面取分页点云层的检测结果，
+  // 旧全量点云取预处理缓存的楼层；还没有地面结果时保留原色带。
+  _syncDenseHeightBand() {
+    if (!this._denseCloud) return;
+    const floorZ = this._incrementalActive ? this._incrementalCloud.heightFloorZ : this._selectFloorLevel(this._floorLevelCache || []);
+    if (floorZ === null) return;
+    this._denseCloud.setHeightFloor(floorZ);
+    if (!this._incrementalActive) this._activeFloorZ = floorZ;
   }
 
   _rebuildPointCloud() {
@@ -1425,11 +1433,13 @@ class PointCloud3DViewer extends PointCloudProcessor {
       if (!this._denseCloud) {
         this._denseCloud = new DensePointCloudLayer({
           size: POINT_STYLE_PRESETS.full.size,
+          heightBandM: HEIGHT_BAND_M,
           onChange: state => this._applyDenseCloudState(state),
         });
         this._denseCloud.setHeightStops(HEIGHT_COLOR_STOPS);
         this._scene.add(this._denseCloud.group);
       }
+      this._syncDenseHeightBand();
       this._denseCloud.setDisplaySource(this._denseSourceSuspended ? null : this._pointCloudMapWatermark?.header || null);
       if (this._visible) this._denseCloud.start();
       return;
@@ -1441,7 +1451,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
       return;
     }
     const preset = POINT_STYLE_PRESETS[this._pointStyle] || POINT_STYLE_PRESETS[DEFAULT_POINT_STYLE];
-    const floorTarget = preset.floorFilter && this._floorLevelSource === src
+    const floorTarget = (preset.floorFilter || preset.colorMode === 'height') && this._floorLevelSource === src
       ? this._selectFloorLevel(this._floorLevelCache || []) : null;
     const contextKey = JSON.stringify([this._cloudSourceKey, this._pointStyle, this._lod, this._isLiveCloudMapSnapshot, floorTarget]);
     if (contextKey !== this._cloudContextKey) {
@@ -1813,7 +1823,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
     this._incrementalCloud?.setRobotPose(pose);
 
     const preset = POINT_STYLE_PRESETS[this._pointStyle] || POINT_STYLE_PRESETS[DEFAULT_POINT_STYLE];
-    if (preset.floorFilter && this._floorLevelSource === this._allPositions) {
+    if ((preset.floorFilter || preset.colorMode === 'height') && this._floorLevelSource === this._allPositions) {
       const nextFloorZ = this._selectFloorLevel(this._floorLevelCache || [], pose.z);
       if (Number.isFinite(nextFloorZ) && Math.abs(nextFloorZ - this._activeFloorZ) > 1e-6) {
         this._rebuildPointCloud();
@@ -1854,7 +1864,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
     if (this._robotMesh) this._robotMesh.visible = false;
     if (this._robotEnvelope) this._robotEnvelope.visible = false;
     const preset = POINT_STYLE_PRESETS[this._pointStyle] || POINT_STYLE_PRESETS[DEFAULT_POINT_STYLE];
-    if (preset.floorFilter && this._floorLevelSource === this._allPositions) {
+    if ((preset.floorFilter || preset.colorMode === 'height') && this._floorLevelSource === this._allPositions) {
       const nextFloorZ = this._selectFloorLevel(this._floorLevelCache || []);
       if (Number.isFinite(nextFloorZ) && Math.abs(nextFloorZ - this._activeFloorZ) > 1e-6) {
         this._rebuildPointCloud();
@@ -2728,7 +2738,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
       object: floorColor(POINTCLOUD3D_CONFIG.objectColor),
     };
     this._displayConfig = POINTCLOUD3D_CONFIG;
-    this._processingConfig = { stylePresets: POINT_STYLE_PRESETS, heightColorStops: HEIGHT_COLOR_STOPS, floorColors: FLOOR_COLORS };
+    this._processingConfig = { stylePresets: POINT_STYLE_PRESETS, heightColorStops: HEIGHT_COLOR_STOPS, heightBandM: HEIGHT_BAND_M, floorColors: FLOOR_COLORS };
     this._incrementalCloud?.configure(this._processingConfig);
     // 旧工作线程结果不能覆盖新样式，保留点云和相机，只重新计算显示数据。
     this._invalidatePointCloudWork();

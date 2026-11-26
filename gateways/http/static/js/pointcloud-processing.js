@@ -49,22 +49,15 @@ export class PointCloudProcessor {
     };
   }
 
-  _colorByHeight(positions, zMin, zMax, gradientScale = 1, blueBandHeightM = null) {
+  // 高度色带从当前楼层地面起算：地面为第一色，向上 heightBandM 米为最后一色（与分页点云层、完整点云相同）。
+  _colorByHeight(positions, floorZ) {
     const count = positions.length / 3;
     const colors = new Uint8Array(count * 3);
     if (count === 0) return colors;
-    const range = zMax - zMin || 1;
-    const scale = Number.isFinite(gradientScale) && gradientScale > 0 ? gradientScale : 1;
-    const gradientStart = Number.isFinite(blueBandHeightM) && blueBandHeightM >= 0
-      ? zMin + blueBandHeightM
-      : zMin + range * (0.5 - 0.5 / scale);
+    const band = this._processingConfig.heightBandM;
     for (let i = 0; i < count; i++) {
       if (!Number.isFinite(positions[i * 3 + 2])) continue;
-      const t = clamp(
-        (positions[i * 3 + 2] - gradientStart) * scale / range,
-        0,
-        1,
-      );
+      const t = clamp((positions[i * 3 + 2] - floorZ) / band, 0, 1);
       const scaled = t * (this._processingConfig.heightColorStops.length - 1);
       const lower = Math.min(Math.floor(scaled), this._processingConfig.heightColorStops.length - 2);
       const blend = scaled - lower;
@@ -211,17 +204,9 @@ export class PointCloudProcessor {
     );
   }
 
-  _pointCloudColors(positions, measurement, floorContext = null) {
+  _pointCloudColors(positions, floorContext = null, heightFloor = null) {
     const preset = this._processingConfig.stylePresets[this._pointStyle] || this._processingConfig.stylePresets[DEFAULT_POINT_STYLE];
-    if (preset.colorMode === 'height') {
-      return this._colorByHeight(
-        positions,
-        measurement.zMin,
-        measurement.zMax,
-        preset.heightGradientScale,
-        preset.blueBandHeightM,
-      );
-    }
+    if (preset.colorMode === 'height') return this._colorByHeight(positions, heightFloor.floorZ);
 
     const count = Math.floor(positions.length / 3);
     const colors = new Uint8Array(count * 3);
@@ -312,6 +297,9 @@ export class PointCloudProcessor {
     const floorContext = preset.floorFilter
       ? this._activeFloorContext(src, sourceMeasurement)
       : null;
+    // 高度色带的地面：与单层等样式相同的地面层检测，按机器人所在或其下方的楼层选取。
+    const levels = preset.colorMode === 'height' ? this._floorLevels(src, sourceMeasurement) : null;
+    const heightFloor = levels ? { floorZ: this._selectFloorLevel(levels), levels } : null;
     const visibleSource = floorContext
       ? this._filterPointCloudForFloor(src, floorContext, preset.floorFilter)
       : src;
@@ -320,13 +308,13 @@ export class PointCloudProcessor {
     this._activeFloorZ = floorContext?.floorZ ?? null;
     // 完整显示保留收到的每个点及原坐标，不应用显示间隔或细节级别抽样。
     if (preset.preserveSource) {
-      return this._preparedResult(visibleSource, measurement, floorContext);
+      return this._preparedResult(visibleSource, measurement, floorContext, heightFloor);
     }
     if (this._isLiveCloudMapSnapshot) {
       const positions = preset.liveSpacingM
         ? this._spatiallySamplePointCloud(visibleSource, preset.liveSpacingM, measurement)
         : visibleSource;
-      return this._preparedResult(positions, measurement, floorContext);
+      return this._preparedResult(positions, measurement, floorContext, heightFloor);
     }
     const totalPts = Math.floor(visibleSource.length / 3);
     const configuredStride = Math.max(1, Math.round((LOD_STRIDE[this._lod] || 1) * preset.sampleStride));
@@ -342,15 +330,16 @@ export class PointCloudProcessor {
       pos[i * 3 + 1] = visibleSource[j * 3 + 1];
       pos[i * 3 + 2] = visibleSource[j * 3 + 2];
     }
-    return this._preparedResult(pos, measurement, floorContext);
+    return this._preparedResult(pos, measurement, floorContext, heightFloor);
   }
 
-  _preparedResult(positions, measurement, floorContext) {
+  _preparedResult(positions, measurement, floorContext, heightFloor = null) {
     return {
       positions,
       measurement,
       floorContext,
-      colors: positions.length ? this._pointCloudColors(positions, measurement, floorContext) : new Uint8Array(0),
+      heightFloor,
+      colors: positions.length ? this._pointCloudColors(positions, floorContext, heightFloor) : new Uint8Array(0),
     };
   }
 }

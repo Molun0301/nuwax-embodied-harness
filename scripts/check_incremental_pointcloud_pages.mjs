@@ -11,7 +11,7 @@ const moduleSource = fs.readFileSync(path.join(staging, 'gateways/http/static/js
 const threeUrl = `data:text/javascript;base64,${fs.readFileSync(path.join(liveJs, 'three.module.min.js')).toString('base64')}`;
 const moduleText = moduleSource.replace("'./three.module.min.js'", JSON.stringify(threeUrl));
 const THREE = await import(threeUrl);
-const { IncrementalPointCloudLayer, POINT_CLOUD_PAGE_POINTS: PAGE, POINT_CLOUD_RENDER_POINTS: RENDER } = await import(`data:text/javascript;base64,${Buffer.from(moduleText).toString('base64')}`);
+const { IncrementalPointCloudLayer, POINT_CLOUD_PAGE_POINTS: PAGE, POINT_CLOUD_RENDER_POINTS: RENDER, HEIGHT_BAND_M } = await import(`data:text/javascript;base64,${Buffer.from(moduleText).toString('base64')}`);
 const processorText = fs.readFileSync(path.join(liveJs, 'pointcloud-processing.js'), 'utf8');
 const { PointCloudProcessor } = await import(`data:text/javascript;base64,${Buffer.from(processorText).toString('base64')}`);
 const config = {
@@ -24,6 +24,7 @@ const config = {
     full: { denseSource: true },
   },
   heightColorStops: [[56,189,248],[34,211,238],[74,222,128],[250,204,21],[251,113,133]],
+  heightBandM: HEIGHT_BAND_M,
   floorColors: { ground: [56,189,248], context: [203,213,225], structure: [248,250,252], object: [251,191,36] },
 };
 const freshConfig = () => structuredClone(config);
@@ -64,6 +65,8 @@ function equivalent(layer, points, style=layer.style, robotZ=undefined) {
   assert.deepEqual(JSON.parse(JSON.stringify(layer.measurement)),JSON.parse(JSON.stringify(expected.measurement)));
   if(layer.config.stylePresets[style].floorFilter) assert.deepEqual(orderedRows(displayed(layer),cpuShaderColors(layer)),orderedRows(expected.positions,expected.colors));
   else assert.deepEqual(source(layer),expected.positions);
+  // 高度色带：着色器从同一地面层起算，与预处理器一致。
+  if(expected.heightFloor) assert.deepEqual([layer.uniforms.pcZMin.value,layer.uniforms.pcZMax.value],[expected.heightFloor.floorZ,expected.heightFloor.floorZ+HEIGHT_BAND_M]);
 }
 let checks=0;
 function check(name,run) {run();checks++;console.log(`PASS ${name}`);}
@@ -83,7 +86,7 @@ check('persistent source pages copy and dirty only replaced page',()=>{
   assert.equal(layer.stats.lastApply.scannedCoordinates,PAGE*3);
   assert.equal(layer.stats.lastApply.gpuDirtyBytes,PAGE*12);
   assert.equal(layer.stats.lastApply.pageAllocations,0);assert.equal(layer.stats.lastApply.derivedRebuilds,0);
-  assert.equal(layer.uniforms.pcZMax.value,20);equivalent(layer,raw);
+  equivalent(layer,raw);
   layer.dispose();
 });
 check('point_count-only truncation uses drawRange without coordinate upload',()=>{
@@ -94,15 +97,17 @@ check('point_count-only truncation uses drawRange without coordinate upload',()=
   assert.equal(layer.stats.lastApply.copiedCoordinates,0);assert.equal(layer.stats.lastApply.gpuDirtyBytes,0);
   assert.equal(layer.stats.lastApply.scannedCoordinates,3);assert.equal(layer.stats.lastApply.pageDisposals,3);equivalent(layer,trimmed);
 });
-check('deleting sole global z extrema changes bounds/uniforms without touching unchanged slabs',()=>{
+check('deleting sole global z extrema changes bounds, keeps the floor height band and leaves unchanged slabs untouched',()=>{
   const raw=make(PAGE*48+2),layer=new IncrementalPointCloudLayer();
   raw[2]=-100;raw[PAGE*16*3+2]=100;layer.apply(transaction(raw,null,true));clearRanges(layer);
-  assert.equal(layer.uniforms.pcZMin.value,-100);assert.equal(layer.uniforms.pcZMax.value,100);
+  assert.equal(layer.measurement.zMin,-100);assert.equal(layer.measurement.zMax,100);
+  const band=[layer.uniforms.pcZMin.value,layer.uniforms.pcZMax.value];
   const unchanged=layer.sourceSlabs[2],saved=unchanged.array.slice(),version=unchanged.geometry.getAttribute('position').version;
   const oldBounds=unchanged.geometry.boundingBox.clone();
   raw.set(raw.subarray(raw.length-3),0);raw.set(raw.subarray(raw.length-6,raw.length-3),PAGE*16*3);
   const trimmed=raw.subarray(0,raw.length-6);layer.apply(transaction(trimmed,[0,16]));
-  equivalent(layer,trimmed);assert.equal(layer.uniforms.pcZMin.value,0);assert.equal(layer.uniforms.pcZMax.value,3);
+  equivalent(layer,trimmed);assert.equal(layer.measurement.zMin,0);assert.equal(layer.measurement.zMax,3);
+  assert.deepEqual([layer.uniforms.pcZMin.value,layer.uniforms.pcZMax.value],band);
   assert.equal(layer.sourceSlabs[2],unchanged);assert.deepEqual(unchanged.array,saved);
   assert.equal(unchanged.geometry.getAttribute('position').version,version);
   assert.deepEqual(unchanged.geometry.getAttribute('position').updateRanges,[]);
@@ -181,6 +186,15 @@ check('floor constructor, negative voxels and huge tuple coordinates match legac
   const raw=new Float32Array(values),layer=new IncrementalPointCloudLayer({config:freshConfig(),style:'structure'});
   layer.apply(transaction(raw,null,true));equivalent(layer,raw);assert.equal(layer._voxels.size,[...layer._voxels.keys()].length);
   assert.ok([...layer._voxels.keys()].every(key=>typeof key==='string'&&key.split(',').length===3));
+});
+check('height band starts at the robot floor level, spans HEIGHT_BAND_M and ignores outliers',()=>{
+  const raw=new Float32Array([...floors(),0,0,-5,0,0,20]),layer=new IncrementalPointCloudLayer({config:freshConfig()});
+  layer.apply(transaction(raw,null,true));
+  for(const z of [0.3,3.2,6.4,-2,undefined]){
+    layer.setRobotPose(z===undefined?null:{z});equivalent(layer,raw,'height',z);
+    const floor=layer.uniforms.pcZMin.value,expected=z===undefined||z<1.5?0:z<4.5?3:6;
+    assert.ok(Math.abs(floor-expected)<0.05,`robot z ${z} floor ${floor}`);
+  }
 });
 check('coarse cells use exact pre-sampling eligibility rather than centroid or min/max guesses',()=>{
   const cfg=freshConfig();for(const p of Object.values(cfg.stylePresets))if(p.floorFilter)p.liveSpacingM=1.6;

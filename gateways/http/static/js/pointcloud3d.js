@@ -66,12 +66,13 @@ function oklabToRgb([L, a, b]) {
     -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
     -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s].map(linearToSrgb);
 }
-// 高度色配置按暗色舞台取：地面暗、墙和家具亮，结构最醒目（默认是舒缓版青灰色系）。
-// 浅色舞台上保持色相与彩度，把明度翻到深色一侧（OKLab 明度 L' = 0.83 − 0.6 × L）：地面变浅、墙和家具变深，仍是结构最醒目。
+// 高度色配置按暗色舞台取：地面暗、家具和墙亮，越高越亮（默认是低彩度青灰色系：地面冷灰、家具钢青、墙顶薄荷白）。
+// 浅色舞台上保持色相与彩度，把 OKLab 明度翻到深色一侧：L' = 1.03 − L。斜率为 −1，相邻两档的色差与暗色舞台相同，
+// 不压缩层次；地面变浅、家具和墙变深。默认色在浅色底上最低一档约 3.5:1，较高三档 9:1 以上。
 function stageHeightColor(rgb) {
   if (!stageCss() || document.documentElement.dataset.theme === 'dark') return rgb;
   const [L, a, b] = rgbToOklab(rgb);
-  return oklabToRgb([0.83 - 0.6 * L, a, b]);
+  return oklabToRgb([1.03 - L, a, b]);
 }
 // 点的顶点颜色按线性值参与显示，配置里的颜色是网页常用的 sRGB 写法：原样交给顶点会显示得比写的浅一截
 // （深色背景上不明显，浅色背景上整片发白）。换成线性值后，显示出来就是配置的颜色。
@@ -91,7 +92,7 @@ const DEFAULT_POINTCLOUD3D_CONFIG = Object.freeze({
   spacingM: 0.1,
   size: 1.35,
   color: '#cbd5e1',
-  heightColors: Object.freeze(['#60838d', '#77a0a7', '#97bdc1', '#c0dad8', '#e9f4f1']),
+  heightColors: Object.freeze(['#5e646b', '#729aa4', '#a0b8ba', '#c2dad7', '#f1f9f5']),
   groundColor: '#38bdf8',
   structureColor: '#f8fafc',
   objectColor: '#fbbf24',

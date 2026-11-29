@@ -66,14 +66,15 @@ function oklabToRgb([L, a, b]) {
     -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
     -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s].map(linearToSrgb);
 }
-// 高度色配置按暗色舞台取，色带从地面起算：地面暗、越高越亮。默认是低彩度青灰色系：地面冷灰、家具高度青色、
-// 墙中段青灰、墙上段钢蓝、顶端浅蓝灰；彩度高低交替，亮色主题明度范围有限时相邻两档也能拉开。
-// 浅色舞台上保持色相与彩度，把 OKLab 明度翻到深色一侧：L' = 1.06 − L。斜率为 −1，相邻两档的色差与暗色舞台相同；
-// 1.06 让默认色在浅色底上最低一档约 3.4:1，最高两档（墙上段、天花板）仍是带色相的深蓝灰和深青，不成纯黑。
+// 高度色配置按暗色舞台取，色带从地面起算：地面最暗、越高越亮。默认是低彩度冷色系：地面蓝灰、家具钢青、
+// 墙浅青、顶端近白薄荷；明度单调升高，色相由蓝灰向青、薄荷单调变化。为让点云在舞台底色上清楚，每档对暗色底色
+// 不低于 7:1；地面到家具（第 0 到第 1 档）的明度步子最大，墙的几档步子小。
+// 浅色舞台上保持色相与彩度，把 OKLab 明度翻到深色一侧：L' = 0.965 − 0.78 × L。默认色在浅色底上地面档约 5.7:1、
+// 其余更高；最高两档仍是带色相的深青灰，不成纯黑（顶点色按 8 位线性存，明度低于约 0.2 就只剩黑色）。
 function stageHeightColor(rgb) {
   if (!stageCss() || document.documentElement.dataset.theme === 'dark') return rgb;
   const [L, a, b] = rgbToOklab(rgb);
-  return oklabToRgb([1.06 - L, a, b]);
+  return oklabToRgb([0.965 - 0.78 * L, a, b]);
 }
 // 点的顶点颜色按线性值参与显示，配置里的颜色是网页常用的 sRGB 写法：原样交给顶点会显示得比写的浅一截
 // （深色背景上不明显，浅色背景上整片发白）。换成线性值后，显示出来就是配置的颜色。
@@ -93,7 +94,7 @@ const DEFAULT_POINTCLOUD3D_CONFIG = Object.freeze({
   spacingM: 0.1,
   size: 1.35,
   color: '#cbd5e1',
-  heightColors: Object.freeze(['#686b71', '#508f93', '#979e9f', '#9fbdd8', '#c9dfe7']),
+  heightColors: Object.freeze(['#94a2af', '#a7c3cf', '#bad8db', '#cfe7e3', '#e8f3ee']),
   groundColor: '#38bdf8',
   structureColor: '#f8fafc',
   objectColor: '#fbbf24',

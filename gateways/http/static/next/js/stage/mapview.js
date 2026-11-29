@@ -1,7 +1,7 @@
 /* 地图核心：从原控制台 console.js 迁出地图、位姿、导航与探索叠加、二维相机与绘制、三维入口，算法与判定不变。
    - 二维：地图帧（含二进制帧）、心跳、显示判定（会话结束、等待栅格）、跟随视角（以机器人为中心、车头朝上）与
      自由视角（左键旋转、中键或右键平移、滚轮缩放、复位适配全图）、轨迹、全局与局部路线、目标、选点、前沿、机器人；
-   - 位姿走独立连接（与地图帧分开排队，缺口时隐藏位姿并重连）；只在定位可用时显示位姿与轨迹；
+   - 位姿与导航状态走独立连接（与地图帧分开排队，路线与机器人同样延迟；缺口时隐藏位姿、路线改按保留显示并重连）；只在定位可用时显示位姿与轨迹；
    - 三维：沿用 pointcloud3d.js，按原来的 stream:* 事件与明细喂数据，点云快照二进制分流，增量点云握手成功后撤下全量快照；
    - 面板模块（P3 迁入的 navigation.js、boundary_draw.js 等）用到的 window.__nuwaxMap* 钩子保留。
    不迁：总览卡、定位与导航详情键值表（旧界面）；runtime.governance 分支（网关不发布该主题）；从未调用的显示判定函数；
@@ -28,7 +28,8 @@ const ACTIVE_SPATIAL_CAPABILITIES = new Set(['explore_area_v2', 'explore_and_fin
   'find_target', 'inspect_target', 'relocalize_active_map', 'load_map']);
 const POINTCLOUD3D_STREAM_TOPICS = new Set(['map.frame', 'map.heartbeat', 'localization.pose', 'localization.trajectory', 'navigation.state',
   'navigation.forbidden_zones', 'exploration.state', 'exploration.frontier', 'pointcloud_map.meta']);
-export const MAP_TOPICS = ['map.frame', 'map.heartbeat', 'localization.frame_tree', 'localization.trajectory', 'navigation.state', 'navigation.forbidden_zones',
+// 主连接订阅的地图主题；导航状态与位姿同走位姿连接（见下方 poseStream），路线与机器人同样延迟。
+export const MAP_TOPICS = ['map.frame', 'map.heartbeat', 'localization.frame_tree', 'localization.trajectory', 'navigation.forbidden_zones',
   'exploration.state', 'exploration.frontier', 'video.detections', 'memory.instances', 'memory.scene_spaces', 'settings.display',
   ...(PLANAR_PIPELINE ? [] : ['pointcloud_map.meta', 'pointcloud_map.snapshot'])];
 const NORTH_UP_YAW = Math.PI / 2;
@@ -687,19 +688,22 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
       exploration_terminal: payload.exploration_terminal, planned_path: payload.planned_path, current_goal: payload.current_goal, current_frontier: payload.current_frontier,
       selected_frontier: payload.selected_frontier }));
   }
-  function resetExplorationOverlay(reason, preserveNavigation = true) {
+  // 主连接缺口或断开：清探索叠加；导航状态不走主连接，路线保持不变，照原样交给三维。
+  function resetExplorationOverlay(reason) {
     state.latestFrontierStream = null;
     state.frontiers = [];
-    if (!preserveNavigation) {
-      state.navigationPath = []; state.navigationLocalPath = []; state.goalPose = null; state.navigationDisplay = null; state.highlightTarget = null;
-    } else if (state.navigationDisplay && !state.navigationDisplay.terminal) {
-      state.navigationDisplay = { ...state.navigationDisplay, localPath: [], mode: 'retained' };
-    }
-    state.navigationLocalPath = [];
-    for (const topic of ['exploration.state', 'exploration.frontier', 'navigation.state']) delete state.latestFrames[topic];
+    for (const topic of ['exploration.state', 'exploration.frontier']) delete state.latestFrames[topic];
     requestMapDraw(false);
     window.dispatchEvent(new CustomEvent('stream:exploration.overlay-reset', { detail: { reason, planned_path: state.navigationPath, local_path: state.navigationLocalPath,
       current_goal: state.goalPose, navigation_path_state: state.navigationDisplay?.mode || (state.navigationPath.length ? 'retained' : 'none') } }));
+  }
+  // 位姿连接（导航状态也走这条）缺口或断开：全局路线改按保留色画，局部路线清空，丢弃最新导航帧；重连回放会带回当前导航状态。
+  function resetNavigationOverlay() {
+    if (state.navigationDisplay && state.navigationPath.length) state.navigationDisplay = { ...state.navigationDisplay, mode: 'retained' };
+    state.navigationLocalPath = [];
+    delete state.latestFrames['navigation.state'];
+    requestMapDraw(false);
+    window.dispatchEvent(new CustomEvent('stream:navigation.state', { detail: overlayDetail() }));
   }
   const resetPointCloudConsumer = reason => window.dispatchEvent(new CustomEvent('stream:pointcloud_map.reset', { detail: { reason } }));
 
@@ -737,7 +741,9 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     window.dispatchEvent(new CustomEvent('stream:localization.trajectory', { detail: { trajectory: state.trajectory || [] } }));
     const navigation = state.latestFrames['navigation.state']?.payload;
     const exploration = state.latestFrames['exploration.state']?.payload;
-    const overlays = { planned_path: state.navigationPath, local_path: [], current_goal: state.goalPose, navigation_is_public: navigationContextIsPublic(navigation),
+    // 带上显示状态，三维按全局路线、局部路线与颜色状态整体更新（不带时三维只取全局路线并清掉局部路线）。
+    const overlays = { planned_path: state.navigationPath, local_path: state.navigationLocalPath, current_goal: state.goalPose,
+      navigation_path_state: state.navigationDisplay?.mode || (state.navigationPath.length ? 'retained' : 'none'), navigation_is_public: navigationContextIsPublic(navigation),
       navigation_exploration_validated: navigation?.exploration_child === true };
     window.dispatchEvent(new CustomEvent('stream:exploration.frontier', { detail: { frontiers: [], ...overlays } }));
     window.dispatchEvent(new CustomEvent('stream:exploration.state', { detail: { ...exploration, ...overlays } }));
@@ -785,9 +791,13 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
       // 后端目标总带四元数；本页提交时未定朝向的目标按不带方向显示。
       const unoriented = target && window.__nuwaxNavigationModule?.goalOrientationUnset(nav.goal_id);
       state.goalPose = target ? { position: { x: target.x, y: target.y, z: target.z }, ...(unoriented ? {} : { orientation: { x: target.qx, y: target.qy, z: target.qz, w: target.qw } }) } : null;
-      state.navigationPath = (terminal ? [] : nav?.planned_path || []).map(([x, y, z]) => ({ x, y, z }));
-      state.navigationLocalPath = [];
-      state.navigationDisplay = { mode: state.navigationPath.length ? 'live' : 'none', isPublic: navigationContextIsPublic(nav), status: nav?.status };
+      // planned_path 是全局路线，local_path 是局部规划预测（约 1.5 秒），都是地图坐标。
+      const points = path => (terminal ? [] : path || []).map(([x, y, z]) => ({ x, y, z }));
+      state.navigationPath = points(nav?.planned_path);
+      state.navigationLocalPath = points(nav?.local_path);
+      // 全局路线执行中按“全局路线”色画，等待输入或规划中按“保留的全局路线”色画。
+      const mode = !state.navigationPath.length ? 'none' : nav.status === 'executing' ? 'executing' : 'retained';
+      state.navigationDisplay = { mode, isPublic: navigationContextIsPublic(nav), status: nav?.status };
       // 高亮环按平面点 {x, y} 读取，与物品导航写入的格式一致。
       state.highlightTarget = target ? { target_pose: { x: target.x, y: target.y, z: target.z } } : null;
       window.dispatchEvent(new CustomEvent('stream:navigation.state', { detail: nav }));
@@ -812,7 +822,7 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
       window.dispatchEvent(new CustomEvent(`stream:${frame.topic}`, { detail: pointcloud3dDetail(frame) }));
     }
   }
-  for (const topic of ['geometry.state', 'map.frame', 'map.heartbeat', 'localization.trajectory', 'navigation.state', 'navigation.forbidden_zones',
+  for (const topic of ['geometry.state', 'map.frame', 'map.heartbeat', 'localization.trajectory', 'navigation.forbidden_zones',
     'exploration.state', 'exploration.frontier', 'pointcloud_map.meta', 'settings.display']) stream.on(topic, processFrame);
   // 选点导航得知自己提交的目标号时，该目标的状态可能已先到达；按提交时的朝向选择重画一次。
   window.addEventListener('navigation:submitted-goal', event => {
@@ -860,10 +870,13 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     hideMapPose();
   });
   // 位姿独立连接：与地图帧分开排队；缺口时隐藏位姿并重连，断开时隐藏位姿。
-  const poseStream = createStream({ topics: ['localization.pose'], params: { map_binary_version: '4' }, immediate: ['localization.pose'], closeOnGap: true });
+  // 导航状态也走这条连接、到达即处理：主连接和占据栅格、点云分页排队，导航帧会比位姿晚，局部路线就画到机器人身后。
+  const poseStream = createStream({ topics: ['localization.pose', 'navigation.state'], params: { map_binary_version: '4' },
+    immediate: ['localization.pose', 'navigation.state'], closeOnGap: true });
   poseStream.on('localization.pose', processFrame);
-  poseStream.onGap(hideMapPose);
-  poseStream.onClose(hideMapPose);
+  poseStream.on('navigation.state', processFrame);
+  poseStream.onGap(() => { hideMapPose(); resetNavigationOverlay(); });
+  poseStream.onClose(() => { hideMapPose(); resetNavigationOverlay(); });
   poseStream.connect();
 
   /* ---------- 二维绘制 ---------- */
@@ -1015,16 +1028,13 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
   function drawRobot(context, anchor) {
     const posePoint = pointFromPose(state.pose);
     if (!posePoint) return;
+    // 三角形默认指向画布上方；按车头方向投到画布上的方向旋转，和路线、目标箭头用同一套视图变换（跟随、正北朝上、自由视角转过后都对）。
+    const yaw = planarYawFromPose(state.pose) || 0;
+    const center = mapToCanvas(posePoint, anchor), ahead = mapToCanvas({ x: posePoint.x + Math.cos(yaw), y: posePoint.y + Math.sin(yaw) }, anchor);
     context.save();
     context.setTransform(1, 0, 0, 1, 0, 0);
-    if (anchor && anchor.locked === true) context.translate(canvas.width / 2, canvas.height / 2);
-    else {
-      const canvasPoint = mapToCanvas(posePoint);
-      if (!canvasPoint) { context.restore(); return; }
-      context.translate(canvasPoint.x, canvasPoint.y);
-      // 北向地图：屏幕 Y 向上对应世界 +Y，三角形默认指屏幕上方，旋转 π/2 - yaw。
-      context.rotate(Math.PI / 2 - (planarYawFromPose(state.pose) || 0));
-    }
+    context.translate(center.x, center.y);
+    context.rotate(Math.atan2(ahead.x - center.x, center.y - ahead.y));
     context.fillStyle = COLORS.robot;
     context.strokeStyle = COLORS.robotStroke;
     context.lineWidth = 2;

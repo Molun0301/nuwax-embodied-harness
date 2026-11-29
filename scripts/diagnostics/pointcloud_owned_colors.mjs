@@ -3,6 +3,8 @@ const root=path.resolve(path.dirname(fileURLToPath(import.meta.url)),'../..'),js
 const url=s=>`data:text/javascript;base64,${Buffer.from(s).toString('base64')}`;
 const THREE=await import(url(fs.readFileSync(path.join(js,'three.module.min.js'),'utf8')));
 const {PointCloudProcessor}=await import(url(fs.readFileSync(path.join(js,'pointcloud-processing.js'),'utf8')));
+const threeUrl=url(fs.readFileSync(path.join(js,'three.module.min.js'),'utf8'));
+const {HEIGHT_BAND_M}=await import(url(fs.readFileSync(path.join(js,'pointcloud-pages.js'),'utf8').replace("'./three.module.min.js'",JSON.stringify(threeUrl))));
 const finalSource=fs.readFileSync(path.join(js,'pointcloud3d.js'),'utf8'),old='geo.setAttribute(\'color\', new THREE.Uint8BufferAttribute(',replacement='geo.setAttribute(\'color\', new THREE.BufferAttribute(';
 const ownershipComment='    // 颜色缓冲由预处理结果一次性交给几何；私有调用方不再复用或修改。\n';
 assert.equal(finalSource.split(replacement).length,2);assert.equal(finalSource.split(ownershipComment).length,2);
@@ -10,7 +12,7 @@ const source=finalSource.replace(ownershipComment,'').replace(replacement,old);
 assert.equal(source.replace('    '+old,ownershipComment+'    '+replacement),finalSource);
 const workerSource=fs.readFileSync(path.join(js,'pointcloud-worker.js'),'utf8').replace(/^import .*;\n/gm,'');
 const viewerSource=source.slice(0,source.indexOf('window.pointcloud3d = new PointCloud3DViewer();')).replace(/^import .*;\n/gm,'').replaceAll('export function ','function ').replaceAll('import.meta.url',"'file:///fixture/pointcloud3d.js'");
-const classes=[viewerSource,viewerSource.replace(old,replacement)].map(s=>Function('THREE','PointCloudProcessor',s+'\nreturn PointCloud3DViewer;')(THREE,PointCloudProcessor));
+const classes=[viewerSource,viewerSource.replace(old,replacement)].map(s=>Function('THREE','PointCloudProcessor','HEIGHT_BAND_M',s+'\nreturn PointCloud3DViewer;')(THREE,PointCloudProcessor,HEIGHT_BAND_M));
 const originalWindow=globalThis.window,originalWorker=globalThis.Worker;let events=[];
 globalThis.window={dispatchEvent:e=>{events.push(e);},devicePixelRatio:1};
 class Worker {constructor(){this.sent=[];}postMessage(data){this.sent.push(structuredClone(data));}terminate(){this.terminated=true;}}

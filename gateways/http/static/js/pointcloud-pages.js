@@ -9,6 +9,10 @@ const BIN = 0.08;
 const BAND = 0.12;
 const COLUMN = 0.18;
 const VERTICAL_SPAN = 0.45;
+// “高度”与“完整点云”样式的色带：从当前楼层地面起算，地面为第一色，向上 HEIGHT_BAND_M 米为最后一色，
+// 低于地面取第一色、高于顶端取最后一色。地面以下的离群点和天花板不再拉伸色带，地面、家具、墙用满整条色带。
+// 处理配置 heightBandM 取这个值（分页层、预处理器与完整点云共用）。
+export const HEIGHT_BAND_M = 2.6;
 const EMPTY = () => [Infinity, Infinity, Infinity, -Infinity, -Infinity, -Infinity];
 const DEFAULT_CONFIG = {
   stylePresets: {
@@ -20,6 +24,7 @@ const DEFAULT_CONFIG = {
     full: { denseSource: true },
   },
   heightColorStops: [[56, 189, 248], [34, 211, 238], [74, 222, 128], [250, 204, 21], [251, 113, 133]],
+  heightBandM: HEIGHT_BAND_M,
   floorColors: { ground: [56, 189, 248], context: [203, 213, 225], structure: [248, 250, 252], object: [251, 191, 36] },
 };
 function extend(box, x, y, z) {
@@ -183,7 +188,7 @@ function makeMaterial(layer, derived) {
     Object.assign(shader.uniforms, layer.uniforms);
     const count = layer.config.heightColorStops.length;
     shader.vertexShader = `
-      uniform float pcMode, pcZMin, pcZMax, pcGradientScale, pcBlueBand, pcGroundMax;
+      uniform float pcMode, pcZMin, pcZMax, pcGroundMax;
       uniform vec3 pcStops[${count}];
       uniform vec3 pcContextColor, pcGroundColor, pcStructureColor, pcObjectColor;
       ${derived ? 'attribute float pcStructure;' : ''}
@@ -193,11 +198,7 @@ function makeMaterial(layer, derived) {
       #include <begin_vertex>
       pcColor = pcContextColor;
       if (pcMode < 0.5) {
-        float pcRange = pcZMax - pcZMin;
-        if (pcRange == 0.0) pcRange = 1.0;
-        float pcStart = pcBlueBand >= 0.0 ? pcZMin + pcBlueBand
-          : pcZMin + pcRange * (0.5 - 0.5 / pcGradientScale);
-        float pcT = clamp((position.z - pcStart) * pcGradientScale / pcRange, 0.0, 1.0) * ${count - 1}.0;
+        float pcT = clamp((position.z - pcZMin) / (pcZMax - pcZMin), 0.0, 1.0) * ${count - 1}.0;
         pcColor = pcStops[${count - 1}];
         ${Array.from({ length: count - 1 }, (_, i) => `if (pcT >= ${i}.0 && pcT <= ${i + 1}.0) pcColor = mix(pcStops[${i}], pcStops[${i + 1}], pcT - ${i}.0);`).join('\n')}
         pcColor = floor(pcColor * 255.0 + 0.5) / 255.0;
@@ -262,8 +263,7 @@ export class IncrementalPointCloudLayer {
       gpuMeasurement: 'scheduled BufferAttribute bytes/ranges; not measured GPU-driver upload time',
       drawCallMeasurement: 'visible slab count before frustum culling; not measured renderer draw calls' };
     this.uniforms = {
-      pcMode: { value: 0 }, pcZMin: { value: 0 }, pcZMax: { value: 1 }, pcGradientScale: { value: 1 },
-      pcBlueBand: { value: -1 }, pcGroundMax: { value: 0 }, pcStops: { value: [] },
+      pcMode: { value: 0 }, pcZMin: { value: 0 }, pcZMax: { value: config.heightBandM }, pcGroundMax: { value: 0 }, pcStops: { value: [] },
       pcContextColor: { value: rgb(config.floorColors.context) }, pcGroundColor: { value: rgb(config.floorColors.ground) },
       pcStructureColor: { value: rgb(config.floorColors.structure) }, pcObjectColor: { value: rgb(config.floorColors.object) },
     };
@@ -273,7 +273,7 @@ export class IncrementalPointCloudLayer {
     this._columns = new Map(); this._displayHeightBins = new Map(); this._slots = [];
     this._spacing = this._preset().floorFilter ? this._preset().liveSpacingM : null; this._indexRange = null; this._indexGroundMax = null;
     this._revision = 0; this._hasBaseline = false; this._disposed = false; this._visible = true;
-    this._robotZ = undefined; this.measurement = this.sourceMeasurement = this.bounds = this.floorContext = null;
+    this._robotZ = undefined; this.measurement = this.sourceMeasurement = this.bounds = this.floorContext = this.heightFloorZ = null;
     this._pendingDerived = new Map(); this._pendingSource = new Set(); this._sourceUploads = new Map();
     this._derivedGeometryExtents = new ExtentTree(); this._derivedLogicalPages = 0; this._syncDisplay();
   }
@@ -474,8 +474,11 @@ export class IncrementalPointCloudLayer {
   }
   _refreshFloor() {
     const preset = this._preset();
-    if (!preset.floorFilter || !this.sourceMeasurement) { this.floorContext = null; return; }
-    const levels = floorLevels(this._histogram, this.sourceMeasurement.zMin), floorZ = selectFloor(levels, this._robotZ);
+    // 地面层检测由高度色带与单层、地面、结构样式共用；检测不到地面层时 floorLevels 返回 zMin。
+    const levels = this.sourceMeasurement ? floorLevels(this._histogram, this.sourceMeasurement.zMin) : null;
+    const floorZ = levels ? selectFloor(levels, this._robotZ) : null;
+    this.heightFloorZ = floorZ;
+    if (!preset.floorFilter || !levels) { this.floorContext = null; return; }
     const next = levels[levels.indexOf(floorZ) + 1];
     const fallback = Math.min(this.sourceMeasurement.zMax + BAND, floorZ + 2.8);
     this.floorContext = { floorZ, levels, groundMin: floorZ - BAND, groundMax: floorZ + BAND,
@@ -618,9 +621,7 @@ export class IncrementalPointCloudLayer {
     const b = this.measurement?.bounds;
     this.bounds = b ? new THREE.Sphere(new THREE.Vector3(b.center.x, b.center.y, b.center.z), b.radius) : null;
     this.uniforms.pcMode.value = preset.colorMode === 'height' ? 0 : preset.colorMode === 'mono' ? 1 : preset.colorMode === 'structure' ? 3 : 2;
-    this.uniforms.pcZMin.value = this.measurement?.zMin ?? 0; this.uniforms.pcZMax.value = this.measurement?.zMax ?? 1;
-    this.uniforms.pcGradientScale.value = Number.isFinite(preset.heightGradientScale) && preset.heightGradientScale > 0 ? preset.heightGradientScale : 1;
-    this.uniforms.pcBlueBand.value = Number.isFinite(preset.blueBandHeightM) && preset.blueBandHeightM >= 0 ? preset.blueBandHeightM : -1;
+    this.uniforms.pcZMin.value = this.heightFloorZ ?? 0; this.uniforms.pcZMax.value = this.uniforms.pcZMin.value + this.config.heightBandM;
     this.uniforms.pcGroundMax.value = shaderUpperBoundary(this.floorContext?.groundMax ?? 0);
     this.uniforms.pcStops.value = this.config.heightColorStops.map(rgb);
     for (const [name, key] of [['pcContextColor', 'context'], ['pcGroundColor', 'ground'], ['pcStructureColor', 'structure'], ['pcObjectColor', 'object']]) {
@@ -682,7 +683,7 @@ export class IncrementalPointCloudLayer {
     for (const slab of this.sourceSlabs) this._disposeRenderSlab(slab, false);
     this.pages = []; this.sourceSlabs = []; this._pendingSource.clear(); this._sourceUploads.clear(); this._sourceExtents = new ExtentTree(); this._histogram.clear(); this._clearDerived();
     this.pointCount = this.displayedPointCount = 0;
-    this.sourceMeasurement = this.measurement = this.bounds = this.floorContext = null;
+    this.sourceMeasurement = this.measurement = this.bounds = this.floorContext = this.heightFloorZ = null;
   }
   clear() {
     this._beginStats('explicit'); this._clearData(); this._hasBaseline = false; this._revision++;

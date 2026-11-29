@@ -65,7 +65,8 @@
   --bad: #EE6A57; --bad-soft: rgba(238,106,87,.14);
   --info: #79A2EA; --info-soft: rgba(121,162,234,.14);
   --stage-bg: #0D1418; --stage-unknown: #0D1418; --stage-free: #33434C; --stage-occupied: #D5DEE2;
-  --stage-trajectory: #B2A0F8; --stage-path: #A5E27E; --stage-local-path: #69DEDC; --stage-retained-path: #FFBA78;
+  /* 局部路线用较饱和的青色：与三维点云同明度的青灰墙面点也分得开。 */
+  --stage-trajectory: #B2A0F8; --stage-path: #A5E27E; --stage-local-path: #38E0F0; --stage-retained-path: #FFBA78;
   --stage-frontier: #F472B6; --stage-goal: #A78BFA; --stage-robot: #FBBF24; --stage-item: #8AA7B8; --stage-item-selected: #BDD7E5;
   --shadow-1: 0 1px 2px rgba(0,0,0,.4);
   --shadow-2: 0 1px 2px rgba(0,0,0,.4), 0 8px 22px -8px rgba(0,0,0,.7);

@@ -53,16 +53,18 @@ function extendPointCloudBounds(bounds, positions) {
   }
 }
 
-function createMaterial(size, heightStops) {
+function createMaterial(size, heightStops, heightBand) {
   const material = new THREE.PointsMaterial({ size, sizeAttenuation: false });
-  // 与其它点云样式共用配置的高度色（线性值）；直接在顶点着色器按高度插值，避免每点再存一份颜色数组。
+  // 与其它点云样式共用配置的高度色（线性值）和同一条色带（地面到地面以上固定高度）；
+  // 直接在顶点着色器按高度插值，避免每点再存一份颜色数组。
   material.onBeforeCompile = shader => {
     const count = heightStops.value.length;
     shader.uniforms.denseStops = heightStops;
-    shader.vertexShader = `uniform vec3 denseStops[${count}];\nvarying vec3 denseColor;\n${shader.vertexShader}`;
+    shader.uniforms.denseBand = heightBand;
+    shader.vertexShader = `uniform vec3 denseStops[${count}];\nuniform vec2 denseBand;\nvarying vec3 denseColor;\n${shader.vertexShader}`;
     shader.vertexShader = shader.vertexShader.replace('#include <begin_vertex>', `
       #include <begin_vertex>
-      float denseT = clamp((position.z + 0.5) / 4.0, 0.0, 1.0) * ${count - 1}.0;
+      float denseT = clamp((position.z - denseBand.x) / (denseBand.y - denseBand.x), 0.0, 1.0) * ${count - 1}.0;
       denseColor = denseStops[${count - 1}];
       ${Array.from({ length: count - 1 }, (_, i) => `if (denseT >= ${i}.0 && denseT <= ${i + 1}.0) denseColor = mix(denseStops[${i}], denseStops[${i + 1}], denseT - ${i}.0);`).join('\n')}
     `);
@@ -74,12 +76,14 @@ function createMaterial(size, heightStops) {
 }
 
 export class DensePointCloudLayer {
-  constructor({ size = 1.25, onChange = () => {}, fetchChunk = (...args) => fetch(...args) } = {}) {
+  constructor({ size = 1.25, heightBandM, onChange = () => {}, fetchChunk = (...args) => fetch(...args) } = {}) {
     this.group = new THREE.Group();
     this.group.name = 'complete-scan-pointcloud';
     this.group.visible = false;
     this.heightStops = { value: [] };
-    this.material = createMaterial(size, this.heightStops);
+    this.heightBandM = heightBandM;
+    this.heightBand = { value: new THREE.Vector2(0, heightBandM) };
+    this.material = createMaterial(size, this.heightStops, this.heightBand);
     this.onChange = onChange;
     this.fetchChunk = fetchChunk;
     this.count = 0;
@@ -97,6 +101,11 @@ export class DensePointCloudLayer {
   /* 高度色为线性 0—255 值（与其它点云样式相同），只换数值不重编译。 */
   setHeightStops(stops) {
     this.heightStops.value = stops.map(color => new THREE.Vector3(...color.map(channel => channel / 255)));
+  }
+
+  /* 色带从当前楼层地面起算（与“高度”样式同一地面），只换数值不重编译。 */
+  setHeightFloor(floorZ) {
+    this.heightBand.value.set(floorZ, floorZ + this.heightBandM);
   }
 
   append({ positions, total, metadata, ranges = [] }) {

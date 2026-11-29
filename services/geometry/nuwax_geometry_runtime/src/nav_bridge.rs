@@ -11,6 +11,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tonic::Status;
 
 use crate::proto;
+use crate::session::terminal;
 
 /// 只持有导航传输与当前目标的状态投递信息；会话状态由Session拥有。
 pub struct NavBridge {
@@ -60,17 +61,20 @@ impl NavBridge {
         map_replays: watch::Sender<()>,
     ) -> Result<Self, String> {
         let state_topic = topic("/nav/state")?;
+        let path_topic = topic("/nav/path")?;
         let goal_topic = topic("/nav/goal")?;
         let cancel_topic = topic("/nav/cancel")?;
         let initial = create_transport()?;
-        let initial_states = subscribe_states(&initial, &state_topic).await?;
+        let initial_subscriptions = subscribe_navigation(&initial, &state_topic, &path_topic).await?;
         publish_cancel(&initial, &cancel_topic, "")
             .await
             .map_err(|error| error.to_string())?;
         let (commands, mut rx) = mpsc::unbounded_channel();
         let task = tokio::spawn(async move {
             let mut transport = Some(initial);
-            let mut states = Some(initial_states);
+            let mut subscriptions = Some(initial_subscriptions);
+            let mut last_path = None;
+            let mut last_stack_state: Option<schema::NavigationStatus> = None;
             let mut pending: Option<PendingGoal> = None;
             let mut active: Option<proto::NavigationStatus> = None;
             let mut input_ready = Err("Geometry输入状态尚未收到，来源年龄未知".to_string());
@@ -82,10 +86,13 @@ impl NavBridge {
                     command = rx.recv() => {
                         let Some(command) = command else { break; };
                         // 状态断流后只在下一条目标或取消命令重建，不重发旧目标。
-                        if states.is_none() && matches!(&command, Command::Submit(..) | Command::Cancel(..)) {
+                        if subscriptions.is_none() && matches!(&command, Command::Submit(..) | Command::Cancel(..)) {
                             match create_transport() {
-                                Ok(next) => match subscribe_states(&next, &state_topic).await {
-                                    Ok(next_states) => { transport = Some(next); states = Some(next_states); }
+                                Ok(next) => match subscribe_navigation(&next, &state_topic, &path_topic).await {
+                                    Ok(next_subscriptions) => {
+                                        transport = Some(next);
+                                        subscriptions = Some(next_subscriptions);
+                                    }
                                     Err(reason) => { reply_disconnected(command, &status_tx, &reason); continue; }
                                 },
                                 Err(reason) => { reply_disconnected(command, &status_tx, &reason); continue; }
@@ -127,7 +134,13 @@ impl NavBridge {
                             Command::Shutdown(reply) => { let _ = reply.send(()); break; }
                         }
                     },
-                    frame = async { states.as_mut().unwrap().next().await }, if states.is_some() => {
+                    frame = async {
+                        let (states, paths) = subscriptions.as_mut().unwrap();
+                        tokio::select! {
+                            frame = states.next() => frame,
+                            frame = paths.next() => frame,
+                        }
+                    }, if subscriptions.is_some() => {
                         let frame = match frame {
                             Some(Ok(frame)) => frame,
                             failed => {
@@ -143,12 +156,31 @@ impl NavBridge {
                                     goal.input_unavailable = true;
                                     let _ = status_tx.send(goal);
                                 }
-                                states = None;
+                                subscriptions = None;
                                 transport = None;
+                                last_path = None;
+                                last_stack_state = None;
                                 stack_ready = false;
                                 continue;
                             }
                         };
+                        if frame.topic == path_topic {
+                            let Ok(envelope) = schema::decode_path_envelope_body(&frame.payload) else { continue; };
+                            let points = envelope.path.poses.into_iter().map(|pose| {
+                                let [x, y, z] = pose.pose.position;
+                                proto::Vec3 { x, y, z }
+                            }).collect();
+                            let path = (envelope.session_id, points);
+                            // 等待中的目标可能没有新的状态帧，收到同目标路线时立即更新。
+                            if let Some(update) = last_stack_state.as_ref()
+                                .filter(|state| state.session_id == path.0 && !terminal(state.goal_status))
+                                .and_then(|state| state_update(state, Some(&path)))
+                            {
+                                let _ = status_tx.send(update);
+                            }
+                            last_path = Some(path);
+                            continue;
+                        }
                         let Ok(state) = schema::decode_navigation_status_body(&frame.payload) else { continue; };
                         stack_ready = state.input_ready;
                         stack_reason = state.reason.clone();
@@ -172,11 +204,12 @@ impl NavBridge {
                             }
                         }
                         if !state.session_id.is_empty() {
-                            if let Some(update) = state_update(state) {
+                            if let Some(update) = state_update(&state, last_path.as_ref()) {
                                 if active.as_ref().is_some_and(|goal| goal.goal_id == update.goal_id)
-                                    && matches!(proto::GoalStatus::try_from(update.status), Ok(proto::GoalStatus::Succeeded | proto::GoalStatus::Failed | proto::GoalStatus::Cancelled | proto::GoalStatus::Stopped)) {
+                                    && terminal(update.status) {
                                     active = None;
                                 }
+                                last_stack_state = Some(state);
                                 let _ = status_tx.send(update);
                             }
                         }
@@ -315,16 +348,24 @@ fn waiting_message(input: &Result<(), String>, stack_ready: bool, stack_reason: 
     if missing.is_empty() { "导航输入已就绪，正在发送目标".into() } else { format!("等待导航输入：{}", missing.join("；")) }
 }
 
-async fn subscribe_states(
+async fn subscribe_navigation(
     transport: &LcmTransport,
-    topic: &LcmTopic,
-) -> Result<LcmFrameStream, String> {
-    Ok(transport
+    state_topic: &LcmTopic,
+    path_topic: &LcmTopic,
+) -> Result<(LcmFrameStream, LcmFrameStream), String> {
+    let states = transport
         .subscribe(
-            topic.clone(),
+            state_topic.clone(),
             Some(message_type("nuwax_msgs.NavigationStatus")?),
         )
-        .await)
+        .await;
+    let paths = transport
+        .subscribe(
+            path_topic.clone(),
+            Some(message_type("nuwax_msgs.PathEnvelope")?),
+        )
+        .await;
+    Ok((states, paths))
 }
 
 fn reply_disconnected(
@@ -415,35 +456,33 @@ async fn publish_cancel(
         .map_err(|error| Status::unavailable(format!("导航取消发送失败：{error}")))
 }
 
-fn state_update(state: schema::NavigationStatus) -> Option<proto::NavigationStatus> {
+fn state_update(
+    state: &schema::NavigationStatus,
+    path: Option<&(String, Vec<proto::Vec3>)>,
+) -> Option<proto::NavigationStatus> {
     let status = proto::GoalStatus::try_from(state.goal_status).ok()?;
     if status == proto::GoalStatus::Unspecified {
         return None;
     }
-    let terminal = matches!(
-        status,
-        proto::GoalStatus::Succeeded
-            | proto::GoalStatus::Failed
-            | proto::GoalStatus::Cancelled
-            | proto::GoalStatus::Stopped
-    );
+    let terminal = terminal(state.goal_status);
+    let planned_path = path
+        .filter(|(goal_id, _)| !terminal && goal_id == &state.session_id)
+        .map(|(_, points)| points.clone())
+        .unwrap_or_default();
     Some(proto::NavigationStatus {
-        goal_id: state.session_id,
+        goal_id: state.session_id.clone(),
         status: status as i32,
         no_feasible_path: state.no_feasible_path,
-        message: state.reason,
+        message: state.reason.clone(),
         remaining_distance_m: state.remaining_distance_m,
-        planned_path: if terminal {
+        planned_path,
+        local_path: if terminal {
             Vec::new()
         } else {
             state
                 .local_path
-                .into_iter()
-                .map(|point| proto::Vec3 {
-                    x: point[0],
-                    y: point[1],
-                    z: point[2],
-                })
+                .iter()
+                .map(|&[x, y, z]| proto::Vec3 { x, y, z })
                 .collect()
         },
         ..Default::default()

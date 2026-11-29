@@ -100,3 +100,39 @@ def test_yaw_reverse_and_tolerances_cross_public_protocol_unchanged(public_navig
 
 def test_removed_navigation_route_is_absent(public_navigation):
     assert public_navigation[2].post('/api/navigation/goal',json={'x':1,'y':2}).status_code==404
+
+
+@pytest.fixture
+def navigation_with_routes(navigation):
+    platform, service = navigation
+    service.update(
+        phase=pb.SESSION_PHASE_LOCALIZED,
+        map_name="现场",
+        navigation=pb.NavigationStatus(
+            goal_id="路线目标",
+            status=pb.GOAL_STATUS_EXECUTING,
+            planned_path=[pb.Vec3(x=1.23456, y=2.34567, z=3.45678)],
+            local_path=[pb.Vec3(x=-4.56789, y=5.67891, z=6.78912)],
+        ),
+    )
+    return platform
+
+
+def test_geometry_client_rounds_both_routes_to_millimeters(navigation_with_routes):
+    status = navigation_with_routes.geometry.get_state().navigation
+    assert status.planned_path == ((1.235, 2.346, 3.457),)
+    assert status.local_path == ((-4.568, 5.679, 6.789),)
+
+
+def test_navigation_tool_omits_both_routes(navigation_with_routes, public_navigation):
+    platform, _, client = public_navigation
+    eventually(lambda: platform.geometry_state.snapshot().navigation is not None)
+    response = client.post("/mcp", json={
+        "jsonrpc": "2.0", "id": "navigation-state", "method": "tools/call",
+        "params": {"name": "get_navigation_state", "arguments": {}},
+    })
+    assert response.status_code == 200
+    status = response.json()["result"]["structuredContent"]["navigation"]
+    assert status["goal_id"] == "路线目标"
+    assert "planned_path" not in status
+    assert "local_path" not in status

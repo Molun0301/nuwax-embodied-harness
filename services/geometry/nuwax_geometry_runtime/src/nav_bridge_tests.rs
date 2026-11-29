@@ -429,7 +429,7 @@ fn typed_navigation_status_preserves_reason_and_route_distance_without_prefixes(
             proto::GoalStatus::Planning,
         ),
     ] {
-        let received = state_update(schema::NavigationStatus {
+        let received = state_update(&schema::NavigationStatus {
             session_id: "target".into(),
             goal_status: wire,
             reason: "现场原因".into(),
@@ -437,13 +437,108 @@ fn typed_navigation_status_preserves_reason_and_route_distance_without_prefixes(
             remaining_distance_m: 4.75,
             no_feasible_path: true,
             ..Default::default()
-        })
+        }, None)
         .unwrap();
         assert_eq!(received.status, expected as i32);
         assert_eq!(received.message, "现场原因");
         assert_eq!(received.remaining_distance_m, 4.75);
         assert!(received.no_feasible_path);
     }
+}
+
+fn stack_status_with_local_path(goal_status: proto::GoalStatus) -> schema::NavigationStatus {
+    schema::NavigationStatus {
+        session_id: "目标".into(),
+        goal_status: goal_status as i32,
+        local_path: vec![[4.0, 5.0, 6.0]],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn current_goal_route_is_forwarded_as_planned_path() {
+    let state = stack_status_with_local_path(proto::GoalStatus::Executing);
+    let path = (state.session_id.clone(), vec![proto::Vec3 { x: 1.0, y: 2.0, z: 3.0 }]);
+    let update = state_update(&state, Some(&path)).unwrap();
+    assert_eq!(update.planned_path, path.1);
+}
+
+#[test]
+fn local_prediction_is_forwarded_as_local_path() {
+    let state = stack_status_with_local_path(proto::GoalStatus::Executing);
+    let update = state_update(&state, None).unwrap();
+    assert_eq!(update.local_path, vec![proto::Vec3 { x: 4.0, y: 5.0, z: 6.0 }]);
+}
+
+#[test]
+fn terminal_status_omits_both_paths() {
+    for status in [
+        proto::GoalStatus::Succeeded,
+        proto::GoalStatus::Failed,
+        proto::GoalStatus::Cancelled,
+        proto::GoalStatus::Replaced,
+        proto::GoalStatus::Stopped,
+    ] {
+        let state = stack_status_with_local_path(status);
+        let path = (state.session_id.clone(), vec![proto::Vec3 { x: 1.0, y: 2.0, z: 3.0 }]);
+        let update = state_update(&state, Some(&path)).unwrap();
+        assert!(update.planned_path.is_empty());
+        assert!(update.local_path.is_empty());
+    }
+}
+
+#[test]
+fn another_goals_route_is_not_forwarded() {
+    let state = stack_status_with_local_path(proto::GoalStatus::Executing);
+    let path = ("其他目标".into(), vec![proto::Vec3 { x: 1.0, y: 2.0, z: 3.0 }]);
+    let update = state_update(&state, Some(&path)).unwrap();
+    assert!(update.planned_path.is_empty());
+}
+
+#[tokio::test]
+async fn path_arrival_immediately_updates_waiting_goal_without_another_state_frame() {
+    let capture = Arc::new(Capture::new());
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let bridge = NavBridge::with_transport(LcmTransport::new(capture.clone()), tx)
+        .await
+        .unwrap();
+    capture.inject_status("等待目标", 17, schema::NAVIGATION_GOAL_STATUS_WAITING_INPUT);
+    let mut expected = next_status(&mut rx).await;
+    assert!(expected.planned_path.is_empty());
+
+    let header = schema::Header {
+        frame_id: "map".into(),
+        ..Default::default()
+    };
+    let envelope = schema::PathEnvelope {
+        schema_version: schema::PATH_ENVELOPE_SCHEMA_VERSION,
+        session_id: "等待目标".into(),
+        motion_generation: 77,
+        planner_runtime_generation: 17,
+        path_revision: 1,
+        path: schema::Path {
+            header: header.clone(),
+            poses: vec![schema::PoseStamped {
+                header,
+                pose: schema::Pose {
+                    position: [1.0, 2.0, 3.0],
+                    orientation_xyzw: [0.0, 0.0, 0.0, 1.0],
+                },
+            }],
+        },
+        ..Default::default()
+    };
+    let frame = RawLcmFrameBuilder::new(
+        LcmTopic::new("/nav/path").unwrap(),
+        message_type("nuwax_msgs.PathEnvelope").unwrap(),
+    )
+    .payload(schema::encode_path_envelope_body(&envelope).unwrap())
+    .build();
+    capture.tx.lock().unwrap().as_ref().unwrap().send(Ok(frame)).unwrap();
+
+    expected.planned_path = vec![proto::Vec3 { x: 1.0, y: 2.0, z: 3.0 }];
+    assert_eq!(next_status(&mut rx).await, expected);
+    bridge.shutdown().await;
 }
 
 #[tokio::test]

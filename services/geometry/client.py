@@ -110,7 +110,9 @@ def _navigation(value) -> NavigationStatus:
     return NavigationStatus(value.goal_id, GoalStatus(pb.GoalStatus.Name(value.status)[len("GOAL_STATUS_"):].lower()),
                             value.message, value.remaining_distance_m,
                             _pose(value.target) if value.HasField("target") else None,
-                            value.no_feasible_path, tuple((p.x, p.y, p.z) for p in value.planned_path),
+                            value.no_feasible_path,
+                            tuple((round(p.x, 3), round(p.y, 3), round(p.z, 3)) for p in value.planned_path),
+                            tuple((round(p.x, 3), round(p.y, 3), round(p.z, 3)) for p in value.local_path),
                             value.exploration_child)
 
 

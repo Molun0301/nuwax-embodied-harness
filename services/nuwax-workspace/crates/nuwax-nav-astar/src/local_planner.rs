@@ -469,6 +469,20 @@ impl LocalPlanner {
     /// - 若返回 `Some(StopMessage)`，全局规划器应据此触发 arrived / replan / cancel。
     /// - 若返回 `None`，表示继续按当前 twist 运动。
     pub fn step(&mut self) -> (Twist2, Option<StopMessage>) {
+        if self.motion_limits.is_none() && !self.task_boundary.is_empty()
+            && self.current_odom.as_ref().is_some_and(|odom| {
+                let (x, y, yaw) = pose_xy_yaw(odom);
+                let pose = nuwax_nav_control::PlanarPose { x, y, yaw };
+                let boundary = nuwax_nav_control::TaskBoundary::new(
+                    &self.task_boundary, &self.robot_geometry.footprint_xy_m,
+                );
+                !boundary.contains_reference(pose) || boundary.penetration(pose) > 0.
+            })
+        {
+            // 无制动模型时无法证明压边或范围外的动作符合整段扫掠。
+            self.last_command = make_twist2_zero();
+            return (make_twist2_zero(), Some(StopMessage::ObstacleFound));
+        }
         if self.motion_limits.is_some() && self.braking_latch {
             self.last_command = make_twist2_zero();
             if self.observed_velocity_valid

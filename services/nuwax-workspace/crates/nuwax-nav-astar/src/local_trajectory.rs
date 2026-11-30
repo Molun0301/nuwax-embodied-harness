@@ -215,6 +215,18 @@ mod tests {
     }
 
     #[test]
+    fn clipped_planar_body_with_no_braking_model_waits_for_a_provable_action() {
+        let mut planner = LocalPlanner::new(0.5, 20.0, 0.2, geometry());
+        planner.configure_task_boundary(&[[0.85, 0.2], [3.5, 0.2], [3.5, 2.0], [0.85, 2.0]]);
+        planner.start_planning(make_path2d(vec![Point2::new(1.0, 1.0), Point2::new(2.5, 1.0)]));
+        planner.update_costmap(CostMap2D::new("map", 50, 30, 0.1));
+        for x in [1.0, 0.75] {
+            planner.handle_odom(make_pose_stamped("map", x, 1.0, 0.0));
+            assert_eq!(planner.step(), (Twist2::ZERO, Some(StopMessage::ObstacleFound)));
+        }
+    }
+
+    #[test]
     fn unobserved_stopping_tail_does_not_allow_motion_into_unknown() {
         let mut planner = LocalPlanner::new(0.5, 20.0, 0.1, nuwax_nav_types_messages::RobotGeometry { self_collision: None, footprint_xy_m: vec![[ -(0.3)/2., -(0.3)/2.], [(0.3)/2., -(0.3)/2.], [(0.3)/2., (0.3)/2.], [-(0.3)/2., (0.3)/2.]], z_min_m: -(0.4), z_max_m: (0.6)-(0.4), source: "测试外形".into() });
         planner.set_robot_geometry(geometry());

@@ -77,9 +77,6 @@ pub(crate) fn departure_command(
     state: &MotionState,
     applied: Twist2,
 ) -> Option<(Twist2, &'static str)> {
-    let [start, anchor, ..] = reference else {
-        return None;
-    };
     let body = map.source.body_envelope()?;
     let pose = PlanarPose {
         x: state.position[0],
@@ -87,15 +84,27 @@ pub(crate) fn departure_command(
         yaw: state.yaw,
     };
     let boundary = TaskBoundary::new(boundary_points, &body.footprint_xy_m);
-    let penetration = boundary.penetration(pose);
-    let missing = needs_start_support(&map.source, *start, config.body_to_ground)
-        && !has_route_support(&map.source, state.position, config.body_to_ground);
-    if !missing && penetration == 0. && boundary.contains_reference(pose) {
-        return None;
-    }
     if !boundary.contains_reference(pose) {
         return Some((Twist2::ZERO, OUTSIDE_TASK_BOUNDARY));
     }
+    let [start, first_anchor, ..] = reference else {
+        return None;
+    };
+    let penetration = boundary.penetration(pose);
+    let missing = needs_start_support(&map.source, *start, config.body_to_ground)
+        && !has_route_support(&map.source, state.position, config.body_to_ground);
+    if !missing && penetration == 0. {
+        return None;
+    }
+    let anchor = if missing {
+        first_anchor
+    } else {
+        let distance = |point: &[f64; 3]| (point[0] - pose.x).hypot(point[1] - pose.y);
+        reference[1..]
+            .iter()
+            .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .unwrap()
+    };
     let reason = if missing {
         UNOBSERVED_EXIT
     } else {

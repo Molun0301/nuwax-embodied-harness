@@ -706,7 +706,7 @@ description = "优先使用的检测后端注册名。常见值为 yolo_world �
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 advanced = true
@@ -924,7 +924,7 @@ description = "是否执行检测框交并比抑制与同标签包含去重。"
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 advanced = true
@@ -938,7 +938,7 @@ description = "目标检测后处理用的检测框交并比阈值。"
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 advanced = true
@@ -1324,7 +1324,7 @@ description = "检测类别别名列表，每项按后端支持的别名绑定�
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 advanced = true
@@ -1336,7 +1336,7 @@ description = "YOLO-World 后端名称"
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 advanced = true
@@ -1351,7 +1351,7 @@ summary = true
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 
@@ -1377,7 +1377,7 @@ title = "模型运行设备"
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 
@@ -1389,7 +1389,7 @@ description = "可从感知请求元数据读取动态检测类别的键名列�
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 advanced = true
@@ -1402,7 +1402,7 @@ title = "视觉目标检测"
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 switch = "视觉识别"
 
@@ -1414,7 +1414,7 @@ description = "YOLO-World 输入图像尺寸"
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 advanced = true
@@ -1454,7 +1454,7 @@ title = "检测模型权重"
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 
@@ -1465,7 +1465,7 @@ description = "是否在独立工作进程中运行 YOLO-World 模型。"
 consumers = [
     "core/settings.py:load_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "视频与视觉识别"
 category = "目标检测"
 advanced = true
@@ -1674,7 +1674,7 @@ sensitive = true
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 
@@ -1686,7 +1686,7 @@ title = "达标名称自动写入区域"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 
@@ -1698,7 +1698,7 @@ title = "语义处理自动启动"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 
@@ -1712,7 +1712,7 @@ summary = true
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 
@@ -1724,7 +1724,7 @@ title = "语义决策服务地址"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 
@@ -1739,7 +1739,7 @@ unit = "米"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "区域划分与命名"
 
@@ -1750,7 +1750,7 @@ description = "OpenAI 兼容视觉后端的密钥文件路径，可用 ~ 表示�
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 
@@ -1761,7 +1761,7 @@ description = "OpenAI 兼容视觉后端的额外请求字段。填写 JSON 对�
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 advanced = true
@@ -1774,7 +1774,7 @@ title = "语义地图"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 switch = "语义地图"
@@ -1788,7 +1788,7 @@ description = "后台语义处理两轮之间的等待时间（秒）。"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 advanced = true
@@ -1802,7 +1802,7 @@ description = "单次房间划分允许的最大地图栅格数。地图更大�
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "区域划分与命名"
 advanced = true
@@ -1816,7 +1816,7 @@ description = "早于这个时间的观察证据不参与命名判断（秒）�
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "区域划分与命名"
 advanced = true
@@ -1830,7 +1830,7 @@ description = "本地模型每次请求最多附带的证据图片数（1～3）
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "区域划分与命名"
 advanced = true
@@ -1844,7 +1844,7 @@ description = "每轮后台处理最多分析的区域数，其余留到下一�
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "区域划分与命名"
 advanced = true
@@ -1860,7 +1860,7 @@ unit = "平方米"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "区域划分与命名"
 
@@ -1874,7 +1874,7 @@ title = "命名所需观察视角数"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "区域划分与命名"
 
@@ -1888,7 +1888,7 @@ title = "首选与次选名称分差"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "区域划分与命名"
 
@@ -1902,7 +1902,7 @@ title = "命名最低分数"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "区域划分与命名"
 
@@ -1914,7 +1914,7 @@ title = "语义决策模型"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 
@@ -1927,7 +1927,7 @@ description = "单次模型请求的最长等待时间（秒）。"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
-apply = "restart"
+apply = "hot"
 panel = "记忆与语义"
 category = "语义地图"
 advanced = true

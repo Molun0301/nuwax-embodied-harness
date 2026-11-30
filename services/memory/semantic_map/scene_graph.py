@@ -16,6 +16,7 @@ from services.memory.semantic_map.scene_mapping_state import same_scope
 from services.memory.semantic_map.scene_revisions import binding_value
 
 _LIMITATIONS = ["连接依据当前二维已知自由格；门状态、真实净高和机体通行尚未检查。",
+                "单格接触保留为区域关系，不进入候选路线。",
                 "高度范围沿现有地图切片归属，不表示已建立多楼层连接。",
                 "图路径是区域与连接口的候选顺序，不能直接作为运动轨迹。"]
 
@@ -60,6 +61,13 @@ class SceneGraphService:
             self._unsubscribe()
             self._unsubscribe = None
         with self._lock:
+            self._geometry = self._index = None
+            self._geometry_key = self._index_key = None
+
+    def apply_segmentation(self, segmenter, max_cells):
+        with self._lock:
+            self._segmenter = segmenter
+            self.max_cells = max_cells
             self._geometry = self._index = None
             self._geometry_key = self._index_key = None
 
@@ -134,11 +142,12 @@ class SceneGraphService:
                             "geometry_source": "current_free_cell_region", "navigation_state": "unchecked"})
         for ordinal, passage in enumerate(geometry.passages, 1):
             identifier = passage["node_id"]
-            nodes[identifier] = SceneGraphNode(node_id=identifier, kind="passage", name=f"连接口 {ordinal}",
+            title = "单格接触" if passage["geometry_status"] == "single_cell_contact" else "连接口"
+            nodes[identifier] = SceneGraphNode(node_id=identifier, kind="passage", name=f"{title} {ordinal}",
                                               position=passage["position"], properties={**passage, "display_code": f"P{ordinal}"})
             for region_id in passage["region_ids"]:
                 edge("access", region_id, identifier, {"source": "shared_free_cell_edges",
-                     "geometry_status": "free_space_connected", "navigation_state": "unchecked"})
+                     "geometry_status": passage["geometry_status"], "navigation_state": "unchecked"})
 
         evidence_counts = defaultdict(int)
         omitted_observations = 0
@@ -217,6 +226,8 @@ class SceneGraphService:
             adjacency[relation.source].append(relation)
             adjacency[relation.target].append(relation)
         for passage in geometry.passages:
+            if passage["geometry_status"] == "single_cell_contact":
+                continue
             a, b = passage["region_ids"]
             neighbors[a].append((b, passage["node_id"]))
             neighbors[b].append((a, passage["node_id"]))

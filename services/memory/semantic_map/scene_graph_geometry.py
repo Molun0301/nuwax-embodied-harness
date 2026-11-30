@@ -143,13 +143,16 @@ def build_scene_graph_geometry(grid, spaces, *, max_cells: int) -> SceneGraphGeo
                 ex, ey = _world(col + .5, row + .5, origin, grid.resolution_m)
                 entrances.append({"region_id": region_id, "position": {"x": ex, "y": ey, "z": origin[2]}})
             # 这里报告格中心到障碍格中心距离；不冒充真实门宽或机体可通行净空。
-            clearance = float(min(distance[cell] for cell in cells)) * grid.resolution_m
+            clearance_cells = float(min(distance[cell] for cell in cells))
+            clearance = clearance_cells * grid.resolution_m
+            single_cell_contact = len(component) == 1 and clearance_cells <= 1.0
             passages.append({"node_id": identifier, "region_ids": region_ids,
                              "position": {"x": x, "y": y, "z": origin[2]}, "entrances": entrances,
                              "interface_length_m": len(component) * grid.resolution_m,
                              "free_cell_center_clearance_m": clearance,
                              "interface_segment_count": len(component),
-                             "geometry_status": "free_space_connected", "navigation_state": "unchecked",
+                             "geometry_status": "single_cell_contact" if single_cell_contact else "free_space_connected",
+                             "navigation_state": "unchecked",
                              "source": "shared_free_cell_edges", "door_classification": "unknown"})
     if len(passages) > 2048:
         raise GatewayError("连接口超过2048个预算。", error_code="scene_graph_budget_exceeded", http_status=422)

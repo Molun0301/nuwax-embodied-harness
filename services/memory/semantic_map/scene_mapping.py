@@ -66,13 +66,13 @@ class SceneMappingService:
                                                  max_cells=config.max_cells)
         self.graph = SceneGraphService(memory_service=self.memory, max_cells=config.max_cells,
                                        segmenter=self._segmenter)
+        self._lifecycle_lock = threading.RLock()
         self._lock = threading.RLock()
         self._run_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
         self._closed = False
         self._cancellations = set()
-        self._backend_closed = False
         self._active_jobs = 0
         self._last_result = None
         self._last_error = None
@@ -82,11 +82,44 @@ class SceneMappingService:
     def _get_backend(self):
         with self._lock:
             if self._backend is None:
-                self._backend = create_scene_decision_backend(backend=self.config.backend,
-                    base_url=self.config.base_url, model=self.config.model,
-                    api_key=self.config.api_key, api_key_file=self.config.api_key_file,
-                    extra_body=self.config.extra_body, timeout_sec=self.config.timeout_sec)
+                self._backend = self._build_backend(self.config)
             return self._backend
+
+    @staticmethod
+    def _build_backend(config):
+        return create_scene_decision_backend(backend=config.backend, base_url=config.base_url,
+            model=config.model, api_key=config.api_key, api_key_file=config.api_key_file,
+            extra_body=config.extra_body, timeout_sec=config.timeout_sec)
+
+    def apply_config(self, config) -> None:
+        with self._lifecycle_lock:
+            with self._lock:
+                previous = self.config
+                thread = self._thread
+                running = thread is not None and thread.is_alive() and not self._stop.is_set()
+                should_run = config.enabled and (running or (not previous.enabled and config.auto_start))
+                backend_changed = any(getattr(config, name) != getattr(previous, name) for name in (
+                    "backend", "base_url", "model", "api_key", "api_key_file", "extra_body", "timeout_sec"))
+                backend = self._backend if config.enabled and not backend_changed else None
+                if should_run and backend is None:
+                    backend = self._build_backend(config)
+                self.stop(wait_sec=0)
+            if thread is not None:
+                thread.join()
+            with self._run_lock, self._lock:
+                if self._backend is not None and self._backend is not backend:
+                    self._backend.close()
+                self._backend = backend
+                self.config = config
+                if config.enabled:
+                    self._stop.clear()
+                if any(getattr(config, name) != getattr(previous, name) for name in (
+                        "min_area_m2", "doorway_width_m", "max_cells")):
+                    self._segmenter = RoomSegmentationService(min_area_m2=config.min_area_m2,
+                        doorway_width_m=config.doorway_width_m, max_cells=config.max_cells)
+                    self.graph.apply_segmentation(self._segmenter, config.max_cells)
+                if should_run:
+                    self.start()
 
     def capture(self):
         return self.memory.capture_scene_mapping_state()
@@ -105,9 +138,9 @@ class SceneMappingService:
                     "model_loaded_in_gateway": False, "closed": self._closed}
 
     def start(self) -> Dict[str, Any]:
-        if not self.config.enabled:
-            raise GatewayError("语义建图尚未在设置中启用。", error_code="scene_mapping_disabled", http_status=409)
-        with self._lock:
+        with self._lifecycle_lock, self._lock:
+            if not self.config.enabled:
+                raise GatewayError("语义建图尚未在设置中启用。", error_code="scene_mapping_disabled", http_status=409)
             if self._closed:
                 raise GatewayError("语义服务已经关闭。", error_code="scene_mapping_closed", http_status=409)
             if self._thread is not None and self._thread.is_alive():
@@ -125,29 +158,31 @@ class SceneMappingService:
         return self.status()
 
     def stop(self, *, wait_sec: float = 2.0) -> Dict[str, Any]:
-        self._stop.set()
-        with self._lock:
-            for cancellation in self._cancellations:
-                cancellation.set()
-            thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=wait_sec)
-        status = self.status()
-        status["stop_pending"] = status["running"] or status["busy"]
-        return status
+        with self._lifecycle_lock:
+            self._stop.set()
+            with self._lock:
+                for cancellation in self._cancellations:
+                    cancellation.set()
+                thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=wait_sec)
+            status = self.status()
+            status["stop_pending"] = status["running"] or status["busy"]
+            return status
 
     def close(self) -> None:
-        with self._lock:
-            self._closed = True
-        self.stop(wait_sec=0)
-        thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join()
-        with self._run_lock:
-            if self._backend is not None and not self._backend_closed:
-                self._backend.close()
-                self._backend_closed = True
-        self.graph.close()
+        with self._lifecycle_lock:
+            with self._lock:
+                self._closed = True
+            self.stop(wait_sec=0)
+            thread = self._thread
+            if thread is not None and thread is not threading.current_thread():
+                thread.join()
+            with self._run_lock:
+                if self._backend is not None:
+                    self._backend.close()
+                    self._backend = None
+            self.graph.close()
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -404,6 +439,8 @@ class SceneMappingService:
             self._active_jobs += 1
         try:
             ensure()
+            if not self.config.enabled:
+                raise GatewayError("语义建图未启用。", error_code="scene_mapping_disabled", http_status=409)
             capture, spaces = self._refresh_regions(ensure, expected_capture=expected_capture)
             applied, processed, label_candidates, skipped, failures = [], [], [], [], []
             adopting = self.config.auto_apply if apply_labels is None else apply_labels

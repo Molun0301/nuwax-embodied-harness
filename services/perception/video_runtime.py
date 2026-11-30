@@ -322,6 +322,21 @@ class PerceptionVideoRuntime:
                 yaw_threshold_deg=config.keyframe_yaw_threshold_deg)
             self._condition.notify_all()
 
+    def replace_detector_pipeline(self, pipeline):
+        with self._condition:
+            self._condition.wait_for(lambda: not self._releasing)
+            self._releasing += 1
+            self._condition.wait_for(lambda: not self._processing)
+        try:
+            self._perception_service.replace_detector_pipeline(pipeline)
+            with self._condition:
+                self._samples.clear()
+                self._seen_frames.clear()
+        finally:
+            with self._condition:
+                self._releasing -= 1
+                self._condition.notify_all()
+
     def set_prewarm_status(self, status):
         with self._condition:
             self._prewarm = dict(status)

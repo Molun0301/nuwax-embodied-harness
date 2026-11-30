@@ -146,6 +146,20 @@ class PerceptionService:
                     update(confidence_threshold=config.confidence_threshold,
                            iou_threshold=config.iou_threshold, max_detections=config.max_detections)
 
+    def replace_detector_pipeline(self, pipeline: DetectorPipeline) -> None:
+        with self._full_pipeline_lock, self._pipeline_lock, self._context_condition:
+            self._ensure_open()
+            if not self._detector_pipeline.close():
+                raise GatewayError("旧检测执行者未能退出。", error_code="perception_close_failed", http_status=503)
+            self._detector_pipeline = pipeline
+            for camera_id in self._latest_by_camera:
+                self._state_store.write(StateNamespace.PERCEPTION, camera_id, None,
+                                        source="perception_service", metadata={"kind": "detector_changed"})
+            self._latest_by_camera.clear()
+            self._latest_full_by_camera.clear()
+            self._latest_frame_timestamp_by_camera.clear()
+            self._fast_frame_cache.clear()
+
     @property
     def detector_pipeline(self) -> DetectorPipeline:
         """返回检测管线。"""

@@ -17,34 +17,44 @@ if TYPE_CHECKING:
     from core.settings import NuwaxRobotBridgeConfig
 
 
-def build_platform_perception_components(config: "NuwaxRobotBridgeConfig") -> Dict[str, Any]:
-    """构造平台侧默认感知处理管线。"""
-
+def build_detector_pipeline(config) -> DetectorPipeline:
     metadata_detector_name = "metadata_detector"
     detector_backends = [MetadataDrivenDetectorBackend(name=metadata_detector_name)]
-    if config.perception.yolo_world.enabled:
+    if config.yolo_world.enabled:
         detector_backends.insert(
             0,
             YoloWorldDetectorBackend(
-                name=config.perception.yolo_world.backend_name,
-                weights=config.perception.yolo_world.model_name,
-                device=config.perception.yolo_world.device,
-                confidence_threshold=config.perception.yolo_world.confidence_threshold,
-                iou_threshold=config.perception.yolo_world.iou_threshold,
-                image_size=config.perception.yolo_world.image_size,
-                max_detections=config.perception.yolo_world.max_detections,
-                class_names=config.perception.yolo_world.class_names,
-                class_aliases=config.perception.yolo_world.class_aliases,
-                dynamic_class_metadata_keys=config.perception.yolo_world.dynamic_class_metadata_keys,
-                use_worker_process=config.perception.yolo_world.use_worker_process,
-                worker_retry_backoff_sec=config.perception.stream_runtime.failure_backoff_sec,
+                name=config.yolo_world.backend_name,
+                weights=config.yolo_world.model_name,
+                device=config.yolo_world.device,
+                confidence_threshold=config.yolo_world.confidence_threshold,
+                iou_threshold=config.yolo_world.iou_threshold,
+                image_size=config.yolo_world.image_size,
+                max_detections=config.yolo_world.max_detections,
+                class_names=config.yolo_world.class_names,
+                class_aliases=config.yolo_world.class_aliases,
+                dynamic_class_metadata_keys=config.yolo_world.dynamic_class_metadata_keys,
+                use_worker_process=config.yolo_world.use_worker_process,
+                worker_retry_backoff_sec=config.stream_runtime.failure_backoff_sec,
             ),
         )
 
     registered_detector_names = {backend.spec.name for backend in detector_backends}
-    default_detector_name = config.perception.default_detector_backend
+    default_detector_name = config.default_detector_backend
     if default_detector_name not in registered_detector_names:
         default_detector_name = detector_backends[0].spec.name
+    return DetectorPipeline(
+        tuple(detector_backends),
+        default_backend_name=default_detector_name,
+        post_processor=ClassAgnosticNmsPostProcessor(
+            iou_threshold=config.postprocess.iou_threshold,
+            enabled=config.postprocess.enabled,
+        ),
+    )
+
+
+def build_platform_perception_components(config: "NuwaxRobotBridgeConfig") -> Dict[str, Any]:
+    """构造平台侧默认感知处理管线。"""
 
     local_scene_backend = SimpleSceneDescriptionBackend(name="platform_rule_scene_describer")
     cloud_scene_backend = None
@@ -137,14 +147,7 @@ def build_platform_perception_components(config: "NuwaxRobotBridgeConfig") -> Di
 
     return {
         "pipeline_name": "platform_perception_pipeline",
-        "detector_pipeline": DetectorPipeline(
-            tuple(detector_backends),
-            default_backend_name=default_detector_name,
-            post_processor=ClassAgnosticNmsPostProcessor(
-                iou_threshold=config.perception.postprocess.iou_threshold,
-                enabled=config.perception.postprocess.enabled,
-            ),
-        ),
+        "detector_pipeline": build_detector_pipeline(config.perception),
         "tracker_backend": tracker_backend,
         "scene_description_backend": scene_backend,
         "segmentation_backend": segmentation_backend,

@@ -158,6 +158,10 @@ impl NavPlanner for SurfaceExecutor {
         delegate!(self.observe_registered_frame(frame))
     }
 
+    fn rejected_transition(&self) -> Option<[[f64; 3]; 2]> {
+        delegate!(read self.rejected_transition())
+    }
+
     fn uses_route_progress(&self) -> bool {
         delegate!(read self.uses_route_progress())
     }

@@ -242,6 +242,7 @@ pub struct SurfaceFollower {
     plans: u64,
     execution_cycle_complete: bool,
     last_local_failure: Option<String>,
+    rejected_transition: Option<[[f64; 3]; 2]>,
     correction_replan_pending: bool,
     terminal_phase: TerminalPhase,
     terminal_approach: Option<TerminalApproach>,
@@ -294,6 +295,7 @@ impl SurfaceFollower {
             plans: 0,
             execution_cycle_complete: false,
             last_local_failure: None,
+            rejected_transition: None,
             correction_replan_pending: false,
             terminal_phase: TerminalPhase::Travel,
             terminal_approach: None,
@@ -547,6 +549,7 @@ impl SurfaceFollower {
                 }
             }
         }
+        let mut curve_rejected = false;
         if let Some((epoch, result)) = self.plan_worker.take() {
             if epoch == self.epoch {
                 self.planning = false;
@@ -556,6 +559,7 @@ impl SurfaceFollower {
                         self.pending_curve = Some((curve, self.plan_snapshot.take().unwrap()));
                     }
                     Err(reason) => {
+                        curve_rejected = true;
                         self.last_local_failure = Some(reason.clone());
                         self.wait_reason = Some(reason);
                         self.needs_plan = true;
@@ -580,6 +584,15 @@ impl SurfaceFollower {
             return Ok(Twist2::ZERO);
         };
         let config = self.native_config(&map.source);
+        if let Some(path) = &self.path {
+            if let Some((command, reason)) = crate::start_connection::departure_command(
+                &self.config, &config, &map, &self.boundary, &self.reference,
+                path.poses[0].pose.orientation.yaw(), &state, self.applied,
+            ) {
+                self.wait_reason = (command == Twist2::ZERO).then(|| reason.into());
+                return Ok(command);
+            }
+        }
         self.prepare_terminal(&map, &config);
         let at_terminal_stop = self.at_terminal_stop(&state);
         if self.terminal_phase == TerminalPhase::Turning && !at_terminal_stop {
@@ -715,10 +728,18 @@ impl SurfaceFollower {
             None
         };
         self.submit_map();
-        if checked.no_candidate()
-            && self.config.kinematics().is_some_and(|motion| motion.max_reverse_mps > 0.)
+        if self.terminal_phase == TerminalPhase::Travel
+            && (checked.no_candidate() || curve_rejected)
+            && checked.command == [0.; 3]
+            && self.map.as_ref().is_some_and(|source| source.same_body_query_view(&map.source))
         {
-            return Err(PlannerStep::Blocked(self.wait_reason.clone().unwrap()));
+            let route = crate::sampling_controller::Route::new(self.reference.as_ref().clone());
+            self.rejected_transition = route.blocked_transition(&map.snapshot, &config, state.position, state.yaw);
+            if self.rejected_transition.is_some() {
+                let reason = "局部曲线与剩余路线受实体阻挡，等待全局绕行".to_owned();
+                self.wait_reason = Some(reason.clone());
+                return Err(PlannerStep::Blocked(reason));
+            }
         }
         Ok(Twist2 {
             linear: Point2::new(checked.command[0], checked.command[1]),
@@ -881,7 +902,11 @@ impl NavPlanner for SurfaceFollower {
     fn step_at_goal(&mut self) -> Option<PlannerStep> {
         self.position_reached().then(|| self.step())
     }
+    fn rejected_transition(&self) -> Option<[[f64; 3]; 2]> {
+        self.rejected_transition
+    }
     fn step(&mut self) -> PlannerStep {
+        self.rejected_transition = None;
         self.execution_cycle_complete = false;
         if self.map.is_none() || self.odometry.is_none()
             || (self.reference.is_empty() && !self.position_reached()) {

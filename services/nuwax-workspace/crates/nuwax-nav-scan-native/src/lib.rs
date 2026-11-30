@@ -245,6 +245,8 @@ extern "C" {
     ) -> i32;
     fn nuwax_scan_snapshot_ground(map: *const c_void, config: *const Config, ground: *const f64, count: usize) -> *mut c_void;
     fn nuwax_scan_snapshot_destroy(map: *mut c_void);
+    fn nuwax_scan_departure_clear(snapshot: *const c_void, pose: *const f64,
+        padding: f64, task_boundary_checked: bool) -> bool;
     fn nuwax_scan_terminal_points(
         map: *const c_void, config: *const Config, goal: *const f64,
         yaw: f64, tolerance: f64,
@@ -403,6 +405,11 @@ impl CollisionSnapshot {
             nuwax_scan_snapshot_ground(self.0.0.as_ptr(), config, ground.as_ptr().cast(), ground.len())
         }).unwrap())))
     }
+    /// 核对短接入段的实体与禁行占据。task_boundary_checked 仅用于调用侧已完整核对任务边界时。
+    pub fn departure_clear(&self, pose: [f64; 4], padding: f64, task_boundary_checked: bool) -> bool {
+        unsafe { nuwax_scan_departure_clear(self.0.0.as_ptr(), pose.as_ptr(), padding, task_boundary_checked) }
+    }
+
     /// 为要求朝向的目标选择停点。
     pub fn terminal_points(
         &self, config: &Config, goal: [f64; 3], yaw: f64, tolerance: f64,

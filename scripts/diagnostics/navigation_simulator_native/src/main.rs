@@ -1094,6 +1094,7 @@ impl Simulation {
             goal:ExecutionGoal::Body(stamped(self.goal,self.time)), options:self.options,
             boundary:Arc::new(vec![]),
             actual:self.follower.refresh_execution_context(as_twist(self.applied)),
+            rejected_transition: self.follower.rejected_transition(),
             offset:scene.map.body_envelope().map_or(scene.config.follower.body_to_support_z_m,
                 |body|body.body_to_support_z_m),
         };
@@ -1108,9 +1109,21 @@ impl Simulation {
             return Ok(());
         }
         let started = Instant::now();
-        let route = scene.config.planner.route(
-            &scene.map, self.current, self.goal, self.options, &[], scene.config.follower.body_to_support_z_m, Some(&CANCEL),
-        ).map_err(|error|error.to_string());
+        let route = if let Some(edge) = input.rejected_transition.as_ref() {
+            scene.config.planner.route_progressive_avoiding(
+                &scene.map, self.current, self.goal, self.options, &[],
+                scene.config.follower.body_to_support_z_m, Some(&CANCEL), Some(edge),
+            ).and_then(|route| {
+                if route.kind == nuwax_nav_runtime::RouteKind::Complete {
+                    Ok(route.poses)
+                } else {
+                    Err("PCT未找到满足已知占据与机体尺寸的完整路径".into())
+                }
+            })
+        } else {
+            scene.config.planner.route(&scene.map, self.current, self.goal, self.options, &[],
+                scene.config.follower.body_to_support_z_m, Some(&CANCEL))
+        };
         self.last_plan_ms = started.elapsed().as_secs_f64() * 1000.;
         self.plans += 1;
         self.path = route?;
@@ -1165,7 +1178,7 @@ impl Simulation {
                 self.command = [0.; 3];
                 arriving = true;
             }
-            PlannerStep::ReplanRequired(reason) => {
+            PlannerStep::ReplanRequired(reason) | PlannerStep::Blocked(reason) => {
                 self.rejected_plan=Some(self.plans);
                 // 按当拍实际采用的速度刷新执行上下文，随后再进入制动。
                 self.rejected_context=self.follower.refresh_execution_context(as_twist(self.applied));
@@ -1410,6 +1423,7 @@ fn run() -> Result<(), String> {
         scenes.insert(specification.id.into(),scene);
     }
     native_door_scenarios::register(&config, &data, &mut scenes, &mut catalog)?;
+    native_door_scenarios::register_double_door(&config, &data, &mut scenes, &mut catalog)?;
         catalog
     };
     fs::write(

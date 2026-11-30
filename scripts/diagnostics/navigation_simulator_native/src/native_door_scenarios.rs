@@ -191,6 +191,42 @@ pub(super) fn register(
     Ok(())
 }
 
+/// 使用同一堵实体墙的两个门口，行进中可以封闭原短路线的下方门口。
+pub(super) fn register_double_door(
+    config: &SurfaceNavigationConfig,
+    data: &PathBuf,
+    scenes: &mut HashMap<String, Scene>,
+    catalog: &mut Value,
+) -> Result<(), String> {
+    let id = "native-double-door";
+    let mut points = crate::synthetic(false);
+    for x in 60..64 {
+        for y in -70_i32..70 {
+            if (y + 24).abs() < 9 || (y - 24).abs() < 9 {
+                continue;
+            }
+            for z in 0..17 {
+                points.push(((x as f32 + 0.5) * SOURCE_VOXEL_M,
+                    (y as f32 + 0.5) * SOURCE_VOXEL_M, (z as f32 + 0.5) * SOURCE_VOXEL_M));
+            }
+        }
+    }
+    let mut scene = Scene::make(id, "双门途中关闭", points, Vec::new(),
+        config.clone(), true, GroundEvidence::OccupiedVolume, data)?;
+    declare_solid_world(&mut scene)?;
+    let start = [0., -1.2, 0.4, 0.];
+    let goal = [7., -1.2, 0.4, 0.];
+    scene.cases = vec![json!({"id": id, "name": "两门开放时走近门",
+        "start":start, "goal":goal, "expected_reachable":true,"requires_orientation": false})];
+    scene.metadata["default_start"] = json!(start);
+    scene.metadata["default_goal"] = json!(goal);
+    scene.metadata["description"] = json!("原短路线走下门，行进 x=1.5 米后封下门，上门仍可通行。");
+    scene.metadata["closure"] = json!({"trigger_x_m":1.5,"x":3.1,"y":-1.2,"radius":0.5,"height":0.85});
+    catalog["scenes"].as_array_mut().unwrap().push(scene.metadata.clone());
+    scenes.insert(id.into(), scene);
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

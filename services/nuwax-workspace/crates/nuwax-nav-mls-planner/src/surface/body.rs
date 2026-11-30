@@ -2940,6 +2940,17 @@ impl SurfaceSnapshot {
             sources:vec![[x,y,z]],radius_m:0.0,max_residual_m:Some((layer.contact_interval[1]-layer.contact_interval[0])*0.5)}
     }
 
+    /// 原地支撑或新观测必须来自测到的地面，接续时不消费插值和沿途借用的高度。
+    pub fn observed_navigation_ground(&self, xy: [f64; 2], reference: f64) -> Option<f64> {
+        let recorded = self.direct_ground_query_recorded(xy, reference, None);
+        if recorded.state == GroundQueryState::Observed {
+            recorded.height
+        } else {
+            self.recent_ground_in_column(xy, reference)
+                .or_else(|| (recorded.state == GroundQueryState::LegacyGeometry).then_some(recorded.height).flatten())
+        }
+    }
+
     /// Shared terrain query. Missing samples are estimated only inside a bounded,
     /// connected same-plane neighbourhood; unknown never means occupied or free.
     /// Interpolation is lazy and cached per missing source column in this snapshot.

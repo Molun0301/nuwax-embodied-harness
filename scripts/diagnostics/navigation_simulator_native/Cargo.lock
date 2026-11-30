@@ -1231,6 +1231,7 @@ dependencies = [
  "nuwax-core",
  "nuwax-motion-safety-guard",
  "nuwax-nav-astar",
+ "nuwax-nav-control",
  "nuwax-nav-mls-planner",
  "nuwax-nav-pct-native",
  "nuwax-nav-scan-native",

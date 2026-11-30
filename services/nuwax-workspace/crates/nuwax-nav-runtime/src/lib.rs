@@ -42,6 +42,8 @@ use recovery::{RetreatStep, WalkedPath};
 mod sampling_controller;
 mod sampling_follower;
 mod surface_executor;
+/// 实测地面和既有任务边界的起点短接入。
+pub mod start_connection;
 pub mod surface_follower;
 pub use surface_executor::SurfaceExecutor;
 pub use nuwax_nav_mls_planner::SurfaceSnapshot;
@@ -532,6 +534,8 @@ pub trait NavPlanner: Send + 'static {
     fn observe_registered_frame(&mut self, _frame: Option<Arc<RegisteredFrame>>) {}
     /// 清空近期观测后的路线失效须在等待新帧前交给原重规划链路。
     fn has_pending_replan(&self) -> bool { false }
+    /// 本拍局部候选无法接回且实测占据证实被阻断的有向转接。
+    fn rejected_transition(&self) -> Option<[[f64; 3]; 2]> { None }
     /// 三维采样在开始执行路线后使用剩余距离的进展时限。
     fn uses_route_progress(&self) -> bool { false }
     /// 感知暂停时无法更新路线长度，仍保留该路线的进展期限。
@@ -589,6 +593,10 @@ impl BasicInProcessLocalBackend {
 }
 
 impl NavPlanner for BasicInProcessLocalBackend {
+    fn configure_boundary(&mut self, boundary: &[[f64; 2]]) {
+        self.0.configure_task_boundary(boundary);
+    }
+
     fn configure_goal(&mut self, goal:&PoseStamped, options:nuwax_nav_types_messages::GoalOptions)->Result<(),RuntimeError> {
         let options=nuwax_nav_types_messages::GoalOptions {allow_reverse:false,..options};
         self.0.configure_goal(goal.clone(),options).map_err(|reason| RuntimeError::InvalidInput {field:"goal_options",reason})
@@ -1199,6 +1207,7 @@ where
             zero_sent_rejection: false,
             locally_blocked: false,
             rejection_reason: None,
+            rejected_transition: None,
         });
         match intent.payload {
             LocalExecutionPayload::Command(twist) => {
@@ -1269,6 +1278,7 @@ where
     ) -> Result<(), RuntimeError> {
         self.apply_controller_twist(status_tx, Twist2::ZERO).await?;
         let current_context = self.planner.refresh_execution_context(Twist2::ZERO);
+        let rejected_transition = self.planner.rejected_transition();
         self.planner.stop();
         self.status.phase = SchedulerPhase::AwaitingPath;
         self.status.surface_replan_feedback = Some(SurfaceReplanFeedback {
@@ -1279,6 +1289,7 @@ where
             zero_sent_rejection: true,
             locally_blocked,
             rejection_reason: Some(reason.clone()),
+            rejected_transition,
         });
         self.status.message = format!("路径失效，零速请求已接受，等待更新路径: {reason}");
         self.publish_status(status_tx);

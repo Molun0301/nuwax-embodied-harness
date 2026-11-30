@@ -389,7 +389,8 @@ struct Planner {
     }
   }
   bool plan_region(const double* start,const double* goal,double margin,PctResult& result,
-                   CancelFn cancel,const void* user,bool progressive=false,bool allow_partial=false) {
+                   CancelFn cancel,const void* user,bool progressive=false,bool allow_partial=false,
+                   const double* rejected=nullptr) {
     astar.Reset();
     const double q=cfg.resolution,sg=start[2]-cfg.body_to_ground,gg=goal[2]-cfg.body_to_ground;
     int minx=static_cast<int>(std::floor((std::min(start[0],goal[0])-margin)/q));
@@ -507,6 +508,14 @@ struct Planner {
       const bool last=b->layer==gl&&b->idx[2]==gx&&b->idx[1]==gy;
       const double ax=first?start_x:(a->idx[2]+minx+0.5)*q,ay=first?start_y:(a->idx[1]+miny+0.5)*q;
       const double bx=last?goal_x:(b->idx[2]+minx+0.5)*q,by=last?goal_y:(b->idx[1]+miny+0.5)*q;
+      if(rejected) {
+        const auto cell=[q](double coordinate){return std::floor(coordinate/q);};
+        const auto matches=[&](double x,double y,double height,const double* endpoint){
+          return cell(x)==cell(endpoint[0]) && cell(y)==cell(endpoint[1])
+              && std::abs(height+cfg.body_to_ground-endpoint[2])<=cfg.point_resolution;
+        };
+        if(matches(ax,ay,a->height,rejected) && matches(bx,by,b->height,rejected+3))return false;
+      }
       return transition({ax,ay,a->height,bx,by,b->height});
     });
     astar.SetTraversalCost([&](const Node* a,const Node* b){
@@ -587,7 +596,7 @@ extern "C" void pct_replace_overlay(void* planner,const PctCell* cells,size_t nc
 extern "C" void pct_destroy(void* planner){delete static_cast<Planner*>(planner);}
 extern "C" void pct_result_free(PctResult* result){delete[] result->points;result->points=nullptr;}
 extern "C" int pct_plan(void* planner,const double* start,const double* goal,PctResult* result,
-                         CancelFn cancel,const void* user,bool progressive,char* err,size_t cap,
+                         CancelFn cancel,const void* user,bool progressive,const double* rejected,char* err,size_t cap,
                          CollisionEvidence* evidence){
   const CollisionEvidenceScope capture(evidence);
   const auto begin=std::chrono::steady_clock::now();
@@ -606,7 +615,7 @@ extern "C" int pct_plan(void* planner,const double* start,const double* goal,Pct
     }
     for(;;){
       if(cancel&&cancel(user)){error(err,cap,"PCT规划已取消");return 2;}
-      if(p.plan_region(start,goal,margin,*result,cancel,user,progressive,progressive && margin>=full)){
+      if(p.plan_region(start,goal,margin,*result,cancel,user,progressive,progressive && margin>=full,rejected)){
         result->elapsed_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();return 0;
       }
       if(p.astar.Cancelled()||(cancel&&cancel(user))){error(err,cap,"PCT规划已取消");return 2;}
@@ -854,7 +863,7 @@ extern "C" int pct_multi_goal_cost(void* search,const double* start,const double
   if(cancel&&cancel(user)){error(err,cap,"PCT规划已取消");return 2;}
   ++s.transitions.stats.exact_queries;
   const auto began=std::chrono::steady_clock::now();
-  const int status=pct_plan(&s.planner,start,goal,&route,cancel,user,false,err,cap,evidence);
+  const int status=pct_plan(&s.planner,start,goal,&route,cancel,user,false,nullptr,err,cap,evidence);
   s.transitions.stats.exact_elapsed_ms+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-began).count();
   if(status==0) {
     cost->cost=0;cost->yaw=0;cost->elapsed_ms=route.elapsed_ms;cost->expanded=route.expanded;

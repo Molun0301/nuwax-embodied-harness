@@ -28,7 +28,7 @@ async fn held_global_owner_keeps_unchanged_mask_work_but_changed_mask_retires_it
     let retired = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
     let (a, b, c) = (entered.clone(), retired.clone(), calls.clone());
-    let computer: SurfacePathComputer = Arc::new(move |map, pose, goal, configured| {
+    let computer: SurfacePathComputer = Arc::new(move |map, pose, goal, configured, _rejected| {
         if c.fetch_add(1, Ordering::SeqCst) == 0 {
             a.store(true, Ordering::SeqCst);
             let deadline=Instant::now()+Duration::from_secs(10);

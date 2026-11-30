@@ -203,6 +203,7 @@ unsafe extern "C" {
         cancel: extern "C" fn(*const c_void) -> bool,
         user: *const c_void,
         progressive: bool,
+        rejected: *const f64,
         err: *mut c_char,
         cap: usize,
         evidence: *mut CollisionEvidence,
@@ -420,7 +421,7 @@ impl Planner {
         (cells, bands)
     }
     pub fn plan(&mut self, start: impl Into<CollisionLogPose>, goal: impl Into<CollisionLogPose>) -> Result<Route, String> {
-        self.plan_inner(start.into(), goal.into(), std::ptr::null(), false)
+        self.plan_inner(start.into(), goal.into(), std::ptr::null(), false, None)
     }
     pub fn plan_cancellable(
         &mut self,
@@ -428,12 +429,23 @@ impl Planner {
         goal: impl Into<CollisionLogPose>,
         cancel: &AtomicBool,
     ) -> Result<Route, String> {
-        self.plan_inner(start.into(), goal.into(), (cancel as *const AtomicBool).cast(), false)
+        self.plan_inner(start.into(), goal.into(), (cancel as *const AtomicBool).cast(), false, None)
     }
     /// 完整路线优先；失败时返回本次搜索已展开区域内三维距离最近的可达格。
     pub fn plan_progressive(&mut self, start: impl Into<CollisionLogPose>, goal: impl Into<CollisionLogPose>,
         cancel: Option<&AtomicBool>) -> Result<Route, String> {
-        self.plan_inner(start.into(), goal.into(), cancel.map_or(std::ptr::null(), |flag| (flag as *const AtomicBool).cast()), true)
+        self.plan_progressive_avoiding(start, goal, cancel, None)
+    }
+    /// 本次导航搜索避开局部已证实走不通的有向转接。
+    pub fn plan_progressive_avoiding(
+        &mut self,
+        start: impl Into<CollisionLogPose>,
+        goal: impl Into<CollisionLogPose>,
+        cancel: Option<&AtomicBool>,
+        rejected: Option<&[[f64; 3]; 2]>,
+    ) -> Result<Route, String> {
+        self.plan_inner(start.into(), goal.into(),
+            cancel.map_or(std::ptr::null(), |flag| (flag as *const AtomicBool).cast()), true, rejected)
     }
     fn plan_inner(
         &mut self,
@@ -441,6 +453,7 @@ impl Planner {
         goal: CollisionLogPose,
         cancel: *const c_void,
         progressive: bool,
+        rejected: Option<&[[f64; 3]; 2]>,
     ) -> Result<Route, String> {
         let mut result = ResultRaw::default();
         let mut error = [0; 512];
@@ -457,6 +470,7 @@ impl Planner {
                 cancelled,
                 cancel,
                 progressive,
+                rejected.map_or(std::ptr::null(), |edge| edge.as_ptr().cast()),
                 error.as_mut_ptr(),
                 error.len(),
                 output,
@@ -531,6 +545,22 @@ mod tests {
         assert!(route.path.iter().all(|point|cells.iter().any(|cell|
             cell.x==(point[0]/0.1).floor() as i32 && cell.y==(point[1]/0.1).floor() as i32)));
         assert!(route.expanded>0);
+    }
+
+    #[test]
+    fn a_rejected_transition_is_directional_and_only_affects_this_request() {
+        let cells = flat_cells(0..40, -6..7);
+        let mut planner = Planner::from_cells(config(), &cells, &[]).unwrap();
+        let start = [0.35, 0.05, 0.4];
+        let goal = [3.65, 0.05, 0.4];
+        let original = planner.plan_progressive(start, goal, None).unwrap();
+        let edge = [original.path[5], original.path[6]];
+        let avoids = planner.plan_progressive_avoiding(start, goal, None, Some(&edge)).unwrap();
+        assert_eq!(avoids.kind, RouteKind::Complete);
+        assert!(!avoids.path.windows(2).any(|pair| pair == edge));
+        let back = planner.plan_progressive_avoiding(edge[1], edge[0], None, Some(&edge)).unwrap();
+        assert_eq!(back.path, vec![edge[1], edge[0]]);
+        assert_eq!(planner.plan_progressive(start, goal, None).unwrap().path, original.path);
     }
 
     #[test]

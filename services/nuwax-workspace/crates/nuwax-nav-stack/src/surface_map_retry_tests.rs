@@ -77,7 +77,7 @@ async fn active(
     probe: &Arc<Probe>,
 ) -> (Harness, schema::NavigationMap3D, schema::NavigationGoal, i64) {
     let mut harness = Harness::start_with_components(
-        Arc::new(|m,p,g,c|body_path(m,p,g,c).map(SurfacePlan::complete)),
+        Arc::new(|m,p,g,c,_rejected|body_path(m,p,g,c).map(SurfacePlan::complete)),
         Duration::from_millis(25),
         config(),
         true,
@@ -396,7 +396,7 @@ async fn candidate_failure_without_installed_map_waits_then_retries_same_root() 
     let probe = Probe::new();
     probe.failing_revision.store(i64::MAX, Ordering::Release);
     let mut harness = Harness::start_with_components(
-        Arc::new(|m,p,g,c|body_path(m,p,g,c).map(SurfacePlan::complete)),
+        Arc::new(|m,p,g,c,_rejected|body_path(m,p,g,c).map(SurfacePlan::complete)),
         Duration::from_millis(25), config(), true, Some(probe.computer()),
         nuwax_nav_runtime::SchedulerConfig::default(),
     ).await;

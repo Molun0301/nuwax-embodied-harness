@@ -161,6 +161,7 @@ pub struct LocalPlanner {
     path_clearance: Option<PathClearance>,
     costmap: Option<CostMap2D>,
     robot_geometry: nuwax_nav_types_messages::RobotGeometry,
+    task_boundary: Vec<[f64; 2]>,
     /// 上次 navigation_costmap 发布时间
     last_navigation_costmap_at: Option<nuwax_nav_types_messages::clock::Instant>,
     /// navigation_costmap 订阅者列表(sync stub;见 type alias 注释)
@@ -226,10 +227,16 @@ impl LocalPlanner {
             path_clearance: None,
             costmap: None,
             robot_geometry: geometry,
+            task_boundary: Vec::new(),
             last_navigation_costmap_at: None,
             navigation_costmap_subs: Vec::new(),
             last_goal_reached: GoalReached::default(),
         }
+    }
+
+    /// 原导航目标的任务边界，局部每拍与占据约束一起核对。
+    pub fn configure_task_boundary(&mut self, boundary: &[[f64; 2]]) {
+        self.task_boundary = boundary.to_vec();
     }
 
     /// 原目标和容差与路径分开保存，不能把近似路径终点当作用户目标。

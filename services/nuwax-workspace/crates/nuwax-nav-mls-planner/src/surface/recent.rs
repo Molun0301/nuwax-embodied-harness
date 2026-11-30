@@ -71,6 +71,16 @@ impl SurfaceSnapshot {
         (ground, obstacles)
     }
 
+    /// 查询同一精细列内已标为地面的近期回波，保留实际高度。
+    pub(super) fn recent_ground_in_column(&self, xy: [f64; 2], height: f64) -> Option<f64> {
+        let recent = self.recent_obstacles.as_ref()?;
+        let [x, y] = xy.map(|value| (value / recent.size).floor() as i32);
+        recent.frames.iter().filter_map(|frame| frame.columns.get(&[x, y])
+            .map(|heights| heights.iter().filter_map(move |&z| frame.surface_points.get(&[x, y, z]))))
+            .flatten().flatten().map(|point| point[2])
+            .min_by(|a, b| (a - height).abs().total_cmp(&(b - height).abs()))
+    }
+
     /// Replace the live obstacle view from one admitted, fully domain-checked cloud.
     /// Indices are original PointCloud2 indices. Zero retention keeps only this frame.
     /// At most eight immutable frames are retained, independently of terrain identity.

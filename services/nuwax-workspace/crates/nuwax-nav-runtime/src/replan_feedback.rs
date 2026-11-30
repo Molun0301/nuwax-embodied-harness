@@ -31,6 +31,8 @@ pub struct SurfaceReplanFeedback {
     pub locally_blocked: bool,
     /// 原局部拒绝的具名原因，只在零速请求被接受后随原路径发布。
     pub rejection_reason: Option<String>,
+    /// 已在实际碰撞快照上证实受阻的路线有向边。
+    pub rejected_transition: Option<[[f64; 3]; 2]>,
 }
 /// 全局规划实际使用的输入。
 #[derive(Clone)]
@@ -49,6 +51,8 @@ pub struct SurfaceReplanInput {
     pub actual: Option<Arc<ActualExecutionContext>>,
     /// 实际机体到地面距离。
     pub offset: f64,
+    /// 源观测仍有效时，本次搜索避开的路线转接。
+    pub rejected_transition: Option<[[f64; 3]; 2]>,
 }
 /// 排除传输时刻，保留全部位置及朝向。
 pub fn same_pose(a: &PoseStamped, b: &PoseStamped) -> bool {
@@ -88,6 +92,7 @@ impl SurfaceReplanInput {
             && self.options == other.options
             && self.boundary == other.boundary
             && self.offset.to_bits() == other.offset.to_bits()
+            && self.rejected_transition == other.rejected_transition
     }
 }
 /// One published success, not an unbounded history or a blocked-state database.

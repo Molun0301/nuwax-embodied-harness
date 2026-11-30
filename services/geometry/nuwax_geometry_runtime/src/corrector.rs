@@ -10,8 +10,8 @@ use nuwax_mapping::loop_closure::{
     ProcessFrameResult,
 };
 use nuwax_mapping::relocalization::{
-    score_relocalization, relocation_pipeline_cached, local_registration,
-    RelocalizationConfig, SourceCloud, TargetCache,
+    score_relocalization, relocation_pipeline_cached, relocation_near_seed, local_registration,
+    RelocalizationConfig, RelocalizationScore, SourceCloud, TargetCache,
 };
 use std::sync::Arc;
 
@@ -241,9 +241,10 @@ impl Corrector {
                         None => {
                             let mut receiver = nuwax_map_chunks::Receiver::new(target.repository.clone());
                             let mut target_points = Vec::new();
+                            let mut ground_points = Vec::new();
                             let size = f64::from(target.manifest().voxel_size_m);
                             for reference in &target.manifest().blocks {
-                                let block = receiver.block(reference)?;
+                                let (block, ground) = receiver.ground_parts(reference)?;
                                 if (target_points.len() + block.len()) * std::mem::size_of::<Point3<f64>>()
                                     > 120 * 1024 * 1024
                                 {
@@ -263,9 +264,21 @@ impl Corrector {
                                             )
                                         }),
                                 );
+                                ground_points.extend(ground.iter().filter_map(|(_, record)| {
+                                    let nuwax_map_chunks::GroundRecordRef::HeightfieldV1(fragment) = record else {
+                                        return None;
+                                    };
+                                    let [x, y, _] = fragment.anchor;
+                                    Some(Point3::new(
+                                        (f64::from(x) + 0.5) * size,
+                                        (f64::from(y) + 0.5) * size,
+                                        fragment.height_m,
+                                    ))
+                                }));
                             }
-                            Arc::new(TargetCache::new(
+                            Arc::new(TargetCache::with_ground(
                                 &target_points,
+                                ground_points,
                                 RelocalizationConfig::default(),
                             ))
                         }
@@ -335,7 +348,7 @@ impl Corrector {
         result
     }
 }
-/// 调用方初值独占局部阶段；没有调用方初值时依次使用当前变换和保存位姿。
+/// 调用方初值独占近域搜索；没有调用方初值时依次使用当前变换和保存位姿。
 /// 第二项为真表示自动得到，结果要求水平约束度。
 fn relocalization_initials(
     current: Isometry3<f64>,
@@ -375,49 +388,41 @@ fn compute_relocalization(
     odom: Isometry3<f64>,
     attempts: &mut Vec<String>,
 ) -> (Isometry3<f64>, f64, Outcome) {
-    let config = RelocalizationConfig::default();
-    let mut one_direction = false;
-    let mut last = (Isometry3::identity(), 0.0);
-    for (index, (initial, automatic)) in initials.iter().enumerate() {
-        let origin = match (*automatic, index) {
-            (false, _) => "调用方初值",
-            (true, 0) => "当前 map→odom",
-            (true, _) => "保存的最后位姿",
-        };
-        let local = match local_registration(source, target, *initial, odom) {
-            Ok(local) => local,
-            Err(error) => {
-                attempts.push(format!("来源={origin}，墙面适配度=未计算，射线穿透比例=未计算，水平约束度=未计算，拒绝：局部配准出错：{error}"));
-                continue;
+    let global = if let Some((seed, false)) = initials.first() {
+        relocation_near_seed(source, target, odom, *seed)
+    } else {
+        let mut priors = Vec::with_capacity(initials.len());
+        let mut best_local: Option<(Isometry3<f64>, RelocalizationScore)> = None;
+        for (index, (initial, _)) in initials.iter().enumerate() {
+            let origin = if index == 0 { "当前 map→odom" } else { "保存的最后位姿" };
+            let local = match local_registration(source, target, *initial, odom) {
+                Ok(local) => local,
+                Err(error) => {
+                    attempts.push(format!("来源={origin}，墙面适配度=未计算，射线穿透比例=未计算，水平约束度=未计算，拒绝：局部配准出错：{error}"));
+                    continue;
+                }
+            };
+            let transform = local.transformation;
+            let score = score_relocalization(source, transform, target);
+            attempts.push(score.diagnostic(origin, &transform, "作为整图搜索下限"));
+            priors.push(transform);
+            if best_local.is_none_or(|(_, best)| {
+                score.wall_fitness.total_cmp(&best.wall_fitness)
+                    .then(best.penetration.total_cmp(&score.penetration))
+                    .is_gt()
+            }) {
+                best_local = Some((transform, score));
             }
-        };
-        let transform = local.transformation;
-        let score = score_relocalization(source, transform, target);
-        last = (transform, score.wall_fitness);
-        if !score.accepts(&transform) {
-            attempts.push(score.diagnostic(
-                origin,
-                &transform,
-                &format!("拒绝：{}", score.rejection_reason(&transform)),
-            ));
-            continue;
         }
-        if *automatic && !score.constrained() {
-            one_direction = true;
-            attempts.push(score.diagnostic(origin, &transform, "拒绝：水平约束度未达到0.05"));
-            continue;
-        }
-        attempts.push(score.diagnostic(origin, &transform, "接受"));
-        return (transform, score.wall_fitness, Outcome::Accepted);
-    }
-    if initials.iter().any(|(_, automatic)| !automatic) {
-        return (last.0, last.1, Outcome::Unmatched);
-    }
-    let global = relocation_pipeline_cached(source, target, config);
+        let confirmed_local = best_local
+            .filter(|(pose, score)| score.accepts(pose) && score.constrained())
+            .map(|(pose, _)| pose);
+        relocation_pipeline_cached(source, target, odom, &priors, confirmed_local)
+    };
     attempts.extend(global.attempts);
     let outcome = if global.registration.converged {
         Outcome::Accepted
-    } else if one_direction || global.one_direction {
+    } else if global.one_direction {
         Outcome::OneDirection
     } else if global.ambiguous {
         Outcome::Ambiguous

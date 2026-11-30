@@ -161,12 +161,11 @@ fn corridor_keeps_unconstrained_translation_and_corrects_across_walls() {
     );
 }
 
-async fn loaded_session() -> super::super::Session {
+async fn loaded_session(points: &[Point3<f64>]) -> super::super::Session {
     use crate::mapper::MapperConfig;
     use crate::proto::SessionPhase;
-    let points = room();
     let mapper = Mapper::start(1501, MapperConfig::default()).unwrap();
-    let mut input = frame(&points, Isometry3::identity(), Isometry3::identity(), 1);
+    let mut input = frame(points, Isometry3::identity(), Isometry3::identity(), 1);
     input.session_id = 1501;
     mapper.feed(input);
     let snapshot = mapper.snapshot().await.unwrap();
@@ -174,18 +173,23 @@ async fn loaded_session() -> super::super::Session {
     let loaded = Mapper::load(1502, MapperConfig::default(), snapshot, true).unwrap();
     let mut session = super::super::tests::actor(loaded.clone(), std::path::PathBuf::new()).await;
     session.install(loaded, SessionPhase::Loaded);
-    session.relocalization_target = Some(Arc::new(TargetCache::new(&points, Default::default())));
+    let ground = points.iter().filter(|point| point.z == -1.0).copied().collect();
+    session.relocalization_target = Some(Arc::new(TargetCache::with_ground(
+        points,
+        ground,
+        Default::default(),
+    )));
     session
 }
 
 #[tokio::test]
 async fn quality_warns_after_ten_bad_rounds_and_recovers_without_changing_phase_or_goal() {
     use crate::proto::{GoalStatus, NavigationGoal, NavigationStatus, SessionPhase};
-    let mut session = loaded_session().await;
+    let points = room();
+    let mut session = loaded_session(&points).await;
     let mapper = session.mapper().unwrap();
     session.install(mapper.clone(), SessionPhase::Localized);
     session.start_localizer(mapper.clone());
-    let points = room();
     let wrong: Vec<_> = points
         .iter()
         .map(|p| Point3::new(p.x * 1.8, p.y * 1.6, p.z))
@@ -249,9 +253,20 @@ async fn quality_warns_after_ten_bad_rounds_and_recovers_without_changing_phase_
 #[tokio::test]
 async fn relocalization_stops_old_writer_restarts_on_success_and_failure_leaves_no_writer() {
     use crate::proto::{RelocalizeRequest, SessionPhase};
-    let mut session = loaded_session().await;
+    let mut points = room();
+    // 提供同一侧的墙角，让全局阶段能辨别朝向并获得可采用的位姿。
+    for height in 0..21 {
+        let z = -0.95 + height as f64 * 0.13;
+        for offset in 0..21 {
+            let offset = offset as f64 * 0.13;
+            points.extend([
+                Point3::new(-1.8, -1.7 + offset, z),
+                Point3::new(-1.8 + offset, -1.7, z),
+            ]);
+        }
+    }
+    let mut session = loaded_session(&points).await;
     let mapper = session.mapper().unwrap();
-    let points = room();
     let publish = |session: &super::super::Session| {
         let odom = Isometry3::translation(0.02, 0.0, 0.0);
         let mut input = frame(&points, Isometry3::identity(), odom, 999);
@@ -832,7 +847,7 @@ fn pending_relocalization_command_has_no_tracking_writes() {
         .build()
         .unwrap();
     runtime.block_on(async {
-        let mut session = loaded_session().await;
+        let mut session = loaded_session(&room()).await;
         let mapper = session.mapper().unwrap();
         session.install(mapper.clone(), SessionPhase::Localized);
         let mut input = frame(

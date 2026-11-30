@@ -11,8 +11,6 @@ struct OnlinePgoOptions {
     int64_t runtime_generation{0};
     int64_t backend_generation{0};
     std::string request_channel;
-    std::string result_channel;
-    std::string status_channel;
     std::string cancel_channel;
     Config graph;
     double loop_search_radius_m{1.0};

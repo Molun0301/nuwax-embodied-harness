@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# 清单读取到发布属于同一轮，后续运行才能直接复用已发布的程序。
+concurrency:
+  group: neh-prebuilt-build-and-publish
+  queue: max
+
 jobs:
   build:
     name: 预编译 ${{ matrix.platform }}
@@ -115,7 +120,7 @@ jobs:
       contents: write
     concurrency:
       group: neh-prebuilt-release-publish
-      cancel-in-progress: false
+      queue: max
     steps:
       - uses: actions/checkout@v4
         with:

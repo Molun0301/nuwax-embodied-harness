@@ -235,7 +235,9 @@ fn compute_for_test(
     initial: Isometry3<f64>,
 ) -> (Isometry3<f64>, f64, bool) {
     let source = SourceCloud::from_rays(source.iter().map(|p| (*p, Point3::origin())));
-    let target = TargetCache::new(target, RelocalizationConfig::default());
+    let min = target.iter().map(|point| point.z).fold(f64::INFINITY, f64::min);
+    let ground = target.iter().filter(|point| point.z <= min + 0.02).copied().collect();
+    let target = TargetCache::with_ground(target, ground, RelocalizationConfig::default());
     let (pose, fitness, outcome) =
         compute_relocalization(&source, &target, &[(initial, true)], Isometry3::identity(), &mut Vec::new());
     (pose, fitness, outcome == Outcome::Accepted)
@@ -314,6 +316,19 @@ fn local_consensus_source() -> Vec<Point3<f64>> {
     }
     points
 }
+fn asymmetric_consensus_source() -> Vec<Point3<f64>> {
+    let mut points = local_consensus_source();
+    for z in 0..21 {
+        let z = -0.95 + z as f64 * 0.13;
+        for step in 0..21 {
+            let step = step as f64 * 0.13;
+            points.push(Point3::new(-1.8, -1.7 + step, z));
+            points.push(Point3::new(-1.8 + step, -1.7, z));
+        }
+    }
+    points
+}
+
 fn assert_transform(actual: Isometry3<f64>, expected: Isometry3<f64>) {
     let error = actual.inverse() * expected;
     assert!(
@@ -328,7 +343,7 @@ fn assert_transform(actual: Isometry3<f64>, expected: Isometry3<f64>) {
 
 #[test]
 fn relocalization_local_consensus_accepts_supported_seed() {
-    let source = local_consensus_source();
+    let source = asymmetric_consensus_source();
     let truth = Isometry3::from_parts(
         Translation3::new(31.0, 18.0, 0.2),
         UnitQuaternion::from_euler_angles(0.0, 0.0, 0.7),
@@ -350,10 +365,11 @@ fn relocalization_local_consensus_accepts_supported_seed() {
 
 #[test]
 fn relocalization_local_consensus_uses_second_initial_after_first_fails() {
-    let points = local_consensus_source();
+    let points = asymmetric_consensus_source();
     let truth = Isometry3::translation(80.0, 60.0, 0.2);
     let target_points: Vec<_> = points.iter().map(|p| truth * p).collect();
-    let target = TargetCache::new(&target_points, RelocalizationConfig::default());
+    let ground = points.iter().filter(|p| p.z == -1.0).map(|p| truth * p).collect();
+    let target = TargetCache::with_ground(&target_points, ground, RelocalizationConfig::default());
     let source = SourceCloud::from_rays(points.iter().map(|p| (*p, Point3::origin())));
     let odom = Isometry3::identity();
     let first = local_registration(&source, &target, odom, odom).unwrap();
@@ -369,14 +385,14 @@ fn relocalization_local_consensus_uses_second_initial_after_first_fails() {
         compute_relocalization(&source, &target, &initials, odom, &mut attempts);
     assert_eq!(outcome, Outcome::Accepted);
     assert_transform(actual, truth);
-    assert_eq!(attempts.len(), 2, "{attempts:?}");
-    assert!(attempts[0].contains("来源=当前 map→odom") && attempts[0].contains("拒绝"));
-    assert!(attempts[1].contains("来源=保存的最后位姿") && attempts[1].contains("接受"));
+    assert!(attempts[0].contains("来源=当前 map→odom") && attempts[0].contains("作为整图搜索下限"));
+    assert!(attempts[1].contains("来源=保存的最后位姿") && attempts[1].contains("作为整图搜索下限"));
+    assert!(attempts[2..].iter().any(|line| line.contains("全局") && line.ends_with("，接受")), "{attempts:?}");
 }
 
 #[test]
 fn relocalization_local_error_continues_to_second_initial_and_then_global() {
-    let points = local_consensus_source();
+    let points = asymmetric_consensus_source();
     let mut target_points = points.clone();
     // 远处目标在双精度中有限，超过原生点云单精度范围，用于触发现有内核错误通道。
     target_points.extend(points.iter().map(|p| Point3::new(1e40, p.y, p.z)));
@@ -391,7 +407,7 @@ fn relocalization_local_error_continues_to_second_initial_and_then_global() {
     assert_eq!(outcome, Outcome::Accepted);
     assert!(fitness >= 0.45);
     assert_transform(pose, odom);
-    let global = relocation_pipeline_cached(&source, &target, odom, None);
+    let global = relocation_pipeline_cached(&source, &target, odom, &[]);
     assert!(global.fitness >= 0.45);
     let actual = compute_relocalization(&source, &target, &[(bad, true), (bad, true)], odom, &mut Vec::new());
     assert_eq!(actual.0, global.registration.transformation);
@@ -401,13 +417,14 @@ fn relocalization_local_error_continues_to_second_initial_and_then_global() {
 
 #[test]
 fn relocalization_local_consensus_preserves_nonzero_anchor_and_reuses_registration() {
-    let points = local_consensus_source();
+    let points = asymmetric_consensus_source();
     let truth = Isometry3::from_parts(
         Translation3::new(2.0, -3.0, 0.4),
         UnitQuaternion::from_euler_angles(0.0, 0.0, 0.7),
     );
     let target_points: Vec<_> = points.iter().map(|p| truth * p).collect();
-    let target = TargetCache::new(&target_points, RelocalizationConfig::default());
+    let ground = points.iter().filter(|p| p.z == -1.0).map(|p| truth * p).collect();
+    let target = TargetCache::with_ground(&target_points, ground, RelocalizationConfig::default());
     let source = SourceCloud::from_rays(points.iter().map(|p| (*p, Point3::origin())));
     let mut registration =
         Isometry3::from_parts(Translation3::new(2.03, -3.02, 0.41), truth.rotation);
@@ -436,7 +453,7 @@ fn relocalization_local_consensus_rejects_tilted_estimate() {
 async fn relocalization_global_ambiguity_keeps_mapper_transform_and_exact_message() {
     use crate::mapper::MapperConfig;
     use tracing::instrument::WithSubscriber;
-    let source = local_consensus_source();
+    let source = asymmetric_consensus_source();
     let a = Isometry3::translation(6.0, 0.0, 0.0);
     let b = Isometry3::translation(18.0, 0.0, 0.0);
     let mut frame = crate::mapper::tests::room_frame(991, 1_000_000_000);
@@ -448,6 +465,13 @@ async fn relocalization_global_ambiguity_keeps_mapper_transform_and_exact_messag
         .collect();
     let mut config = MapperConfig::default();
     config.confirmation.standing_ground_z_m = -1.0;
+    // 房间甲的保存初值能通过旧局部判定，整图还要比较同样吻合的房间乙。
+    let cloud = SourceCloud::from_rays(source.iter().map(|p| (*p, Point3::origin())));
+    let occupied: Vec<_> = source.iter().flat_map(|p| [a * p, b * p]).collect();
+    let local_target = TargetCache::new(&occupied, RelocalizationConfig::default());
+    let local = local_registration(&cloud, &local_target, a, Isometry3::identity()).unwrap();
+    let score = score_relocalization(&cloud, local.transformation, &local_target);
+    assert!(score.accepts(&local.transformation) && score.constrained(), "{score:?}");
     let mapper = Mapper::start(991, config.clone()).unwrap();
     mapper.feed(frame);
     let snapshot = mapper.snapshot().await.unwrap();
@@ -459,7 +483,7 @@ async fn relocalization_global_ambiguity_keeps_mapper_transform_and_exact_messag
     current.points_body = source.iter().map(|p| [p.x, p.y, p.z]).collect();
     current.ray_origin_body = [0.0; 3];
     let (buffer, subscriber) = relocalization_log_capture();
-    let result = Corrector::relocalize(&loaded, vec![current], &mut None, None, None)
+    let result = Corrector::relocalize(&loaded, vec![current], &mut None, Some(a), None)
         .with_subscriber(subscriber).await.unwrap();
     assert!(!result.succeeded);
     assert_eq!(
@@ -470,7 +494,7 @@ async fn relocalization_global_ambiguity_keeps_mapper_transform_and_exact_messag
     assert_eq!(loaded.map_from_odom(), before);
     let attempts = assert_relocalization_log(&buffer, &result.message);
     assert!(attempts.contains("来源=当前 map→odom"));
-    assert!(!attempts.contains("来源=保存的最后位姿"));
+    assert!(attempts.contains("来源=保存的最后位姿") && attempts.contains("作为整图搜索下限"));
     assert!(attempts.contains("来源=全局第") && attempts.contains("精配准"));
     assert!(attempts.contains("拒绝：两个不同位置同样吻合，存在歧义"));
     loaded.shutdown().await.unwrap();
@@ -533,7 +557,7 @@ async fn one_direction_walls_reject_automatic_results_but_accept_a_caller_seed()
     assert!(score.accepts(&wrong) && !score.constrained(), "{score:?}");
     assert!((wrong.translation.y - 4.0).abs() < 0.2, "{wrong:?}");
     // 全局阶段单独看：最好的候选满足原有条件，只差水平约束度，不接受。
-    let global = relocation_pipeline_cached(&source, &target, Isometry3::identity(), None);
+    let global = relocation_pipeline_cached(&source, &target, Isometry3::identity(), &[]);
     assert!(!global.registration.converged && global.one_direction, "{global:?}");
     let result = Corrector::relocalize(&loaded, vec![current.clone()], &mut None, Some(saved), None)
         .await

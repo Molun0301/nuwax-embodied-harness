@@ -571,9 +571,9 @@ pub fn relocation_pipeline_cached(
     source: &SourceCloud,
     target: &TargetCache,
     odom: Isometry3<f64>,
-    prior: Option<Isometry3<f64>>,
+    priors: &[Isometry3<f64>],
 ) -> RelocalizationResult {
-    search_relocalization(source, target, odom, None, prior)
+    search_relocalization(source, target, odom, None, priors)
 }
 
 /// 用同一占据搜索核心在调用方给出的位姿邻域内寻找候选。
@@ -587,7 +587,7 @@ pub fn relocation_near_seed(
         position: (seed * odom).translation.vector,
         yaw: seed.rotation.euler_angles().2,
     };
-    search_relocalization(source, target, odom, Some(region), None)
+    search_relocalization(source, target, odom, Some(region), &[])
 }
 
 fn search_relocalization(
@@ -595,7 +595,7 @@ fn search_relocalization(
     target: &TargetCache,
     odom: Isometry3<f64>,
     region: Option<SeedRegion>,
-    prior: Option<Isometry3<f64>>,
+    priors: &[Isometry3<f64>],
 ) -> RelocalizationResult {
     let body = odom.translation.vector;
     let mut ground: Vec<_> = source
@@ -619,7 +619,7 @@ fn search_relocalization(
     let candidates = ground.get(ground.len() / 2).map_or_else(Vec::new, |&z| {
         target
             .global()
-            .best_positions(&walls, Point3::new(body.x, body.y, z), region, prior)
+            .best_positions(&walls, Point3::new(body.x, body.y, z), region, priors)
     });
     finish_global_candidates(source, target, odom, &candidates, region.is_none())
 }
@@ -873,7 +873,7 @@ mod tests {
             .collect();
         let target = TargetCache::with_ground(&target, ground, config);
         let odom = Isometry3::identity();
-        let result = relocation_pipeline_cached(&source, &target, odom, None);
+        let result = relocation_pipeline_cached(&source, &target, odom, &[]);
         assert!(
             !result.registration.converged && result.ambiguous,
             "相同房间须报告歧义：{result:?}"
@@ -1112,9 +1112,9 @@ mod tests {
                 .accepts(&local.transformation));
             assert!(target.global.get().is_none());
         }
-        let _ = relocation_pipeline_cached(&source, &target, odom, None);
+        let _ = relocation_pipeline_cached(&source, &target, odom, &[]);
         let first = target.global.get().unwrap();
-        let _ = relocation_pipeline_cached(&source, &target, odom, None);
+        let _ = relocation_pipeline_cached(&source, &target, odom, &[]);
         assert!(std::ptr::eq(first, target.global.get().unwrap()));
         assert_eq!(builds::counts(), vec![("精细点云".into(), 1)]);
         builds::watch(Vec::new());

@@ -164,7 +164,7 @@ impl GlobalTarget {
         walls: &[Point3<f64>],
         reference: Point3<f64>,
         region: Option<SeedRegion>,
-        prior: Option<Isometry3<f64>>,
+        priors: &[Isometry3<f64>],
     ) -> Vec<Isometry3<f64>> {
         if walls.is_empty() || self.translations[0].is_empty() {
             return Vec::new();
@@ -187,7 +187,10 @@ impl GlobalTarget {
         let group_size = coarse_yaws.div_ceil(YAW_GROUPS);
 
         // 初值必须投影到搜索格后用同一占据计数，所得分数才是可达到的下界。
-        let prior = prior.map(|pose| search.project_prior(pose, reference));
+        let prior = priors
+            .iter()
+            .map(|&pose| search.project_prior(pose, reference))
+            .max();
         let initial_score = AtomicUsize::new(prior.map_or(0, |candidate| candidate.score));
         let mut groups: Vec<_> = (0..coarse_yaws.div_ceil(group_size))
             .into_par_iter()
@@ -736,7 +739,7 @@ mod tests {
         let layers = [ground, ground - Vector3::new(0.0, 0.0, 2.0)];
         for size in [0.1, 0.2] {
             let search = GlobalTarget::new(&target, &layers, size);
-            let results = search.best_positions(&walls, reference, None, None);
+            let results = search.best_positions(&walls, reference, None, &[]);
             let best = results[0];
             let single_thread = rayon::ThreadPoolBuilder::new()
                 .num_threads(1)
@@ -744,12 +747,7 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 results,
-                single_thread.install(|| search.best_positions(
-                    &walls,
-                    reference,
-                    None,
-                    Some(truth)
-                ))
+                single_thread.install(|| search.best_positions(&walls, reference, None, &[truth]))
             );
             assert!((best * reference - ground).norm() < 0.12, "{best:?}");
             assert!(
@@ -768,7 +766,7 @@ mod tests {
                     || (best.rotation.inverse() * results[1].rotation).angle() > EXCLUSION_YAW
             );
             assert!(GlobalTarget::new(&target, &[], size)
-                .best_positions(&walls, reference, None, None)
+                .best_positions(&walls, reference, None, &[])
                 .is_empty());
         }
     }

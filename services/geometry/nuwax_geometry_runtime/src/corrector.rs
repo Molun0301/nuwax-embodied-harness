@@ -388,11 +388,10 @@ fn compute_relocalization(
     odom: Isometry3<f64>,
     attempts: &mut Vec<String>,
 ) -> (Isometry3<f64>, f64, Outcome) {
-    let mut one_direction = false;
     let global = if let Some((seed, false)) = initials.first() {
         relocation_near_seed(source, target, odom, *seed)
     } else {
-        let mut best: Option<(f64, Isometry3<f64>)> = None;
+        let mut priors = Vec::with_capacity(initials.len());
         for (index, (initial, _)) in initials.iter().enumerate() {
             let origin = if index == 0 { "当前 map→odom" } else { "保存的最后位姿" };
             let local = match local_registration(source, target, *initial, odom) {
@@ -404,31 +403,15 @@ fn compute_relocalization(
             };
             let transform = local.transformation;
             let score = score_relocalization(source, transform, target);
-            if best.is_none_or(|(fitness, _)| score.wall_fitness > fitness) {
-                best = Some((score.wall_fitness, transform));
-            }
-            if !score.accepts(&transform) {
-                attempts.push(score.diagnostic(
-                    origin,
-                    &transform,
-                    &format!("拒绝：{}", score.rejection_reason(&transform)),
-                ));
-                continue;
-            }
-            if !score.constrained() {
-                one_direction = true;
-                attempts.push(score.diagnostic(origin, &transform, "拒绝：水平约束度未达到0.05"));
-                continue;
-            }
-            attempts.push(score.diagnostic(origin, &transform, "接受"));
-            return (transform, score.wall_fitness, Outcome::Accepted);
+            attempts.push(score.diagnostic(origin, &transform, "作为整图搜索下限"));
+            priors.push(transform);
         }
-        relocation_pipeline_cached(source, target, odom, best.map(|(_, transform)| transform))
+        relocation_pipeline_cached(source, target, odom, &priors)
     };
     attempts.extend(global.attempts);
     let outcome = if global.registration.converged {
         Outcome::Accepted
-    } else if one_direction || global.one_direction {
+    } else if global.one_direction {
         Outcome::OneDirection
     } else if global.ambiguous {
         Outcome::Ambiguous

@@ -161,7 +161,6 @@ int main(int argc, char** argv) {
                      "--batch-input FILE --batch-output FILE | "
                      "--mode online --lcm-url URL --runtime-generation N "
                      "--backend-generation N --request-channel TYPED "
-                     "--result-channel TYPED --status-channel TYPED "
                      "--cancel-channel TYPED [ALGORITHM_OPTION VALUE ...]\n";
         return 0;
     }

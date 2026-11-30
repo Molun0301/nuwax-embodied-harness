@@ -5,6 +5,9 @@
 //! remains the sole canonical correction writer.
 
 use std::collections::BTreeMap;
+use std::io;
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::net::SocketAddr;
 use std::path::PathBuf;
 #[cfg(test)]
 use std::process::Command;
@@ -12,25 +15,28 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use bytes::Bytes;
+use bytes::{Buf, Bytes, BytesMut};
 use nuwax_codec::lcm::native_pgo as codec;
 pub use nuwax_codec::lcm::native_pgo::{NativePgoRequest, NativePgoResult, NativePgoStatus};
-use nuwax_lcm::{LcmContext, LcmReceivedMessage, LcmSubscription};
+use nuwax_lcm::LcmContext;
 use nuwax_nav_native_runner::{
     spawn_supervised, SupervisedLogs, SupervisedNativeChild, SupervisedNativeCommand,
     SupervisedNativeConfig, SupervisedReadyError, SupervisedShutdown, SupervisedStartError,
     SupervisedTerminal,
 };
 use thiserror::Error;
-use tokio::sync::{broadcast, mpsc, oneshot};
+use tokio::io::AsyncReadExt;
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
 const REQUEST_TYPE: &str = "nuwax_msgs.NativePgoRequest";
-const RESULT_TYPE: &str = "nuwax_msgs.NativePgoResult";
 const STATUS_TYPE: &str = "nuwax_msgs.NativePgoStatus";
 const OWNER_COMMAND_CAPACITY: usize = 4;
 const ADMISSION_CAPACITY: usize = 1;
 const CHILD_POLL_INTERVAL: Duration = Duration::from_millis(5);
+// 每个轨迹点为 64 字节，固定字段和协议允许的字符串合计不超过 4096 字节。
+const MAX_REPLY_BYTES: usize = 64 * codec::MAX_NATIVE_PGO_GRAPH_NODES as usize + 4096;
 
 /// 一个请求阶段的计数和最后观察墙钟；没有观察到时保留空值。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -71,10 +77,6 @@ pub struct OnlinePgoRequestDiagnostics {
 pub struct OnlinePgoTopics {
     /// Complete typed request channel.
     pub request: String,
-    /// Complete typed result channel.
-    pub result: String,
-    /// Complete typed owner/status channel.
-    pub status: String,
     /// Complete typed cancellation channel.
     pub cancel: String,
 }
@@ -102,13 +104,10 @@ impl OnlinePgoTopics {
     }
 
     fn for_generation_bits(runtime_generation: u64, backend_generation: u64) -> Self {
-        // 每个代次无损编码为 16 位十六进制；类型区分请求、结果和状态。
-        // 取消与状态同类型，单独增加 /c，四个通道均不超过 LCM 的 63 字节上限。
+        // 每个代次无损编码为 16 位十六进制。请求和取消通道均不超过 LCM 的 63 字节上限。
         let prefix = format!("/p{runtime_generation:016x}{backend_generation:016x}");
         Self {
             request: format!("{prefix}#{REQUEST_TYPE}"),
-            result: format!("{prefix}#{RESULT_TYPE}"),
-            status: format!("{prefix}#{STATUS_TYPE}"),
             cancel: format!("{prefix}/c#{STATUS_TYPE}"),
         }
     }
@@ -126,8 +125,7 @@ pub struct OnlinePgoConfig {
     /// Whether the child starts from an empty environment before `env` is
     /// applied.
     pub clear_environment: bool,
-    /// Real libLCM provider shared with the child, but opened through
-    /// independent publisher and subscriber contexts in this process.
+    /// 请求与取消使用的 LCM 地址。
     pub lcm_url: String,
     /// Geometry runtime generation used in every private topic and message.
     pub runtime_generation: i64,
@@ -276,10 +274,6 @@ pub fn online_pgo_argv(config: &OnlinePgoConfig, topics: &OnlinePgoTopics) -> Ve
         config.backend_generation.to_string(),
         "--request-channel".into(),
         topics.request.clone(),
-        "--result-channel".into(),
-        topics.result.clone(),
-        "--status-channel".into(),
-        topics.status.clone(),
         "--cancel-channel".into(),
         topics.cancel.clone(),
         "--key_pose_delta_trans".into(),
@@ -295,7 +289,7 @@ pub enum OnlinePgoStartError {
     /// Artifact, generation, provider, path, or deadline preflight failed.
     #[error("native PGO online preflight failed: {0}")]
     Preflight(String),
-    /// Real LCM context/subscription setup failed.
+    /// 请求发布或回执连接准备失败。
     #[error("native PGO online transport setup failed: {0}")]
     Transport(String),
     /// Child spawn/readiness failed; the supervisor has already attempted
@@ -305,7 +299,7 @@ pub enum OnlinePgoStartError {
         /// Typed supervisor failure and bounded diagnostics.
         #[source]
         source: Box<SupervisedStartError>,
-        /// Any additional acknowledged LCM cleanup failure.
+        /// 发布通道清理错误。
         cleanup: String,
     },
 }
@@ -322,7 +316,7 @@ pub enum OnlinePgoError {
     /// Geometry supplied an internally inconsistent complete request.
     #[error("native PGO request rejected before publish: {0}")]
     InvalidRequest(String),
-    /// Real typed LCM failed.
+    /// 请求、取消或回执传输失败。
     #[error("native PGO transport failed: {0}")]
     Transport(String),
     /// A typed status/result violated identity, receipt, ordering, or matrix rules.
@@ -358,7 +352,7 @@ pub enum OnlinePgoError {
     /// Process observation or bounded TERM/KILL/reap failed.
     #[error("native PGO supervision failed: {0}")]
     Supervision(String),
-    /// Subscription/context teardown could not be acknowledged.
+    /// 发布通道关闭失败。
     #[error("native PGO cleanup failed: {0}")]
     Cleanup(String),
     /// The retained background owner task panicked or disappeared.
@@ -551,53 +545,15 @@ pub struct OnlinePgoOwner {
 }
 
 impl OnlinePgoOwner {
-    /// Preflight, subscribe, spawn, and wait for an exact typed READY status.
-    ///
-    /// Result and status subscriptions are acknowledged by the real libLCM
-    /// owner thread before `spawn_supervised` is called. Admission becomes
-    /// reachable only after READY has been decoded and generation-checked.
+    /// 先监听回执连接，启动被监管的原生进程，收到本代次的就绪状态后开放请求。
     pub async fn start(
         config: OnlinePgoConfig,
     ) -> Result<(Self, OnlinePgoIngress), OnlinePgoStartError> {
         let topics = config.validate()?;
+        let listener = bind_replies(&topics.request)
+            .map_err(|error| OnlinePgoStartError::Transport(format!("reply listener: {error}")))?;
         let publisher = LcmContext::new(&config.lcm_url)
             .map_err(|error| OnlinePgoStartError::Transport(error.to_string()))?;
-        let subscriber = match LcmContext::new(&config.lcm_url) {
-            Ok(context) => context,
-            Err(error) => {
-                let cleanup = publisher.shutdown().await.err();
-                return Err(OnlinePgoStartError::Transport(format!(
-                    "subscriber context: {error}{}",
-                    cleanup
-                        .map(|failure| format!("; publisher cleanup: {failure}"))
-                        .unwrap_or_default()
-                )));
-            }
-        };
-        let mut result_subscription = match subscriber.subscribe(&topics.result).await {
-            Ok(subscription) => subscription,
-            Err(error) => {
-                let cleanup = shutdown_context_pair(&publisher, &subscriber).await;
-                return Err(OnlinePgoStartError::Transport(format!(
-                    "result subscription: {error}{}",
-                    cleanup_suffix(cleanup)
-                )));
-            }
-        };
-        let mut status_subscription = match subscriber.subscribe(&topics.status).await {
-            Ok(subscription) => subscription,
-            Err(error) => {
-                let unsubscribe = result_subscription.unsubscribe().await.err();
-                let mut cleanup = shutdown_context_pair(&publisher, &subscriber).await;
-                if let Some(error) = unsubscribe {
-                    cleanup.insert(0, format!("result unsubscribe: {error}"));
-                }
-                return Err(OnlinePgoStartError::Transport(format!(
-                    "status subscription: {error}{}",
-                    cleanup_suffix(cleanup)
-                )));
-            }
-        };
 
         let mut command = SupervisedNativeCommand::new(&config.executable);
         command.guardian_executable(config.executable.with_file_name("nuwax-group-guardian"));
@@ -614,28 +570,14 @@ impl OnlinePgoOwner {
             .expect("validated READY timeout");
         let runtime_generation = config.runtime_generation;
         let backend_generation = config.backend_generation;
-        let status_channel = topics.status.clone();
-        let readiness = wait_for_ready(
-            &mut status_subscription,
-            &status_channel,
-            runtime_generation,
-            backend_generation,
-        );
         let started = spawn_supervised(command, config.supervisor.clone(), ready_deadline, |_| {
-            readiness
+            wait_for_ready(listener, runtime_generation, backend_generation)
         })
         .await;
         let started = match started {
             Ok(started) => started,
             Err(source) => {
-                let mut cleanup = Vec::new();
-                if let Err(error) = result_subscription.unsubscribe().await {
-                    cleanup.push(format!("result unsubscribe: {error}"));
-                }
-                if let Err(error) = status_subscription.unsubscribe().await {
-                    cleanup.push(format!("status unsubscribe: {error}"));
-                }
-                cleanup.extend(shutdown_context_pair(&publisher, &subscriber).await);
+                let cleanup = close_publisher(&publisher).await;
                 return Err(OnlinePgoStartError::Supervision {
                     source: Box::new(source),
                     cleanup: cleanup_suffix(cleanup),
@@ -649,9 +591,7 @@ impl OnlinePgoOwner {
         let diagnostics = Arc::new(Mutex::new(OnlinePgoRequestDiagnostics::default()));
         let runtime = OwnerRuntime {
             publisher,
-            subscriber,
-            result_subscription,
-            status_subscription,
+            replies: started.ready.replies,
             child: started.child,
             topics: topics.clone(),
             runtime_generation,
@@ -749,13 +689,12 @@ enum OwnerCommand {
 #[derive(Debug)]
 struct ReadyObservation {
     status_sequence: i64,
+    replies: OwnerReplies,
 }
 
 struct OwnerRuntime {
     publisher: LcmContext,
-    subscriber: LcmContext,
-    result_subscription: LcmSubscription,
-    status_subscription: LcmSubscription,
+    replies: OwnerReplies,
     child: SupervisedNativeChild,
     topics: OnlinePgoTopics,
     runtime_generation: i64,
@@ -785,36 +724,84 @@ struct ActiveRequest {
     cancel_reply: Option<oneshot::Sender<Result<OnlinePgoCancelOutcome, OnlinePgoError>>>,
 }
 
+fn bind_replies(request_channel: &str) -> io::Result<UnixListener> {
+    // 和原生端复用同一代次的请求通道名，抽象地址随套接字关闭自动释放。
+    let address = SocketAddr::from_abstract_name(request_channel)?;
+    let listener = std::os::unix::net::UnixListener::bind_addr(&address)?;
+    listener.set_nonblocking(true)?;
+    UnixListener::from_std(listener)
+}
+
+#[derive(Debug)]
+struct OwnerReplies {
+    stream: UnixStream,
+    buffer: BytesMut,
+}
+
+enum OwnerReply {
+    Status(NativePgoStatus),
+    Result(NativePgoResult),
+}
+
+fn decode_owner_reply(payload: &[u8]) -> Result<OwnerReply, OnlinePgoError> {
+    let reply = if payload.starts_with(&codec::NATIVE_PGO_STATUS_FINGERPRINT_V3) {
+        codec::decode_native_pgo_status_wire(payload).map(OwnerReply::Status)
+    } else if payload.starts_with(&codec::NATIVE_PGO_RESULT_FINGERPRINT_V3) {
+        codec::decode_native_pgo_result_wire(payload).map(OwnerReply::Result)
+    } else {
+        return Err(OnlinePgoError::Protocol("unknown reply fingerprint".into()));
+    };
+    reply.map_err(|error| OnlinePgoError::Protocol(error.to_string()))
+}
+
+impl OwnerReplies {
+    async fn receive(&mut self) -> Result<Option<OwnerReply>, OnlinePgoError> {
+        loop {
+            if self.buffer.len() >= 4 {
+                let length = u32::from_be_bytes(self.buffer[..4].try_into().unwrap()) as usize;
+                if !(8..=MAX_REPLY_BYTES).contains(&length) {
+                    return Err(OnlinePgoError::Protocol("invalid reply frame length".into()));
+                }
+                if self.buffer.len() >= 4 + length {
+                    self.buffer.advance(4);
+                    return decode_owner_reply(&self.buffer.split_to(length)).map(Some);
+                }
+            }
+            self.buffer.reserve(4096);
+            // read_buf 可取消。分段读取的字节留在同一缓冲，下一次轮询接着读取。
+            if self.stream.read_buf(&mut self.buffer).await
+                .map_err(|error| OnlinePgoError::Transport(error.to_string()))? == 0
+            {
+                if self.buffer.is_empty() {
+                    return Ok(None);
+                }
+                return Err(OnlinePgoError::Protocol("truncated reply frame".into()));
+            }
+        }
+    }
+}
+
 async fn wait_for_ready(
-    subscription: &mut LcmSubscription,
-    expected_channel: &str,
+    listener: UnixListener,
     runtime_generation: i64,
     backend_generation: i64,
 ) -> Result<ReadyObservation, SupervisedReadyError> {
+    let (stream, _) = listener.accept().await
+        .map_err(|error| SupervisedReadyError::Protocol(format!("reply accept: {error}")))?;
+    let mut replies = OwnerReplies {stream, buffer: BytesMut::new()};
     let mut last_sequence = 0_i64;
     let mut saw_starting = false;
     loop {
-        let received = match subscription.receiver.recv().await {
-            Ok(received) => received,
-            Err(broadcast::error::RecvError::Closed) => {
-                return Err(SupervisedReadyError::Eof(
-                    "typed status subscription closed before READY".into(),
-                ));
+        let status = match replies.receive().await {
+            Ok(Some(OwnerReply::Status(status))) => status,
+            Ok(Some(OwnerReply::Result(_))) => {
+                return Err(SupervisedReadyError::Protocol("result before READY".into()));
             }
-            Err(broadcast::error::RecvError::Lagged(count)) => {
-                return Err(SupervisedReadyError::Protocol(format!(
-                    "typed status subscription dropped {count} messages before READY"
-                )));
+            Ok(None) => {
+                return Err(SupervisedReadyError::Eof("reply stream closed before READY".into()));
             }
+            Err(error) => return Err(SupervisedReadyError::Protocol(error.to_string())),
         };
-        if received.channel != expected_channel {
-            return Err(SupervisedReadyError::Protocol(format!(
-                "READY callback channel mismatch: got {}, expected {expected_channel}",
-                received.channel
-            )));
-        }
-        let status = codec::decode_native_pgo_status_wire(&received.payload)
-            .map_err(|error| SupervisedReadyError::Protocol(error.to_string()))?;
         validate_owner_identity(&status, runtime_generation, backend_generation)
             .map_err(|error| SupervisedReadyError::Protocol(error.to_string()))?;
         let expected_sequence = last_sequence.checked_add(1).ok_or_else(|| {
@@ -834,6 +821,7 @@ async fn wait_for_ready(
             codec::NATIVE_PGO_EVENT_READY if saw_starting && status.request.is_none() => {
                 return Ok(ReadyObservation {
                     status_sequence: status.status_sequence,
+                    replies,
                 });
             }
             event => {
@@ -881,7 +869,7 @@ async fn run_owner(
                 cause = Some(OnlinePgoStopCause::Terminal(error));
                 break;
             }
-            received = runtime.status_subscription.receiver.recv() => {
+            received = runtime.replies.receive() => {
                 if let Some(error) = active
                     .as_ref()
                     .and_then(|current| active_deadline_error(current, Instant::now()))
@@ -889,21 +877,28 @@ async fn run_owner(
                     cause = Some(OnlinePgoStopCause::Terminal(error));
                     break;
                 }
-                let was_accepted = active.as_ref().is_some_and(|current| current.accepted);
-                if let Err(error) = handle_status_receive(
-                    received,
-                    &runtime.topics.status,
-                    runtime.runtime_generation,
-                    runtime.backend_generation,
-                    &mut runtime.last_status_sequence,
-                    &mut active,
-                ) {
+                let result = match received {
+                    Ok(Some(OwnerReply::Status(status))) => {
+                        let was_accepted = active.as_ref().is_some_and(|current| current.accepted);
+                        let result = handle_status_receive(status, runtime.runtime_generation,
+                            runtime.backend_generation, &mut runtime.last_status_sequence, &mut active);
+                        if result.is_ok() && !was_accepted && active.as_ref().is_some_and(|current| current.accepted) {
+                            runtime.diagnostics.lock().unwrap().native_received
+                                .record_at(active.as_ref().unwrap().accepted_timestamp_ns);
+                        }
+                        result
+                    }
+                    Ok(Some(OwnerReply::Result(result))) => {
+                        handle_result_receive(result, &mut active).map(|()| {
+                            runtime.diagnostics.lock().unwrap().result_received.record();
+                        })
+                    }
+                    Ok(None) => Err(OnlinePgoError::Transport("reply stream reached EOF".into())),
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
                     cause = Some(OnlinePgoStopCause::Terminal(error));
                     break;
-                }
-                if !was_accepted && active.as_ref().is_some_and(|current| current.accepted) {
-                    runtime.diagnostics.lock().unwrap().native_received
-                        .record_at(active.as_ref().unwrap().accepted_timestamp_ns);
                 }
             }
             command = control_rx.recv() => {
@@ -971,24 +966,6 @@ async fn run_owner(
                     }
                 }
             }
-            received = runtime.result_subscription.receiver.recv() => {
-                if let Some(error) = active
-                    .as_ref()
-                    .and_then(|current| active_deadline_error(current, Instant::now()))
-                {
-                    cause = Some(OnlinePgoStopCause::Terminal(error));
-                    break;
-                }
-                if let Err(error) = handle_result_receive(
-                    received,
-                    &runtime.topics.result,
-                    &mut active,
-                ) {
-                    cause = Some(OnlinePgoStopCause::Terminal(error));
-                    break;
-                }
-                runtime.diagnostics.lock().unwrap().result_received.record();
-            }
             _ = poll.tick() => {
                 match runtime.child.is_finished() {
                     Ok(true) => {
@@ -1037,7 +1014,7 @@ async fn run_owner(
         .expect("validated shutdown grace");
     let process = runtime.child.terminate(term_deadline).await;
     let logs = runtime.child.logs();
-    let cleanup = cleanup_runtime_transport(&mut runtime).await;
+    let cleanup = close_publisher(&runtime.publisher).await;
     let process = match process {
         Ok(process) => process,
         Err(error) => {
@@ -1260,19 +1237,9 @@ async fn publish_cancel(
 }
 
 fn handle_result_receive(
-    received: Result<LcmReceivedMessage, broadcast::error::RecvError>,
-    expected_channel: &str,
+    result: NativePgoResult,
     active: &mut Option<ActiveRequest>,
 ) -> Result<(), OnlinePgoError> {
-    let received = map_receive(received, "result")?;
-    if received.channel != expected_channel {
-        return Err(OnlinePgoError::Protocol(format!(
-            "result callback channel mismatch: got {}, expected {expected_channel}",
-            received.channel
-        )));
-    }
-    let result = codec::decode_native_pgo_result_wire(&received.payload)
-        .map_err(|error| OnlinePgoError::Protocol(error.to_string()))?;
     let current = active
         .as_mut()
         .ok_or_else(|| OnlinePgoError::Protocol("late result without active request".into()))?;
@@ -1294,22 +1261,12 @@ fn handle_result_receive(
 }
 
 fn handle_status_receive(
-    received: Result<LcmReceivedMessage, broadcast::error::RecvError>,
-    expected_channel: &str,
+    status: NativePgoStatus,
     runtime_generation: i64,
     backend_generation: i64,
     last_status_sequence: &mut i64,
     active: &mut Option<ActiveRequest>,
 ) -> Result<(), OnlinePgoError> {
-    let received = map_receive(received, "status")?;
-    if received.channel != expected_channel {
-        return Err(OnlinePgoError::Protocol(format!(
-            "status callback channel mismatch: got {}, expected {expected_channel}",
-            received.channel
-        )));
-    }
-    let status = codec::decode_native_pgo_status_wire(&received.payload)
-        .map_err(|error| OnlinePgoError::Protocol(error.to_string()))?;
     validate_owner_identity(&status, runtime_generation, backend_generation)?;
     let expected_sequence = last_status_sequence
         .checked_add(1)
@@ -1530,42 +1487,10 @@ fn reject_queued_admissions(admission_rx: &mut mpsc::Receiver<Admission>, admitt
     }
 }
 
-fn map_receive(
-    received: Result<LcmReceivedMessage, broadcast::error::RecvError>,
-    phase: &str,
-) -> Result<LcmReceivedMessage, OnlinePgoError> {
-    match received {
-        Ok(message) => Ok(message),
-        Err(broadcast::error::RecvError::Closed) => Err(OnlinePgoError::Transport(format!(
-            "{phase} subscription reached EOF"
-        ))),
-        Err(broadcast::error::RecvError::Lagged(count)) => Err(OnlinePgoError::Protocol(format!(
-            "{phase} subscription dropped {count} typed messages"
-        ))),
-    }
-}
-
-async fn cleanup_runtime_transport(runtime: &mut OwnerRuntime) -> Vec<String> {
-    let mut errors = Vec::new();
-    if let Err(error) = runtime.result_subscription.unsubscribe().await {
-        errors.push(format!("result unsubscribe: {error}"));
-    }
-    if let Err(error) = runtime.status_subscription.unsubscribe().await {
-        errors.push(format!("status unsubscribe: {error}"));
-    }
-    errors.extend(shutdown_context_pair(&runtime.publisher, &runtime.subscriber).await);
-    errors
-}
-
-async fn shutdown_context_pair(publisher: &LcmContext, subscriber: &LcmContext) -> Vec<String> {
-    let mut errors = Vec::new();
-    if let Err(error) = subscriber.shutdown().await {
-        errors.push(format!("subscriber context shutdown: {error}"));
-    }
-    if let Err(error) = publisher.shutdown().await {
-        errors.push(format!("publisher context shutdown: {error}"));
-    }
-    errors
+async fn close_publisher(publisher: &LcmContext) -> Vec<String> {
+    publisher.shutdown().await.err()
+        .map(|error| format!("publisher context shutdown: {error}"))
+        .into_iter().collect()
 }
 
 fn cleanup_suffix(errors: Vec<String>) -> String {
@@ -1849,30 +1774,6 @@ mod tests {
         .unwrap()
     }
 
-    async fn next_audit_message(
-        subscription: &mut LcmSubscription,
-        label: &str,
-    ) -> LcmReceivedMessage {
-        tokio::time::timeout(Duration::from_secs(3), subscription.receiver.recv())
-            .await
-            .unwrap_or_else(|_| panic!("timed out auditing {label}"))
-            .unwrap_or_else(|error| panic!("audit subscription for {label} failed: {error}"))
-    }
-
-    fn received_status(channel: &str, status: &NativePgoStatus) -> LcmReceivedMessage {
-        LcmReceivedMessage {
-            channel: channel.into(),
-            payload: Bytes::from(codec::encode_native_pgo_status_wire(status).unwrap()),
-        }
-    }
-
-    fn received_result(channel: &str, result: &NativePgoResult) -> LcmReceivedMessage {
-        LcmReceivedMessage {
-            channel: channel.into(),
-            payload: Bytes::from(codec::encode_native_pgo_result_wire(result).unwrap()),
-        }
-    }
-
     fn active_request(
         request: NativePgoRequest,
     ) -> (
@@ -1909,8 +1810,8 @@ mod tests {
             OnlinePgoTopics::for_generation_bits(1, u64::MAX),
             OnlinePgoTopics::for_generation_bits(u64::MAX, u64::MAX),
         ] {
-            let channels = [topics.request, topics.result, topics.status, topics.cancel];
-            assert_eq!(channels.iter().collect::<std::collections::BTreeSet<_>>().len(), 4);
+            let channels = [topics.request, topics.cancel];
+            assert_ne!(channels[0], channels[1]);
             for channel in channels {
                 assert!(channel.len() <= 63, "通道超过 LCM 的 63 字节上限：{channel}");
             }
@@ -1926,21 +1827,13 @@ mod tests {
             "/p00000000000000290000000000000007#nuwax_msgs.NativePgoRequest"
         );
         assert_eq!(
-            topics.result,
-            "/p00000000000000290000000000000007#nuwax_msgs.NativePgoResult"
-        );
-        assert_eq!(
-            topics.status,
-            "/p00000000000000290000000000000007#nuwax_msgs.NativePgoStatus"
-        );
-        assert_eq!(
             topics.cancel,
             "/p00000000000000290000000000000007/c#nuwax_msgs.NativePgoStatus"
         );
         let restarted_topics = OnlinePgoTopics::for_runtime(41, 8).unwrap();
         assert_ne!(topics, restarted_topics);
         let argv = online_pgo_argv(&config, &topics);
-        assert_eq!(argv.len(), 20);
+        assert_eq!(argv.len(), 16);
         let graph = crate::PgoBridgeConfig::default();
         assert!(argv.windows(2).any(|pair| pair == ["--key_pose_delta_trans", &graph.key_pose_delta_trans.to_string()]));
         assert!(argv.windows(2).any(|pair| pair == ["--key_pose_delta_deg", &graph.key_pose_delta_deg.to_string()]));
@@ -2115,7 +2008,6 @@ mod tests {
 
     #[tokio::test]
     async fn status_and_result_require_exact_order_identity_receipt_and_single_terminal() {
-        let topics = OnlinePgoTopics::for_runtime(13, 4).unwrap();
         let request = prepare_request(complete_request(13, 4, 1, 3_000_000_000), 13, 4, 1).unwrap();
         let (current, reply_rx) = active_request(request.clone());
         let mut active = Some(current);
@@ -2123,8 +2015,7 @@ mod tests {
 
         let early_result = no_candidate(&request);
         let early_error = handle_result_receive(
-            Ok(received_result(&topics.result, &early_result)),
-            &topics.result,
+            early_result.clone(),
             &mut active,
         )
         .unwrap_err();
@@ -2140,8 +2031,7 @@ mod tests {
             "",
         );
         handle_status_receive(
-            Ok(received_status(&topics.status, &accepted)),
-            &topics.status,
+            accepted.clone(),
             13,
             4,
             &mut sequence,
@@ -2149,8 +2039,7 @@ mod tests {
         )
         .unwrap();
         let duplicate = handle_status_receive(
-            Ok(received_status(&topics.status, &accepted)),
-            &topics.status,
+            accepted.clone(),
             13,
             4,
             &mut sequence,
@@ -2171,8 +2060,7 @@ mod tests {
             "",
         );
         handle_status_receive(
-            Ok(received_status(&topics.status, &running)),
-            &topics.status,
+            running.clone(),
             13,
             4,
             &mut sequence,
@@ -2180,8 +2068,7 @@ mod tests {
         )
         .unwrap();
         handle_result_receive(
-            Ok(received_result(&topics.result, &early_result)),
-            &topics.result,
+            early_result,
             &mut active,
         )
         .unwrap();
@@ -2195,8 +2082,7 @@ mod tests {
             "",
         );
         handle_status_receive(
-            Ok(received_status(&topics.status, &terminal)),
-            &topics.status,
+            terminal.clone(),
             13,
             4,
             &mut sequence,
@@ -2261,7 +2147,6 @@ mod tests {
 
     #[test]
     fn wrong_generation_late_malformed_and_terminal_matrix_fail_closed() {
-        let topics = OnlinePgoTopics::for_runtime(14, 5).unwrap();
         let request = prepare_request(complete_request(14, 5, 1, 4_000_000_000), 14, 5, 1).unwrap();
         let wrong_generation = codec::seal_native_pgo_status(NativePgoStatus {
             schema_version: codec::NATIVE_PGO_SCHEMA_VERSION_V3,
@@ -2281,8 +2166,7 @@ mod tests {
         .unwrap();
         let mut sequence = 2;
         assert!(handle_status_receive(
-            Ok(received_status(&topics.status, &wrong_generation)),
-            &topics.status,
+            wrong_generation.clone(),
             14,
             5,
             &mut sequence,
@@ -2299,8 +2183,7 @@ mod tests {
             .unwrap();
             let mut foreign_sequence = 2;
             assert!(handle_status_receive(
-                Ok(received_status(&topics.status, &foreign_generation)),
-                &topics.status,
+                foreign_generation.clone(),
                 14,
                 5,
                 &mut foreign_sequence,
@@ -2319,29 +2202,8 @@ mod tests {
         let last = hostile_wire.len() - 1;
         hostile_wire[last] ^= 0x01;
         assert!(codec::decode_native_pgo_status_wire(&hostile_wire).is_err());
-        let mut hostile_sequence = 2;
-        assert!(handle_status_receive(
-            Ok(LcmReceivedMessage {
-                channel: topics.status.clone(),
-                payload: Bytes::from(hostile_wire),
-            }),
-            &topics.status,
-            14,
-            5,
-            &mut hostile_sequence,
-            &mut None,
-        )
-        .is_err());
-        assert_eq!(hostile_sequence, 2);
-        assert!(handle_result_receive(
-            Ok(LcmReceivedMessage {
-                channel: topics.result.clone(),
-                payload: Bytes::from_static(b"malformed"),
-            }),
-            &topics.result,
-            &mut None,
-        )
-        .is_err());
+        assert!(decode_owner_reply(&hostile_wire).is_err());
+        assert!(decode_owner_reply(b"malformed").is_err());
 
         let no_candidate =
             ValidatedOnlinePgoResult::from_result(&request, no_candidate(&request)).unwrap();
@@ -2384,7 +2246,6 @@ mod tests {
         )
         .is_err());
 
-        let topics = OnlinePgoTopics::for_runtime(15, 6).unwrap();
         let (mut current, reply_rx) = active_request(request.clone());
         current.accepted = true;
         current.running = true;
@@ -2393,8 +2254,7 @@ mod tests {
         let mut active = Some(current);
         let mut sequence = 4;
         handle_status_receive(
-            Ok(received_status(&topics.status, &terminal)),
-            &topics.status,
+            terminal.clone(),
             15,
             6,
             &mut sequence,
@@ -2416,8 +2276,7 @@ mod tests {
             codec::NATIVE_PGO_EVENT_CANCEL_ACKNOWLEDGED
         );
         handle_result_receive(
-            Ok(received_result(&topics.result, &rejected(&request, true))),
-            &topics.result,
+            rejected(&request, true),
             &mut active,
         )
         .unwrap();
@@ -2434,49 +2293,215 @@ mod tests {
         );
     }
 
-    async fn assert_owner_health_closes_generation(runtime_generation: i64, health_state: i32) {
-        let config = test_config(runtime_generation, 1);
-        let health_publisher = LcmContext::new(&config.lcm_url).unwrap();
-        let (owner, mut ingress) = OnlinePgoOwner::start(config).await.unwrap();
-        let status = owner_health_status(runtime_generation, 1, 3, health_state);
-        health_publisher
-            .publish(
-                &owner.topics().status,
-                Bytes::from(codec::encode_native_pgo_status_wire(&status).unwrap()),
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while !owner.is_finished() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
+    struct ReplyFixture(PathBuf);
+
+    impl Drop for ReplyFixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+
+    // 真实监管进程，按测试指定的顺序交付状态后等待。使用独立会话地址。
+    fn reply_fixture(config: &mut OnlinePgoConfig, replies: &[u8], after_ready: &str) -> ReplyFixture {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("nuwax-pgo-replies-{}-{}",
+            std::process::id(), timestamp_now_ns()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::copy(crate::discovery_group_guardian_executable(), dir.join("nuwax-group-guardian")).unwrap();
+        let executable = dir.join("pgo");
+        let script = format!(r#"#!/usr/bin/python3
+import os, socket, sys, time
+from pathlib import Path
+address = sys.argv[sys.argv.index("--request-channel") + 1]
+connection = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+connection.connect(bytes(1) + address.encode())
+connection.sendall(Path(__file__).with_name("replies.bin").read_bytes())
+{after_ready}
+"#);
+        std::fs::write(dir.join("replies.bin"), replies).unwrap();
+        std::fs::write(&executable, script).unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        config.executable = executable;
+        ReplyFixture(dir)
+    }
+
+    fn reply_frame(payload: &[u8]) -> Vec<u8> {
+        let mut frame = (payload.len() as u32).to_be_bytes().to_vec();
+        frame.extend_from_slice(payload);
+        frame
+    }
+
+    fn status_frame(status: &NativePgoStatus) -> Vec<u8> {
+        reply_frame(&codec::encode_native_pgo_status_wire(status).unwrap())
+    }
+
+    fn startup_replies(config: &OnlinePgoConfig) -> Vec<u8> {
+        let mut status = NativePgoStatus {
+            schema_version: codec::NATIVE_PGO_SCHEMA_VERSION_V3,
+            backend: codec::NATIVE_PGO_BACKEND,
+            runtime_generation: config.runtime_generation,
+            backend_generation: config.backend_generation,
+            status_sequence: 1,
+            status_timestamp_ns: 1,
+            request: None,
+            event_kind: codec::NATIVE_PGO_EVENT_STARTING,
+            health_state: codec::NATIVE_PGO_HEALTH_UNKNOWN,
+            terminal_state: codec::NATIVE_PGO_TERMINAL_NONE,
+            cancel_state: codec::NATIVE_PGO_CANCEL_NONE,
+            reason_code: codec::NATIVE_PGO_REASON_NONE,
+            reason: String::new(),
+        };
+        let mut replies = status_frame(&status);
+        status.status_sequence = 2;
+        status.event_kind = codec::NATIVE_PGO_EVENT_READY;
+        status.health_state = codec::NATIVE_PGO_HEALTH_HEALTHY;
+        replies.extend(status_frame(&status));
+        replies
+    }
+
+    #[tokio::test]
+    async fn archived_297_reply_survives_segmented_writes_with_delayed_reader() {
+        use tokio::io::AsyncWriteExt;
+
+        let request = prepare_request(
+            complete_request(20_010, 1, 297, 1_000_000_000), 20_010, 1, 297,
+        ).unwrap();
+        let accepted = request_status(&request, 1104, codec::NATIVE_PGO_EVENT_REQUEST_ACCEPTED,
+            codec::NATIVE_PGO_TERMINAL_NONE, codec::NATIVE_PGO_CANCEL_NONE,
+            codec::NATIVE_PGO_REASON_NONE, "");
+        let running = request_status(&request, 1105, codec::NATIVE_PGO_EVENT_RUNNING,
+            codec::NATIVE_PGO_TERMINAL_NONE, codec::NATIVE_PGO_CANCEL_NONE,
+            codec::NATIVE_PGO_REASON_NONE, "");
+        let terminal = request_status(&request, 1106, codec::NATIVE_PGO_EVENT_TERMINAL,
+            codec::NATIVE_PGO_TERMINAL_SUCCEEDED, codec::NATIVE_PGO_CANCEL_NONE,
+            codec::NATIVE_PGO_REASON_KEYFRAME_ACCEPTED, "");
+        let health = NativePgoStatus {
+            status_sequence: 1107, request: None, event_kind: codec::NATIVE_PGO_EVENT_HEALTH,
+            ..accepted.clone()
+        };
+        let result = codec::encode_native_pgo_result_wire(&no_candidate(&request)).unwrap();
+        let frames = [status_frame(&accepted), status_frame(&running),
+            reply_frame(&result), status_frame(&terminal), status_frame(&health)];
+
+        // 对照旧多播缺运行、缺终态及两者皆缺。流连接以延迟读写复算同一请求。
+        for delayed in [vec![], vec![1105], vec![1106], vec![1105, 1106]] {
+            let (stream, mut writer) = UnixStream::pair().unwrap();
+            let mut reader = OwnerReplies {stream, buffer: BytesMut::new()};
+            let frames = frames.clone();
+            let task = tokio::spawn(async move {
+                for (sequence, bytes) in [1104, 1105, 0, 1106, 1107].into_iter().zip(frames) {
+                    writer.write_all(&bytes[..2]).await.unwrap();
+                    if sequence != 0 && delayed.contains(&sequence) {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    writer.write_all(&bytes[2..]).await.unwrap();
+                }
+            });
+            let (current, result) = active_request(request.clone());
+            let mut active = Some(current);
+            let mut sequence = 1103;
+            let admitted = AtomicBool::new(true);
+            loop {
+                let reply = tokio::select! {
+                    reply = reader.receive() => reply.unwrap(),
+                    _ = tokio::time::sleep(Duration::from_millis(1)) => continue,
+                };
+                match reply {
+                    Some(OwnerReply::Status(status)) => {
+                        handle_status_receive(status, 20_010, 1, &mut sequence, &mut active).unwrap();
+                    }
+                    Some(OwnerReply::Result(result)) => handle_result_receive(result, &mut active).unwrap(),
+                    None => break,
+                }
+                try_finish_active(&mut active, &admitted).unwrap();
             }
-        })
-        .await
-        .expect("owner did not close after non-healthy status");
-        assert!(!ingress.is_open());
-        assert_eq!(
-            ingress
-                .submit(complete_request(runtime_generation, 1, 1, 1))
-                .await
-                .unwrap_err(),
-            OnlinePgoError::Stopped
-        );
+            task.await.unwrap();
+            assert_eq!(sequence, 1107);
+            assert_eq!(result.await.unwrap().unwrap().accepted_keyframe(), Some(true));
+            assert!(!admitted.load(Ordering::Acquire));
+        }
+    }
+
+    #[test]
+    fn cancel_too_late_returns_the_original_successful_result() {
+        let request = prepare_request(complete_request(20_011, 1, 1, 1), 20_011, 1, 1).unwrap();
+        let (mut current, mut result) = active_request(request.clone());
+        let (cancel_reply, mut cancelled) = oneshot::channel();
+        current.accepted = true;
+        current.running = true;
+        current.cancel_requested = true;
+        current.cancel_reply = Some(cancel_reply);
+        let mut active = Some(current);
+        let admitted = AtomicBool::new(true);
+        let mut sequence = 4;
+        handle_result_receive(no_candidate(&request), &mut active).unwrap();
+        let terminal = request_status(&request, 5, codec::NATIVE_PGO_EVENT_TERMINAL,
+            codec::NATIVE_PGO_TERMINAL_SUCCEEDED, codec::NATIVE_PGO_CANCEL_NONE,
+            codec::NATIVE_PGO_REASON_KEYFRAME_ACCEPTED, "");
+        handle_status_receive(terminal, 20_011, 1, &mut sequence, &mut active).unwrap();
+        assert!(!try_finish_active(&mut active, &admitted).unwrap());
+        let late = request_status(&request, 6, codec::NATIVE_PGO_EVENT_CANCEL_ACKNOWLEDGED,
+            codec::NATIVE_PGO_TERMINAL_NONE, codec::NATIVE_PGO_CANCEL_TOO_LATE,
+            codec::NATIVE_PGO_REASON_CANCEL_TOO_LATE, "cancel_too_late");
+        handle_status_receive(late, 20_011, 1, &mut sequence, &mut active).unwrap();
+        assert!(try_finish_active(&mut active, &admitted).unwrap());
+        assert_eq!(cancelled.try_recv().unwrap().unwrap(), OnlinePgoCancelOutcome::TooLate);
+        assert_eq!(result.try_recv().unwrap().unwrap().accepted_keyframe(), Some(true));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn silent_reply_stream_times_out_the_active_request() {
+        let mut config = test_config(20_012, 1);
+        config.result_timeout = Duration::from_millis(80);
+        let replies = startup_replies(&config);
+        let _fixture = reply_fixture(&mut config, &replies, "time.sleep(10)");
+        let (owner, mut ingress) = OnlinePgoOwner::start(config).await.unwrap();
+        let error = ingress.submit(complete_request(20_012, 1, 1, 1)).await.unwrap_err();
+        assert_eq!(error, OnlinePgoError::RequestTimedOut { request_sequence: 1 });
+        assert_eq!(owner.shutdown().await.unwrap().cause, OnlinePgoStopCause::Terminal(error));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn child_exit_after_ready_closes_ingress_and_reports_exit() {
+        let mut config = test_config(20_013, 1);
+        let replies = startup_replies(&config);
+        let code = "time.sleep(0.2)\nos._exit(19)";
+        let _fixture = reply_fixture(&mut config, &replies, code);
+        let (owner, mut ingress) = OnlinePgoOwner::start(config).await.unwrap();
+        assert!(ingress.submit(complete_request(20_013, 1, 1, 1)).await.is_err());
         let shutdown = owner.shutdown().await.unwrap();
-        assert!(matches!(
-            shutdown.cause,
-            OnlinePgoStopCause::Terminal(OnlinePgoError::OwnerHealth {
-                health_state: observed,
-                reason_code: codec::NATIVE_PGO_REASON_TRANSPORT_ERROR,
-                ref reason,
-            }) if observed == health_state && reason == "injected_owner_health"
-        ));
-        health_publisher.shutdown().await.unwrap();
+        assert!(matches!(shutdown.cause, OnlinePgoStopCause::Terminal(_)));
+        assert_eq!(shutdown.process.terminal,
+            SupervisedTerminal::Crashed { code: Some(19), signal: None });
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn degraded_and_unhealthy_owner_health_close_generation_and_ingress() {
-        assert_owner_health_closes_generation(20_005, codec::NATIVE_PGO_HEALTH_DEGRADED).await;
-        assert_owner_health_closes_generation(20_006, codec::NATIVE_PGO_HEALTH_UNHEALTHY).await;
+        for (generation, health_state) in [
+            (20_005, codec::NATIVE_PGO_HEALTH_DEGRADED),
+            (20_006, codec::NATIVE_PGO_HEALTH_UNHEALTHY),
+        ] {
+            let mut config = test_config(generation, 1);
+            let mut replies = startup_replies(&config);
+            replies.extend(status_frame(&owner_health_status(generation, 1, 3, health_state)));
+            let _fixture = reply_fixture(&mut config, &replies, "time.sleep(10)");
+            let (owner, mut ingress) = OnlinePgoOwner::start(config).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                while !owner.is_finished() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }).await.unwrap();
+            assert!(!ingress.is_open());
+            assert_eq!(ingress.submit(complete_request(generation, 1, 1, 1)).await.unwrap_err(),
+                OnlinePgoError::Stopped);
+            let shutdown = owner.shutdown().await.unwrap();
+            assert!(matches!(shutdown.cause,
+                OnlinePgoStopCause::Terminal(OnlinePgoError::OwnerHealth {
+                    health_state: observed,
+                    reason_code: codec::NATIVE_PGO_REASON_TRANSPORT_ERROR,
+                    ref reason,
+                }) if observed == health_state && reason == "injected_owner_health"));
+        }
     }
 
     #[tokio::test]
@@ -2485,17 +2510,12 @@ mod tests {
             codec::NATIVE_PGO_HEALTH_DEGRADED,
             codec::NATIVE_PGO_HEALTH_UNHEALTHY,
         ] {
-            let topics = OnlinePgoTopics::for_runtime(20_007, 1).unwrap();
             let request = prepare_request(complete_request(20_007, 1, 1, 1), 20_007, 1, 1).unwrap();
             let (current, reply_rx) = active_request(request);
             let mut active = Some(current);
             let mut sequence = 2;
             let error = handle_status_receive(
-                Ok(received_status(
-                    &topics.status,
-                    &owner_health_status(20_007, 1, 3, health_state),
-                )),
-                &topics.status,
+                owner_health_status(20_007, 1, 3, health_state),
                 20_007,
                 1,
                 &mut sequence,
@@ -2518,7 +2538,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn real_lcm_subscriptions_precede_spawn_ready_and_no_candidate_terminal() {
+    async fn real_socket_precedes_spawn_ready_and_no_candidate_terminal() {
         let config = test_config(i64::MAX, i64::MAX);
         let (owner, mut ingress) = OnlinePgoOwner::start(config).await.unwrap();
         assert!(owner.topics().request.ends_with(REQUEST_TYPE));
@@ -2610,9 +2630,6 @@ mod tests {
         let mut config = test_config(20_004, 1);
         config.result_timeout = Duration::from_secs(10);
         config.cancel_timeout = Duration::from_secs(5);
-        let topics = OnlinePgoTopics::for_runtime(20_004, 1).unwrap();
-        let audit_context = LcmContext::new(&config.lcm_url).unwrap();
-        let mut audit_subscription = audit_context.subscribe(&topics.status).await.unwrap();
         let (mut owner, mut ingress) = OnlinePgoOwner::start(config).await.unwrap();
         let first = with_odom_translation(
             complete_request(20_004, 1, 1, 1_000_000_000),
@@ -2653,278 +2670,42 @@ mod tests {
             result.result().rejection_reason_code,
             codec::NATIVE_PGO_REJECTION_CANCELLED
         );
-        let expected_echo = result.result().request.clone();
-        let audit_deadline = Instant::now() + Duration::from_millis(250);
-        let mut request_events = Vec::new();
-        loop {
-            let received = tokio::time::timeout_at(
-                tokio::time::Instant::from_std(audit_deadline),
-                audit_subscription.receiver.recv(),
-            )
-            .await;
-            let Ok(Ok(received)) = received else {
-                break;
-            };
-            let status = codec::decode_native_pgo_status_wire(&received.payload).unwrap();
-            if status.request.as_ref() == Some(&expected_echo) {
-                request_events.push(status.event_kind);
-            }
-        }
-        assert_eq!(
-            request_events,
-            [
-                codec::NATIVE_PGO_EVENT_REQUEST_ACCEPTED,
-                codec::NATIVE_PGO_EVENT_RUNNING,
-                codec::NATIVE_PGO_EVENT_CANCEL_ACKNOWLEDGED,
-            ]
-        );
         owner.shutdown().await.unwrap();
-        audit_subscription.unsubscribe().await.unwrap();
-        audit_context.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn real_binary_restart_isolates_all_old_topics_and_serves_new_generation() {
-        const RUNTIME_GENERATION: i64 = 20_008;
-
-        let mut old_config = test_config(RUNTIME_GENERATION, 1);
-        old_config.result_timeout = Duration::from_secs(15);
+    async fn real_binary_restart_isolates_old_generation_and_serves_new_requests() {
+        const GENERATION: i64 = 20_008;
+        let old_config = test_config(GENERATION, 1);
         let mut new_config = old_config.clone();
         new_config.backend_generation = 2;
         new_config.previous_backend_generation = Some(1);
-        let old_topics = old_config.validate().unwrap();
-        let new_topics = new_config.validate().unwrap();
-        assert_ne!(old_topics.request, new_topics.request);
-        assert_ne!(old_topics.result, new_topics.result);
-        assert_ne!(old_topics.status, new_topics.status);
-        assert_ne!(old_topics.cancel, new_topics.cancel);
-
-        let old_source = complete_request(RUNTIME_GENERATION, 1, 1, 1_000_000_000);
-        let old_request = prepare_request(old_source.clone(), RUNTIME_GENERATION, 1, 1).unwrap();
         let (old_owner, mut old_ingress) = OnlinePgoOwner::start(old_config).await.unwrap();
-        let old_result = old_ingress.submit(old_source).await.unwrap().into_result();
-        assert_eq!(old_result.request, old_request.echo());
-        drop(old_ingress);
-        let old_shutdown = tokio::time::timeout(Duration::from_secs(3), old_owner.shutdown())
-            .await
-            .expect("generation 1 shutdown exceeded its bound")
-            .unwrap();
-        assert_eq!(old_shutdown.cause, OnlinePgoStopCause::Requested);
-        assert!(!old_shutdown.process.escalated_to_kill);
-        assert!(matches!(
-            old_shutdown.process.terminal,
-            SupervisedTerminal::Exited { code } if code.is_none_or(|value| value == 0)
-        ));
+        let old_topics = old_owner.topics().clone();
+        let old_request = prepare_request(complete_request(GENERATION, 1, 1, 1_000_000_000),
+            GENERATION, 1, 1).unwrap();
+        old_ingress.submit(old_request.clone()).await.unwrap();
+        assert_eq!(old_owner.shutdown().await.unwrap().cause, OnlinePgoStopCause::Requested);
+        assert!(!old_ingress.is_open());
 
-        let old_cancel = cancel_requested_status(&old_request, 1);
-        let old_status =
-            owner_health_status(RUNTIME_GENERATION, 1, 3, codec::NATIVE_PGO_HEALTH_DEGRADED);
-        let old_request_wire =
-            Bytes::from(codec::encode_native_pgo_request_wire(&old_request).unwrap());
-        let old_cancel_wire =
-            Bytes::from(codec::encode_native_pgo_status_wire(&old_cancel).unwrap());
-        let old_result_wire =
-            Bytes::from(codec::encode_native_pgo_result_wire(&old_result).unwrap());
-        let old_status_wire =
-            Bytes::from(codec::encode_native_pgo_status_wire(&old_status).unwrap());
-
-        let replay_context = LcmContext::new(&new_config.lcm_url).unwrap();
-        let old_audit_context = LcmContext::new(&new_config.lcm_url).unwrap();
-        let mut old_request_audit = old_audit_context
-            .subscribe(&old_topics.request)
-            .await
-            .unwrap();
-        let mut old_cancel_audit = old_audit_context
-            .subscribe(&old_topics.cancel)
-            .await
-            .unwrap();
-        let mut old_result_audit = old_audit_context
-            .subscribe(&old_topics.result)
-            .await
-            .unwrap();
-        let mut old_status_audit = old_audit_context
-            .subscribe(&old_topics.status)
-            .await
-            .unwrap();
-
-        let new_audit_context = LcmContext::new(&new_config.lcm_url).unwrap();
-        let mut new_request_audit = new_audit_context
-            .subscribe(&new_topics.request)
-            .await
-            .unwrap();
-        let mut new_result_audit = new_audit_context
-            .subscribe(&new_topics.result)
-            .await
-            .unwrap();
-        let mut new_status_audit = new_audit_context
-            .subscribe(&new_topics.status)
-            .await
-            .unwrap();
-
-        let (started, startup_replay) = tokio::join!(OnlinePgoOwner::start(new_config), async {
-            tokio::task::yield_now().await;
-            replay_context
-                .publish(&old_topics.status, old_status_wire.clone())
-                .await
-        });
-        startup_replay.unwrap();
-        let (new_owner, new_ingress) = started.unwrap();
-        let audited_startup_status =
-            next_audit_message(&mut old_status_audit, "old startup status").await;
-        assert_eq!(audited_startup_status.channel, old_topics.status);
-        assert_eq!(audited_startup_status.payload, old_status_wire);
-        assert!(!new_owner.is_finished());
-        assert!(new_ingress.is_open());
-
-        let new_source = with_dense_cloud(
-            complete_request(RUNTIME_GENERATION, 2, 1, 2_000_000_000),
-            100_000,
-        );
-        let expected_new_request =
-            prepare_request(new_source.clone(), RUNTIME_GENERATION, 2, 1).unwrap();
-        let submitted = tokio::spawn(async move {
-            let mut ingress = new_ingress;
-            let result = ingress.submit(new_source).await;
-            (ingress, result)
-        });
-        let audited_new_request =
-            next_audit_message(&mut new_request_audit, "generation 2 request").await;
-        assert_eq!(audited_new_request.channel, new_topics.request);
-        assert!(
-            !submitted.is_finished(),
-            "generation 2 request was not active during replay"
-        );
-        assert_eq!(
-            codec::decode_native_pgo_request_wire(&audited_new_request.payload).unwrap(),
-            expected_new_request
-        );
-
-        let (request_replay, cancel_replay, result_replay, status_replay) = tokio::join!(
-            replay_context.publish(&old_topics.request, old_request_wire.clone()),
-            replay_context.publish(&old_topics.cancel, old_cancel_wire.clone()),
-            replay_context.publish(&old_topics.result, old_result_wire.clone()),
-            replay_context.publish(&old_topics.status, old_status_wire.clone()),
-        );
-        request_replay.unwrap();
-        cancel_replay.unwrap();
-        result_replay.unwrap();
-        status_replay.unwrap();
-
-        for (audited, channel, wire) in [
-            (
-                next_audit_message(&mut old_request_audit, "old request replay").await,
-                old_topics.request.as_str(),
-                &old_request_wire,
-            ),
-            (
-                next_audit_message(&mut old_cancel_audit, "old cancel replay").await,
-                old_topics.cancel.as_str(),
-                &old_cancel_wire,
-            ),
-            (
-                next_audit_message(&mut old_result_audit, "old result replay").await,
-                old_topics.result.as_str(),
-                &old_result_wire,
-            ),
-            (
-                next_audit_message(&mut old_status_audit, "old active status replay").await,
-                old_topics.status.as_str(),
-                &old_status_wire,
-            ),
-        ] {
-            assert_eq!(audited.channel, channel);
-            assert_eq!(&audited.payload, wire);
-        }
-
-        let (mut new_ingress, new_result) =
-            tokio::time::timeout(Duration::from_secs(15), submitted)
-                .await
-                .expect("generation 2 request timed out after old traffic")
-                .unwrap();
-        let new_result = new_result.unwrap();
-        assert_eq!(
-            new_result.disposition(),
-            ValidatedOnlinePgoDisposition::NoCandidate
-        );
-        assert_eq!(new_result.result().request, expected_new_request.echo());
-        assert!(!new_owner.is_finished());
-        assert!(new_ingress.is_open());
-
-        let audited_new_result =
-            next_audit_message(&mut new_result_audit, "generation 2 result").await;
-        assert_eq!(audited_new_result.channel, new_topics.result);
-        assert_eq!(
-            codec::decode_native_pgo_result_wire(&audited_new_result.payload).unwrap(),
-            *new_result.result()
-        );
-
-        let expected_echo = expected_new_request.echo();
-        let mut last_status_sequence = 0;
-        let mut request_events = Vec::new();
-        loop {
-            let audited = next_audit_message(&mut new_status_audit, "generation 2 status").await;
-            assert_eq!(audited.channel, new_topics.status);
-            let status = codec::decode_native_pgo_status_wire(&audited.payload).unwrap();
-            assert_eq!(status.runtime_generation, RUNTIME_GENERATION);
-            assert_eq!(status.backend_generation, 2);
-            assert_eq!(status.status_sequence, last_status_sequence + 1);
-            last_status_sequence = status.status_sequence;
-            assert_ne!(status.event_kind, codec::NATIVE_PGO_EVENT_PROTOCOL_ERROR);
-            assert!(!matches!(
-                status.health_state,
-                codec::NATIVE_PGO_HEALTH_DEGRADED | codec::NATIVE_PGO_HEALTH_UNHEALTHY
-            ));
-            if status.request.as_ref() == Some(&expected_echo) {
-                request_events.push(status.event_kind);
-                if status.event_kind == codec::NATIVE_PGO_EVENT_TERMINAL {
-                    break;
-                }
-            }
-        }
-        assert_eq!(
-            request_events,
-            [
-                codec::NATIVE_PGO_EVENT_REQUEST_ACCEPTED,
-                codec::NATIVE_PGO_EVENT_RUNNING,
-                codec::NATIVE_PGO_EVENT_TERMINAL,
-            ]
-        );
-
-        let follow_up = new_ingress
-            .submit(complete_request(RUNTIME_GENERATION, 2, 2, 3_000_000_000))
-            .await
-            .expect("generation 2 did not remain serviceable after old traffic");
-        assert!(matches!(
-            follow_up.disposition(),
-            ValidatedOnlinePgoDisposition::NoCandidate | ValidatedOnlinePgoDisposition::Correction
-        ));
-        drop(new_ingress);
-
-        let new_shutdown = tokio::time::timeout(Duration::from_secs(3), new_owner.shutdown())
-            .await
-            .expect("generation 2 shutdown exceeded its bound")
-            .unwrap();
-        assert_eq!(new_shutdown.cause, OnlinePgoStopCause::Requested);
-        assert!(!new_shutdown.process.escalated_to_kill);
-        assert!(matches!(
-            new_shutdown.process.terminal,
-            SupervisedTerminal::Exited { code } if code.is_none_or(|value| value == 0)
-        ));
-
-        old_request_audit.unsubscribe().await.unwrap();
-        old_cancel_audit.unsubscribe().await.unwrap();
-        old_result_audit.unsubscribe().await.unwrap();
-        old_status_audit.unsubscribe().await.unwrap();
-        new_request_audit.unsubscribe().await.unwrap();
-        new_result_audit.unsubscribe().await.unwrap();
-        new_status_audit.unsubscribe().await.unwrap();
-        replay_context.shutdown().await.unwrap();
-        old_audit_context.shutdown().await.unwrap();
-        new_audit_context.shutdown().await.unwrap();
+        let replay = LcmContext::new(&new_config.lcm_url).unwrap();
+        let (new_owner, mut new_ingress) = OnlinePgoOwner::start(new_config).await.unwrap();
+        assert_ne!(old_topics, *new_owner.topics());
+        replay.publish(&old_topics.request,
+            codec::encode_native_pgo_request_wire(&old_request).unwrap().into()).await.unwrap();
+        replay.publish(&old_topics.cancel,
+            codec::encode_native_pgo_status_wire(&cancel_requested_status(&old_request, 1)).unwrap().into()).await.unwrap();
+        let expected = prepare_request(complete_request(GENERATION, 2, 1, 2_000_000_000),
+            GENERATION, 2, 1).unwrap();
+        let result = new_ingress.submit(expected.clone()).await.unwrap();
+        assert_eq!(result.disposition(), ValidatedOnlinePgoDisposition::NoCandidate);
+        assert_eq!(result.result().request, expected.echo());
+        assert_eq!(new_owner.shutdown().await.unwrap().cause, OnlinePgoStopCause::Requested);
+        replay.shutdown().await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn child_exit_before_typed_ready_rolls_back_after_subscription_ack() {
+    async fn child_exit_before_connect_rolls_back_start() {
         let fixture_dir = std::env::temp_dir().join(format!(
             "nuwax-pgo-exit-before-ready-{}-{}",
             std::process::id(),

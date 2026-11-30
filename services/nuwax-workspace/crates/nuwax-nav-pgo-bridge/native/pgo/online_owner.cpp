@@ -12,6 +12,10 @@
 
 #include <Eigen/Geometry>
 
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -453,8 +457,7 @@ bool parseOnlinePgoOptions(int argc, char** argv, OnlinePgoOptions& options,
     std::unordered_map<std::string, std::string> values;
     const std::unordered_set<std::string> allowed = {
         "--mode",          "--lcm-url",          "--runtime-generation",
-        "--backend-generation", "--request-channel",  "--result-channel",
-        "--status-channel", "--cancel-channel",    "--key_pose_delta_deg",
+        "--backend-generation", "--request-channel", "--cancel-channel", "--key_pose_delta_deg",
         "--key_pose_delta_trans", "--loop_search_radius", "--loop_time_thresh",
         "--loop_score_thresh", "--loop_submap_half_range", "--submap_resolution",
         "--min_loop_detect_duration", "--debug",
@@ -497,8 +500,6 @@ bool parseOnlinePgoOptions(int argc, char** argv, OnlinePgoOptions& options,
         !required("--runtime-generation", runtime_generation) ||
         !required("--backend-generation", backend_generation) ||
         !required("--request-channel", options.request_channel) ||
-        !required("--result-channel", options.result_channel) ||
-        !required("--status-channel", options.status_channel) ||
         !required("--cancel-channel", options.cancel_channel)) {
         if (error.empty()) error = "--mode must be online";
         return false;
@@ -515,8 +516,6 @@ bool parseOnlinePgoOptions(int argc, char** argv, OnlinePgoOptions& options,
                                               options.backend_generation, leaf, type);
     };
     if (!expect_channel(options.request_channel, "request", "nuwax_msgs.NativePgoRequest") ||
-        !expect_channel(options.result_channel, "result", "nuwax_msgs.NativePgoResult") ||
-        !expect_channel(options.status_channel, "status", "nuwax_msgs.NativePgoStatus") ||
         !expect_channel(options.cancel_channel, "cancel", "nuwax_msgs.NativePgoStatus")) {
         error = "online channels do not match the runtime/backend generation-private contract";
         return false;
@@ -1662,6 +1661,48 @@ struct RequestLedgerEntry {
 
 using OutboundMessage = std::variant<Result, Status>;
 
+// 回执沿同一条本机流发送，地址复用请求通道的会话名。
+class ReplyStream {
+public:
+    ~ReplyStream() {
+        if (fd_ >= 0) close(fd_);
+    }
+
+    bool connect(const std::string& name) {
+        sockaddr_un address{};
+        address.sun_family = AF_UNIX;
+        // 解析入口已限定请求通道的固定格式和长度。
+        std::memcpy(address.sun_path + 1, name.data(), name.size());
+        fd_ = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        return fd_ >= 0 &&
+            ::connect(fd_, reinterpret_cast<const sockaddr*>(&address),
+                      offsetof(sockaddr_un, sun_path) + 1 + name.size()) == 0;
+    }
+
+    template<typename Message>
+    bool send(const Message& message) {
+        const auto length = static_cast<uint32_t>(message.getEncodedSize());
+        std::vector<uint8_t> frame(4 + length);
+        frame[0] = length >> 24;
+        frame[1] = length >> 16;
+        frame[2] = length >> 8;
+        frame[3] = length;
+        if (message.encode(frame.data(), 4, length) != static_cast<int>(length)) return false;
+        std::size_t offset = 0;
+        while (offset < frame.size()) {
+            const auto count = ::send(fd_, frame.data() + offset, frame.size() - offset,
+                                      MSG_NOSIGNAL);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) return false;
+            offset += static_cast<std::size_t>(count);
+        }
+        return true;
+    }
+
+private:
+    int fd_{-1};
+};
+
 class OnlinePgoOwnerImpl {
 #ifdef NUWAX_NATIVE_PGO_OWNER_TEST
     friend struct OnlinePgoOwnerTestAccess;
@@ -1672,8 +1713,6 @@ public:
         : options_(std::move(options)),
           lcm_(options_.lcm_url),
           request_lcm_channel_(options_.request_channel),
-          result_lcm_channel_(options_.result_channel),
-          status_lcm_channel_(options_.status_channel),
           cancel_lcm_channel_(options_.cancel_channel),
           graph_state_(options_.graph) {}
 
@@ -1693,6 +1732,11 @@ public:
         }
         request_subscription_->setQueueCapacity(64);
         cancel_subscription_->setQueueCapacity(64);
+        if (!replies_.connect(request_lcm_channel_)) {
+            std::cerr << "PGO: online reply connection failed\n";
+            unsubscribe();
+            return 21;
+        }
         worker_ = std::thread(&OnlinePgoOwnerImpl::workerLoop, this);
 
         enqueueOwnerStatus(Status::EVENT_STARTING, Status::HEALTH_UNKNOWN,
@@ -1837,15 +1881,9 @@ private:
             std::lock_guard<std::mutex> lock(outbound_mutex_);
             pending.swap(outbound_);
         }
-        for (auto& message : pending) {
-            int published = -1;
-            if (auto* result = std::get_if<Result>(&message)) {
-                published = lcm_.publish(result_lcm_channel_, result);
-            } else {
-                published = lcm_.publish(status_lcm_channel_, &std::get<Status>(message));
-            }
-            if (published != 0) {
-                std::cerr << "PGO: online typed publish failed\n";
+        for (const auto& message : pending) {
+            if (!std::visit([&](const auto& typed) { return replies_.send(typed); }, message)) {
+                std::cerr << "PGO: online reply write failed\n";
                 fatal_.store(true);
                 break;
             }
@@ -2187,9 +2225,8 @@ private:
     OnlinePgoOptions options_;
     OwnerTransport lcm_;
     std::string request_lcm_channel_;
-    std::string result_lcm_channel_;
-    std::string status_lcm_channel_;
     std::string cancel_lcm_channel_;
+    ReplyStream replies_;
     lcm::Subscription* request_subscription_{nullptr};
     lcm::Subscription* cancel_subscription_{nullptr};
     int64_t status_sequence_{0};

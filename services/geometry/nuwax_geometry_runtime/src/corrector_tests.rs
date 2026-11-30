@@ -476,9 +476,10 @@ async fn relocalization_global_ambiguity_keeps_mapper_transform_and_exact_messag
     current.points_body = source.iter().map(|p| [p.x, p.y, p.z]).collect();
     current.ray_origin_body = [0.0; 3];
     let (buffer, subscriber) = relocalization_log_capture();
-    let result = Corrector::relocalize(&loaded, vec![current], &mut None, None, None)
+    let (result, candidate) = Corrector::relocalize(&loaded, vec![current], &mut None, None, None)
         .with_subscriber(subscriber).await.unwrap();
     assert!(!result.succeeded);
+    assert!(candidate.is_none());
     assert_eq!(
         result.message,
         "重定位有歧义：两个位置同样吻合，请转动或移动一小段后重试"
@@ -552,10 +553,11 @@ async fn one_direction_walls_reject_automatic_results_but_accept_a_caller_seed()
     // 全局阶段单独看：最好的候选满足原有条件，只差水平约束度，不接受。
     let global = relocation_pipeline_cached(&source, &target, Isometry3::identity(), &[], None);
     assert!(!global.registration.converged && global.one_direction, "{global:?}");
-    let result = Corrector::relocalize(&loaded, vec![current.clone()], &mut None, Some(saved), None)
+    let (result, candidate) = Corrector::relocalize(&loaded, vec![current.clone()], &mut None, Some(saved), None)
         .await
         .unwrap();
     assert!(!result.succeeded);
+    assert!(candidate.is_none());
     assert_eq!(
         result.message,
         "重定位无法确定位置：周围只有一个方向的墙面，沿墙方向的位置不确定。请移动到能看到拐角或其它方向结构的位置后重试，或给出大致位置"
@@ -563,7 +565,7 @@ async fn one_direction_walls_reject_automatic_results_but_accept_a_caller_seed()
     assert!(result.pose.is_none());
     assert_eq!(loaded.map_from_odom(), saved);
     // 调用方给出正确初值：不要求水平约束度，配准对齐后成功。
-    let seeded = Corrector::relocalize(
+    let (seeded, candidate) = Corrector::relocalize(
         &loaded,
         vec![current],
         &mut None,
@@ -573,7 +575,8 @@ async fn one_direction_walls_reject_automatic_results_but_accept_a_caller_seed()
     .await
     .unwrap();
     assert!(seeded.succeeded, "{}", seeded.message);
-    let error = loaded.map_from_odom().translation.vector.norm();
+    assert_eq!(loaded.map_from_odom(), saved);
+    let error = candidate.unwrap().translation.vector.norm();
     assert!(error < 0.05, "初值成功后的误差 {error}");
     loaded.shutdown().await.unwrap();
 }
@@ -637,26 +640,29 @@ async fn caller_seed_replaces_an_accepted_wrong_map_transform() {
     current.points_body = points.iter().map(|p| [p.x, p.y, p.z]).collect();
     current.ray_origin_body = [0.0; 3];
     let mut cache = None;
-    let first = Corrector::relocalize(&loaded, vec![current.clone()], &mut cache, None,
+    let (first, candidate) = Corrector::relocalize(&loaded, vec![current.clone()], &mut cache, None,
         Some(proto::PlanarSeed { x: 18.0, y: 0.0, yaw: 0.0 })).await.unwrap();
     assert!(first.succeeded, "{}", first.message);
+    loaded.set_map_from_odom(candidate.unwrap()).await.unwrap();
     assert_transform(loaded.map_from_odom(), wrong);
     let (buffer, subscriber) = relocalization_log_capture();
-    let second = Corrector::relocalize(&loaded, vec![current.clone()], &mut cache, Some(wrong),
+    let (second, candidate) = Corrector::relocalize(&loaded, vec![current.clone()], &mut cache, Some(wrong),
         Some(proto::PlanarSeed { x: 6.3, y: -0.2, yaw: 10.0_f64.to_radians() }))
         .with_subscriber(subscriber).await.unwrap();
     assert!(second.succeeded, "{}", second.message);
     let attempts = assert_relocalization_log(&buffer, &second.message);
     assert!(attempts.contains("来源=调用方初值") && attempts.contains("接受"));
     assert!(!attempts.contains("map→odom") && !attempts.contains("保存的最后位姿") && !attempts.contains("全局"));
+    loaded.set_map_from_odom(candidate.unwrap()).await.unwrap();
     let actual = loaded.map_from_odom();
     assert_transform(actual, truth);
     // 自动初值已经正确，错误调用方初值仍必须失败，并保留已采用的变换。
     let (buffer, subscriber) = relocalization_log_capture();
-    let failed = Corrector::relocalize(&loaded, vec![current], &mut cache, Some(truth),
+    let (failed, candidate) = Corrector::relocalize(&loaded, vec![current], &mut cache, Some(truth),
         Some(proto::PlanarSeed { x: 150.0, y: 160.0, yaw: 0.0 }))
         .with_subscriber(subscriber).await.unwrap();
     assert!(!failed.succeeded && failed.pose.is_none());
+    assert!(candidate.is_none());
     assert_eq!(failed.message, "重定位未匹配到已加载地图");
     assert_eq!(loaded.map_from_odom(), actual);
     let attempts = assert_relocalization_log(&buffer, &failed.message);
@@ -664,8 +670,9 @@ async fn caller_seed_replaces_an_accepted_wrong_map_transform() {
     assert!(!attempts.contains("map→odom") && !attempts.contains("保存的最后位姿") && !attempts.contains("全局"));
     // 没有帧时同样只有一条汇总日志，没有伪造任何初值评分。
     let (buffer, subscriber) = relocalization_log_capture();
-    let empty = Corrector::relocalize(&loaded, Vec::new(), &mut cache, None, None)
+    let (empty, candidate) = Corrector::relocalize(&loaded, Vec::new(), &mut cache, None, None)
         .with_subscriber(subscriber).await.unwrap();
+    assert!(candidate.is_none());
     assert_eq!(empty.message, "最近两秒没有可用雷达帧");
     assert_eq!(assert_relocalization_log(&buffer, &empty.message), "[]");
     loaded.shutdown().await.unwrap();

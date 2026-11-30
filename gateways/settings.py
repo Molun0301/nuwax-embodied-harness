@@ -14,6 +14,8 @@ from core.config import config_snapshot, flatten, install_home, read_config, run
 
 HOT_FIELDS = {'gateway.pointcloud3d_spacing_m': 'gateway.pointcloud3d.spacing_m', 'gateway.pointcloud3d_size': 'gateway.pointcloud3d.size', 'gateway.pointcloud3d_color': 'gateway.pointcloud3d.color', 'gateway.pointcloud3d_height_colors': 'gateway.pointcloud3d.height_colors', 'gateway.pointcloud3d_ground_color': 'gateway.pointcloud3d.ground_color', 'gateway.pointcloud3d_structure_color': 'gateway.pointcloud3d.structure_color', 'gateway.pointcloud3d_object_color': 'gateway.pointcloud3d.object_color', 'gateway.telemetry_enabled': 'gateway.telemetry_enabled', 'gateway.telemetry_interval_sec': 'gateway.telemetry_interval_sec', 'gateway.telemetry_process_keywords': 'gateway.telemetry_process_keywords', 'gateway.telemetry_include_process_tree': 'gateway.telemetry_include_process_tree', 'gateway.artifact_retention_days': 'runtime_data.artifact_retention_days', 'gateway.artifact_max_count': 'runtime_data.artifact_max_count', 'gateway.artifact_max_total_bytes': 'runtime_data.artifact_max_total_bytes', 'gateway.artifact_cleanup_batch_size': 'runtime_data.artifact_cleanup_batch_size', 'perception.stream_interval_sec': 'perception.stream_runtime.interval_sec', 'perception.stream_failure_backoff_sec': 'perception.stream_runtime.failure_backoff_sec', 'perception.keyframe_min_interval_sec': 'perception.stream_runtime.keyframe_min_interval_sec', 'perception.keyframe_translation_m': 'perception.stream_runtime.keyframe_translation_threshold_m', 'perception.keyframe_yaw_deg': 'perception.stream_runtime.keyframe_yaw_threshold_deg', 'perception.keyframe_remember_enabled': 'perception.stream_runtime.remember_keyframes', 'perception.burst_frame_count': 'perception.stream_runtime.burst_frame_count', 'perception.burst_interval_sec': 'perception.stream_runtime.burst_interval_sec', 'perception.yolo_world_confidence': 'perception.yolo_world.confidence_threshold', 'perception.yolo_world_iou': 'perception.yolo_world.iou_threshold', 'perception.yolo_world_max_detections': 'perception.yolo_world.max_detections'}
 LOG_FIELDS = {'logging.level': 'level', 'logging.format': 'format', 'logging.max_bytes': 'max_bytes', 'logging.backup_count': 'backup_count'}
+DETECTOR_THRESHOLDS = frozenset({"perception.yolo_world_confidence", "perception.yolo_world_iou",
+                                 "perception.yolo_world_max_detections"})
 
 def _attribute(value, path):
     for part in path.split("."):
@@ -73,7 +75,9 @@ class SettingsApplication:
                 path = HOT_FIELDS.get(key, "")
                 group = ("logging" if key.startswith("logging.") else "display" if path.startswith("gateway.pointcloud3d.")
                          else "telemetry" if key.startswith("gateway.telemetry_") else "artifacts" if key.startswith("gateway.artifact_")
-                         else "detector" if path.startswith("perception.yolo_world.")
+                         else "semantic_map" if key.startswith("semantic_map.")
+                         else "detector" if key.startswith(("perception.yolo_world_", "perception.postprocess_nms_"))
+                         or key == "perception.default_detector_backend"
                          else "stream" if path.startswith("perception.stream_runtime.") else "values")
                 groups.setdefault(group, []).append(key)
             applied = []
@@ -107,7 +111,19 @@ class SettingsApplication:
         elif group == "stream":
             self.runtime.perception.video_runtime.apply_tuning(candidate.perception.stream_runtime)
         elif group == "detector":
-            self.runtime.perception.update_detector_thresholds(candidate.perception.yolo_world)
+            current = self.runtime.config.perception
+            if DETECTOR_THRESHOLDS.issuperset(keys):
+                self.runtime.perception.update_detector_thresholds(candidate.perception.yolo_world)
+            else:
+                from services.perception.factory import build_detector_pipeline
+                pipeline = build_detector_pipeline(candidate.perception)
+                self.runtime.perception.video_runtime.replace_detector_pipeline(pipeline)
+            current.yolo_world = candidate.perception.yolo_world
+            current.postprocess = candidate.perception.postprocess
+            current.default_detector_backend = candidate.perception.default_detector_backend
+        elif group == "semantic_map":
+            self.runtime.scene_mapping.apply_config(candidate.scene_mapping)
+            self.runtime.config.scene_mapping = candidate.scene_mapping
         elif group == "logging":
             from core.logging_utils import JsonLineFormatter, build_default_formatter
             from core.settings import _SUBSYSTEM_LOGGERS

@@ -474,8 +474,9 @@ def _matched_cached_item(entry, key, offset, matcher):
     if redacted is None:
         redacted = _redact_entry(entry)
     encoded = json.dumps(redacted, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    key = key or _entry_key(entry)
     size = _cache_size((key, offset, encoded)) + 64
-    return key or _entry_key(entry), offset, encoded, size
+    return key, offset, encoded, size
 
 
 def _read_cold_log_file(arguments):

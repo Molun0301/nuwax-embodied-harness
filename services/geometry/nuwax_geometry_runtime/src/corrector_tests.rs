@@ -387,7 +387,7 @@ fn relocalization_local_consensus_uses_second_initial_after_first_fails() {
     assert_transform(actual, truth);
     assert!(attempts[0].contains("来源=当前 map→odom") && attempts[0].contains("作为整图搜索下限"));
     assert!(attempts[1].contains("来源=保存的最后位姿") && attempts[1].contains("作为整图搜索下限"));
-    assert!(attempts[2..].iter().any(|line| line.contains("全局") && line.ends_with("，接受")), "{attempts:?}");
+    assert!(attempts[2..].iter().any(|line| line.contains("全局") && line.contains("，接受")), "{attempts:?}");
 }
 
 #[test]
@@ -407,7 +407,7 @@ fn relocalization_local_error_continues_to_second_initial_and_then_global() {
     assert_eq!(outcome, Outcome::Accepted);
     assert!(fitness >= 0.45);
     assert_transform(pose, odom);
-    let global = relocation_pipeline_cached(&source, &target, odom, &[]);
+    let global = relocation_pipeline_cached(&source, &target, odom, &[], None);
     assert!(global.fitness >= 0.45);
     let actual = compute_relocalization(&source, &target, &[(bad, true), (bad, true)], odom, &mut Vec::new());
     assert_eq!(actual.0, global.registration.transformation);
@@ -465,13 +465,6 @@ async fn relocalization_global_ambiguity_keeps_mapper_transform_and_exact_messag
         .collect();
     let mut config = MapperConfig::default();
     config.confirmation.standing_ground_z_m = -1.0;
-    // 房间甲的保存初值能通过旧局部判定，整图还要比较同样吻合的房间乙。
-    let cloud = SourceCloud::from_rays(source.iter().map(|p| (*p, Point3::origin())));
-    let occupied: Vec<_> = source.iter().flat_map(|p| [a * p, b * p]).collect();
-    let local_target = TargetCache::new(&occupied, RelocalizationConfig::default());
-    let local = local_registration(&cloud, &local_target, a, Isometry3::identity()).unwrap();
-    let score = score_relocalization(&cloud, local.transformation, &local_target);
-    assert!(score.accepts(&local.transformation) && score.constrained(), "{score:?}");
     let mapper = Mapper::start(991, config.clone()).unwrap();
     mapper.feed(frame);
     let snapshot = mapper.snapshot().await.unwrap();
@@ -483,7 +476,7 @@ async fn relocalization_global_ambiguity_keeps_mapper_transform_and_exact_messag
     current.points_body = source.iter().map(|p| [p.x, p.y, p.z]).collect();
     current.ray_origin_body = [0.0; 3];
     let (buffer, subscriber) = relocalization_log_capture();
-    let result = Corrector::relocalize(&loaded, vec![current], &mut None, Some(a), None)
+    let result = Corrector::relocalize(&loaded, vec![current], &mut None, None, None)
         .with_subscriber(subscriber).await.unwrap();
     assert!(!result.succeeded);
     assert_eq!(
@@ -494,7 +487,7 @@ async fn relocalization_global_ambiguity_keeps_mapper_transform_and_exact_messag
     assert_eq!(loaded.map_from_odom(), before);
     let attempts = assert_relocalization_log(&buffer, &result.message);
     assert!(attempts.contains("来源=当前 map→odom"));
-    assert!(attempts.contains("来源=保存的最后位姿") && attempts.contains("作为整图搜索下限"));
+    assert!(!attempts.contains("来源=保存的最后位姿"));
     assert!(attempts.contains("来源=全局第") && attempts.contains("精配准"));
     assert!(attempts.contains("拒绝：两个不同位置同样吻合，存在歧义"));
     loaded.shutdown().await.unwrap();
@@ -557,7 +550,7 @@ async fn one_direction_walls_reject_automatic_results_but_accept_a_caller_seed()
     assert!(score.accepts(&wrong) && !score.constrained(), "{score:?}");
     assert!((wrong.translation.y - 4.0).abs() < 0.2, "{wrong:?}");
     // 全局阶段单独看：最好的候选满足原有条件，只差水平约束度，不接受。
-    let global = relocation_pipeline_cached(&source, &target, Isometry3::identity(), &[]);
+    let global = relocation_pipeline_cached(&source, &target, Isometry3::identity(), &[], None);
     assert!(!global.registration.converged && global.one_direction, "{global:?}");
     let result = Corrector::relocalize(&loaded, vec![current.clone()], &mut None, Some(saved), None)
         .await

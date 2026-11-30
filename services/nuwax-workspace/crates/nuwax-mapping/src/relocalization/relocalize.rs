@@ -572,8 +572,9 @@ pub fn relocation_pipeline_cached(
     target: &TargetCache,
     odom: Isometry3<f64>,
     priors: &[Isometry3<f64>],
+    confirmed_local: Option<Isometry3<f64>>,
 ) -> RelocalizationResult {
-    search_relocalization(source, target, odom, None, priors)
+    search_relocalization(source, target, odom, None, priors, confirmed_local)
 }
 
 /// 用同一占据搜索核心在调用方给出的位姿邻域内寻找候选。
@@ -587,7 +588,7 @@ pub fn relocation_near_seed(
         position: (seed * odom).translation.vector,
         yaw: seed.rotation.euler_angles().2,
     };
-    search_relocalization(source, target, odom, Some(region), &[])
+    search_relocalization(source, target, odom, Some(region), &[], None)
 }
 
 fn search_relocalization(
@@ -596,6 +597,7 @@ fn search_relocalization(
     odom: Isometry3<f64>,
     region: Option<SeedRegion>,
     priors: &[Isometry3<f64>],
+    confirmed_local: Option<Isometry3<f64>>,
 ) -> RelocalizationResult {
     let body = odom.translation.vector;
     let mut ground: Vec<_> = source
@@ -621,7 +623,14 @@ fn search_relocalization(
             .global()
             .best_positions(&walls, Point3::new(body.x, body.y, z), region, priors)
     });
-    finish_global_candidates(source, target, odom, &candidates, region.is_none())
+    finish_global_candidates(
+        source,
+        target,
+        odom,
+        &candidates,
+        region.is_none(),
+        confirmed_local,
+    )
 }
 
 fn different_positions(a: &Isometry3<f64>, b: &Isometry3<f64>) -> bool {
@@ -643,6 +652,7 @@ fn finish_global_candidates(
     odom: Isometry3<f64>,
     candidates: &[Isometry3<f64>],
     automatic: bool,
+    confirmed_local: Option<Isometry3<f64>>,
 ) -> RelocalizationResult {
     let origin = if automatic {
         "全局"
@@ -693,14 +703,18 @@ fn finish_global_candidates(
         return result;
     };
     result.fitness = score.wall_fitness;
+    let agrees_with_local = confirmed_local
+        .is_some_and(|pose| !different_positions(&(transformation * odom), &(pose * odom)));
     if score.accepts(&transformation) {
         if automatic && !score.constrained() {
             result.one_direction = true;
-        } else if refined.get(1).is_some_and(|(second, runner_up, _)| {
-            different_positions(&(transformation * odom), &(*second * odom))
-                && runner_up.accepts(second)
-                && runner_up.wall_fitness >= score.wall_fitness * 0.9
-        }) {
+        } else if !agrees_with_local
+            && refined.get(1).is_some_and(|(second, runner_up, _)| {
+                different_positions(&(transformation * odom), &(*second * odom))
+                    && runner_up.accepts(second)
+                    && runner_up.wall_fitness >= score.wall_fitness * 0.9
+            })
+        {
             result.ambiguous = true;
         } else {
             result.registration.transformation = transformation;
@@ -710,7 +724,11 @@ fn finish_global_candidates(
     }
     for (rank, (transform, score, number)) in refined.iter().enumerate() {
         let decision = if rank == 0 && result.registration.converged {
-            "接受".to_owned()
+            if agrees_with_local {
+                "接受：与最优自动局部结果位置一致".into()
+            } else {
+                "接受".to_owned()
+            }
         } else if !score.accepts(transform) {
             format!("拒绝：{}", score.rejection_reason(transform))
         } else if rank == 0 && result.one_direction {
@@ -873,18 +891,43 @@ mod tests {
             .collect();
         let target = TargetCache::with_ground(&target, ground, config);
         let odom = Isometry3::identity();
-        let result = relocation_pipeline_cached(&source, &target, odom, &[]);
+        let result = relocation_pipeline_cached(&source, &target, odom, &[], None);
         assert!(
             !result.registration.converged && result.ambiguous,
             "相同房间须报告歧义：{result:?}"
         );
-        let result = finish_global_candidates(&source, &target, odom, &[a, b], true);
+        let result = finish_global_candidates(&source, &target, odom, &[a, b], true, None);
         assert!(result.ambiguous, "两个平移不同的房间须进入歧义出口");
         assert_eq!(result.attempts.len(), 2, "两个精配准都应有记录");
         assert!(result.attempts.iter().all(|entry| {
             entry.contains("精配准") && entry.contains("拒绝：两个不同位置同样吻合，存在歧义")
         }));
-        let single = finish_global_candidates(&source, &target, odom, &[a], true);
+        // 两处都符合评分时，只有确认的局部位置与整图第一名重合才能消除歧义。
+        let confirmed = [a, b].map(|hint| {
+            finish_global_candidates(&source, &target, odom, &[a, b], true, Some(hint))
+        });
+        assert_eq!(
+            confirmed
+                .iter()
+                .filter(|r| r.registration.converged)
+                .count(),
+            1
+        );
+        for (hint, result) in [a, b].into_iter().zip(confirmed) {
+            if result.registration.converged {
+                assert!(!different_positions(
+                    &result.registration.transformation,
+                    &hint
+                ));
+                assert!(result
+                    .attempts
+                    .iter()
+                    .any(|entry| entry.contains("与最优自动局部结果位置一致")));
+            } else {
+                assert!(result.ambiguous);
+            }
+        }
+        let single = finish_global_candidates(&source, &target, odom, &[a], true, None);
         assert!(single.registration.converged);
         assert_eq!(single.attempts.len(), 1);
         assert!(
@@ -1112,9 +1155,9 @@ mod tests {
                 .accepts(&local.transformation));
             assert!(target.global.get().is_none());
         }
-        let _ = relocation_pipeline_cached(&source, &target, odom, &[]);
+        let _ = relocation_pipeline_cached(&source, &target, odom, &[], None);
         let first = target.global.get().unwrap();
-        let _ = relocation_pipeline_cached(&source, &target, odom, &[]);
+        let _ = relocation_pipeline_cached(&source, &target, odom, &[], None);
         assert!(std::ptr::eq(first, target.global.get().unwrap()));
         assert_eq!(builds::counts(), vec![("精细点云".into(), 1)]);
         builds::watch(Vec::new());

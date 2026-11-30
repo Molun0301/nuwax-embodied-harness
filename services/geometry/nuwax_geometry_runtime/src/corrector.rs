@@ -11,7 +11,7 @@ use nuwax_mapping::loop_closure::{
 };
 use nuwax_mapping::relocalization::{
     score_relocalization, relocation_pipeline_cached, relocation_near_seed, local_registration,
-    RelocalizationConfig, SourceCloud, TargetCache,
+    RelocalizationConfig, RelocalizationScore, SourceCloud, TargetCache,
 };
 use std::sync::Arc;
 
@@ -392,6 +392,7 @@ fn compute_relocalization(
         relocation_near_seed(source, target, odom, *seed)
     } else {
         let mut priors = Vec::with_capacity(initials.len());
+        let mut best_local: Option<(Isometry3<f64>, RelocalizationScore)> = None;
         for (index, (initial, _)) in initials.iter().enumerate() {
             let origin = if index == 0 { "当前 map→odom" } else { "保存的最后位姿" };
             let local = match local_registration(source, target, *initial, odom) {
@@ -405,8 +406,18 @@ fn compute_relocalization(
             let score = score_relocalization(source, transform, target);
             attempts.push(score.diagnostic(origin, &transform, "作为整图搜索下限"));
             priors.push(transform);
+            if best_local.is_none_or(|(_, best)| {
+                score.wall_fitness.total_cmp(&best.wall_fitness)
+                    .then(best.penetration.total_cmp(&score.penetration))
+                    .is_gt()
+            }) {
+                best_local = Some((transform, score));
+            }
         }
-        relocation_pipeline_cached(source, target, odom, &priors)
+        let confirmed_local = best_local
+            .filter(|(pose, score)| score.accepts(pose) && score.constrained())
+            .map(|(pose, _)| pose);
+        relocation_pipeline_cached(source, target, odom, &priors, confirmed_local)
     };
     attempts.extend(global.attempts);
     let outcome = if global.registration.converged {

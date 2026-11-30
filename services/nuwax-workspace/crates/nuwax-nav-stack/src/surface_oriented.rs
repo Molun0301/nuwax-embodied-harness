@@ -251,6 +251,38 @@ mod tests {
     }
 
     #[test]
+    fn route_keeps_the_actual_clipped_start_then_uses_an_inside_supported_anchor() {
+        let geometry = nuwax_nav_types_messages::RobotGeometry {
+            self_collision: None, source: "测试外形".into(), z_min_m: -0.4, z_max_m: 0.2,
+            footprint_xy_m: vec![[-0.2, -0.15], [0.2, -0.15], [0.2, 0.15], [-0.2, 0.15]],
+        };
+        let config = crate::surface_config::SurfaceNavigationConfig::new(
+            "map".into(), geometry, 0.05, 0.15, 18., 0.2, 0.15,
+        ).unwrap();
+        let points = (-20..60).flat_map(|x| (-20..20).map(move |y|
+            ((x as f32 + 0.5) * 0.05, (y as f32 + 0.5) * 0.05, 0.01)
+        )).collect::<Vec<_>>();
+        let map = nuwax_nav_mls_planner::SurfaceMapBuilder::configured(
+            config.geometry, Some(config.body_envelope.clone()),
+        ).build(&points, 0.05).unwrap().snapshot;
+        let polygon = [[0., -0.8], [2.5, -0.8], [2.5, 0.8], [0., 0.8]];
+        let start = ([0.11, 0., 0.41], [0., 0., 0., 1.]);
+        let goal = ([1.55, 0., 0.41], start.1);
+        let planner = PctPlanner::default();
+        let route = planner.route_progressive(&map, start, goal, GoalOptions::default(),
+            &polygon, 0.4, None).unwrap();
+        assert_eq!(route.kind, RouteKind::Complete);
+        assert_eq!(route.poses[0], start);
+        let body = TaskBoundary::new(&polygon, &config.body_envelope.footprint_xy_m);
+        assert!(body.penetration(PlanarPose { x: start.0[0], y: 0., yaw: 0. }) > 0.);
+        let anchor = route.poses[1].0;
+        assert_eq!(body.penetration(PlanarPose { x: anchor[0], y: anchor[1], yaw: 0. }), 0.);
+        let outside = ([-0.05, 0., 0.41], start.1);
+        assert!(planner.route_progressive(&map, outside, goal, GoalOptions::default(),
+            &polygon, 0.4, None).is_err());
+    }
+
+    #[test]
     fn route_end_takes_goal_xy_only_inside_the_bound_ground_cell() {
         // 0.1米格的实测平地覆盖x∈[-1,3)、y∈[-1,1)。
         let config = crate::surface_config::SurfaceNavigationConfig::new("map".into(), nuwax_nav_types_messages::RobotGeometry { self_collision: None, footprint_xy_m: vec![[ -(0.3)/2., -(0.3)/2.], [(0.3)/2., -(0.3)/2.], [(0.3)/2., (0.3)/2.], [-(0.3)/2., (0.3)/2.]], z_min_m: -(0.4), z_max_m: (0.6)-(0.4), source: "测试外形".into() }, 0.1, 0.15, 18.0, 0.2, 0.15).unwrap();

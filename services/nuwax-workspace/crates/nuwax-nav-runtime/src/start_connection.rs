@@ -296,7 +296,7 @@ mod tests {
 
     #[test]
     fn starting_connection_uses_observed_support_and_refuses_a_wider_unknown_strip() {
-        let (_, fixture) = crate::native_test_helpers::fixture();
+        let (follower, fixture) = crate::native_test_helpers::fixture();
         let mut observed = SurfaceObservations::new(0.1, 32).unwrap();
         observed
             .replace_block(
@@ -347,5 +347,41 @@ mod tests {
             [0.56, 1.15, 0.45],
             0.4
         ));
+
+        let config = follower.native_config(
+            &source,
+            nuwax_nav_types_messages::GoalOptions::default(),
+            true,
+        );
+        let mut owner = nuwax_nav_scan_native::MapOwner::new(&config).unwrap();
+        owner.seed_occupied(&[], position);
+        owner.update_surface(&[], &[], &[], &[]).unwrap();
+        let map = PreparedMap {
+            epoch: 0,
+            source: Arc::new(source),
+            snapshot: owner.snapshot(),
+            config,
+            changed: true,
+            checked_curve: None,
+        };
+        let state = MotionState {
+            position,
+            ..Default::default()
+        };
+        let start = |anchor| {
+            departure_command(
+                &follower,
+                &config,
+                &map,
+                &[],
+                &[position, anchor],
+                0.,
+                &state,
+                Twist2::ZERO,
+            )
+            .unwrap()
+        };
+        assert!(start([0.625, 1.05, 0.45]).0.linear.x > 0.);
+        assert_eq!(start([0.775, 1.05, 0.45]), (Twist2::ZERO, UNOBSERVED_EXIT));
     }
 }

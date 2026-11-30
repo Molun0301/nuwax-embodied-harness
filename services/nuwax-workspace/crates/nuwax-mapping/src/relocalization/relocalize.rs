@@ -1,13 +1,13 @@
-//! Feature-based global relocalization followed by local ICP refinement.
+//! 重力对齐的全局重定位与局部配准。
 
-use super::nearest::NearestPointIndex;
+use super::{
+    global_search::{GlobalTarget, SeedRegion},
+    nearest::NearestPointIndex,
+};
 use nalgebra::{Isometry3, Matrix3, Point3, Translation3, UnitQuaternion, Vector3};
 
-use super::features::{
-    compute_fpfh, estimate_normals, match_fpfh_indexed, preprocess, voxel_downsample,
-    FeatureConfig, FeatureMatch, ProcessedCloud,
-};
-use super::ransac::{ransac_align, RansacConfig};
+use super::features::{estimate_normals, voxel_downsample};
+use rayon::prelude::*;
 
 /// ICP 配置
 #[derive(Debug, Clone, Copy)]
@@ -209,6 +209,10 @@ pub const GRAVITY_TILT_MAX_DEG: f64 = 10.0;
 /// 法线接近水平的点（即墙面）被保留，法线接近垂直的点（地板/天花板）被过滤。
 pub const WALL_NORMAL_Z_MAX: f64 = 0.7;
 
+// Go2 办公室录制针对零错误接受选出的冲突比例。
+const CONFLICT_RATIO_MAX: f64 = 15.0 / 323.0;
+const GLOBAL_VOXEL_M: f64 = 0.2;
+
 /// 计算变换相对 world z-up 的倾斜角（度）。
 ///
 /// 返回 `Isometry3::rotation` 的局部 z 轴与 `[0, 0, 1]` 之间的夹角。
@@ -253,61 +257,7 @@ pub fn wall_subset_mask(normals: &[Vector3<f64>], threshold: f64) -> Vec<bool> {
     normals.iter().map(|n| n.z.abs() < threshold).collect()
 }
 
-/// Compatibility entry point returning flattened 33-component FPFH descriptors.
-///
-/// New code should prefer [`compute_fpfh`], which preserves descriptor boundaries.
-#[must_use]
-pub fn compute_fpfh_stub(points: &[Point3<f64>], normals: &[Vector3<f64>]) -> Vec<f32> {
-    compute_fpfh(
-        points,
-        normals,
-        FeatureConfig::default().feature_radius,
-        100,
-    )
-    .into_iter()
-    .flat_map(|descriptor| descriptor.into_iter().map(|component| component as f32))
-    .collect()
-}
-
-/// Compatibility entry point for index-corresponded deterministic geometric RANSAC.
-///
-/// New code should prefer [`ransac_align`] with FPFH-derived correspondences.
-#[must_use]
-pub fn ransac_align_stub(
-    source: &[Point3<f64>],
-    target: &[Point3<f64>],
-    max_iters: usize,
-    inlier_threshold: f64,
-) -> Isometry3<f64> {
-    let matches: Vec<FeatureMatch> = (0..source.len().min(target.len()))
-        .map(|index| FeatureMatch {
-            source_index: index,
-            target_index: index,
-            descriptor_distance: 0.0,
-        })
-        .collect();
-    ransac_align(
-        source,
-        target,
-        &NearestPointIndex::new(target),
-        &matches,
-        RansacConfig {
-            max_iterations: max_iters,
-            inlier_threshold,
-            min_inliers: 3,
-            min_inlier_ratio: 0.2,
-            ..RansacConfig::default()
-        },
-    )
-    .transformation
-}
-
-/// Legacy two-stage ICP compatibility entry point.
-///
-/// 完整 multi-scale：粗尺度（max_corr 大）→ 细尺度（max_corr 小）串接，
-/// 每阶段用上一阶段结果初始化下一阶段。
-///
-/// Two local refinement passes are composed from coarse to fine correspondence radii.
+/// 先后用两种对应距离做局部配准。
 #[must_use]
 pub fn multiscale_icp(
     source: &[Point3<f64>],
@@ -349,11 +299,21 @@ pub struct TargetCache {
     /// 穿透检查用的地图坐标0.1米占据体素：只收正上方和正下方一格也被占据的体素
     /// （墙、柱、立面内部），地面、天花板、桌面这类水平面不收。
     pub occupied: std::collections::HashSet<[i64; 3]>,
-    scales: std::sync::OnceLock<Vec<ProcessedCloud>>,
+    ground: Vec<Point3<f64>>,
+    global: std::sync::OnceLock<GlobalTarget>,
 }
 impl TargetCache {
     /// 每次加载的第一次重定位构建一次。
     pub fn new(target: &[Point3<f64>], config: RelocalizationConfig) -> Self {
+        Self::with_ground(target, Vec::new(), config)
+    }
+
+    /// 地面点来自地图随精细层保存的多层地面记录。
+    pub fn with_ground(
+        target: &[Point3<f64>],
+        ground: Vec<Point3<f64>>,
+        config: RelocalizationConfig,
+    ) -> Self {
         let points = voxel_downsample(target, config.fine_voxel_size);
         let index = NearestPointIndex::new(&points);
         let all: std::collections::HashSet<_> = points.iter().map(voxel_key).collect();
@@ -366,23 +326,14 @@ impl TargetCache {
             points,
             index,
             occupied,
-            scales: std::sync::OnceLock::new(),
+            ground,
+            global: std::sync::OnceLock::new(),
         }
     }
 
-    fn global_scales(&self, config: RelocalizationConfig) -> &[ProcessedCloud] {
-        self.scales.get_or_init(|| {
-            config
-                .voxel_sizes
-                .into_iter()
-                .map(|size| {
-                    preprocess(
-                        &self.points,
-                        FeatureConfig::for_voxel(size, config.max_feature_neighbors),
-                    )
-                })
-                .collect()
-        })
+    fn global(&self) -> &GlobalTarget {
+        self.global
+            .get_or_init(|| GlobalTarget::new(&self.points, &self.ground, GLOBAL_VOXEL_M))
     }
 }
 
@@ -424,7 +375,7 @@ impl SourceCloud {
 pub struct RelocalizationScore {
     /// 墙面源点中0.15米内有目标点的比例。
     pub wall_fitness: f64,
-    /// 射线中段穿过地图竖向结构体素的比例。
+    /// 射线中段穿过地图竖向结构体素且终点无地图对应的比例。
     pub penetration: f64,
     /// 墙面内点均方根误差。
     pub rmse: f64,
@@ -436,7 +387,7 @@ impl RelocalizationScore {
     /// 按任务规定的四个条件判断结果。
     pub fn accepts(&self, transform: &Isometry3<f64>) -> bool {
         self.wall_fitness >= 0.45
-            && self.penetration <= 0.15
+            && self.penetration <= CONFLICT_RATIO_MAX
             && is_upright(transform, GRAVITY_TILT_MAX_DEG)
             && self.rmse.is_finite()
     }
@@ -449,16 +400,16 @@ impl RelocalizationScore {
     pub fn rejection_reason(&self, transform: &Isometry3<f64>) -> String {
         let mut reasons = Vec::new();
         if !(self.wall_fitness >= 0.45) {
-            reasons.push("墙面适配度未达到0.45");
+            reasons.push("墙面适配度未达到0.45".to_owned());
         }
-        if !(self.penetration <= 0.15) {
-            reasons.push("射线穿透比例未满足不高于0.15");
+        if !(self.penetration <= CONFLICT_RATIO_MAX) {
+            reasons.push(format!("射线穿透比例未满足不高于{CONFLICT_RATIO_MAX}"));
         }
         if !is_upright(transform, GRAVITY_TILT_MAX_DEG) {
-            reasons.push("竖直偏角未满足不大于10度");
+            reasons.push("竖直偏角未满足不大于10度".to_owned());
         }
         if !self.rmse.is_finite() {
-            reasons.push("均方根误差非有限值");
+            reasons.push("均方根误差非有限值".to_owned());
         }
         reasons.join("、")
     }
@@ -497,21 +448,22 @@ pub fn score_relocalization(
         }
         walls += 1;
         let point = transform * point;
-        if let Some((_, distance)) = target.index.nearest(&point) {
-            if distance <= 0.15_f64.powi(2) {
-                inliers += 1;
-                squared_error += distance;
-                let normal = transform.rotation * normal;
-                xx += normal.x * normal.x;
-                xy += normal.x * normal.y;
-                yy += normal.y * normal.y;
-            }
+        let normal = transform.rotation * normal;
+        let matched = target
+            .index
+            .nearest(&point)
+            .filter(|(_, distance)| *distance <= 0.15_f64.powi(2));
+        if let Some((_, distance)) = matched {
+            inliers += 1;
+            squared_error += distance;
+            xx += normal.x * normal.x;
+            xy += normal.x * normal.y;
+            yy += normal.y * normal.y;
         }
         let origin = transform * origin;
         let direction = point - origin;
         let length = direction.norm();
         let direction = direction / length;
-        let normal = transform.rotation * normal;
         let endpoint_exclusion = 0.3_f64.max(2.0 * 0.1 / direction.dot(&normal).abs());
         let sample_end = length - endpoint_exclusion;
         // 扣除两端后没有取样点的射线不计入分子和分母。
@@ -519,6 +471,9 @@ pub fn score_relocalization(
             continue;
         }
         rays += 1;
+        if matched.is_some() {
+            continue;
+        }
         let mut distance = 0.5;
         while distance < sample_end {
             if target
@@ -581,155 +536,92 @@ pub fn local_registration(
     })
 }
 
-/// Configuration for the complete feature/RANSAC/ICP relocalization pipeline.
+/// 局部配准和匹配使用的目标精细点间距。
 #[derive(Debug, Clone, Copy)]
 pub struct RelocalizationConfig {
-    /// Voxel sizes used to generate independent global-registration candidates.
-    pub voxel_sizes: [f64; 3],
-    /// Maximum neighbours used for normal estimation and FPFH.
-    pub max_feature_neighbors: usize,
-    /// RANSAC sample budget at each voxel scale.
-    pub ransac_iterations: usize,
-    /// Minimum reciprocal feature matches required at a scale.
-    pub min_feature_matches: usize,
-    /// Voxel edge length used for final candidate scoring and ICP in metres.
+    /// 目标点云的降采样分辨率。
     pub fine_voxel_size: f64,
-    /// Maximum residual used for final candidate scoring and ICP in metres.
-    pub fine_correspondence_distance: f64,
-    /// RANSAC候选生成阶段的共识比例；最终接受由统一墙面评分决定。
-    pub min_final_fitness: f64,
-    /// ICP settings used for the final seeded local refinement.
-    pub icp: IcpConfig,
 }
 
 impl Default for RelocalizationConfig {
     fn default() -> Self {
-        let fine_voxel_size = 0.1;
-        let fine_correspondence_distance = fine_voxel_size * 1.5;
         Self {
-            voxel_sizes: [0.2, 0.3, 0.8],
-            max_feature_neighbors: 100,
-            ransac_iterations: 4_096,
-            min_feature_matches: 3,
-            fine_voxel_size,
-            fine_correspondence_distance,
-            min_final_fitness: 0.45,
-            icp: IcpConfig {
-                max_correspondence_distance: fine_correspondence_distance,
-                ..IcpConfig::default()
-            },
+            fine_voxel_size: 0.1,
         }
     }
 }
 
-/// Stage diagnostics and accepted registration produced by relocalization.
+/// 全局匹配结果及候选诊断。
 #[derive(Debug, Clone)]
 pub struct RelocalizationResult {
-    /// Accepted source-to-target registration, or a non-converged identity on rejection.
+    /// 接受的变换；拒绝时返回未收敛的单位变换。
     pub registration: IcpResult,
-    /// Largest reciprocal FPFH match set observed at any configured scale.
-    pub feature_matches: usize,
-    /// Largest RANSAC geometric consensus observed at any configured scale.
-    pub ransac_inliers: usize,
     /// 最终墙面适配度。
     pub fitness: f64,
-    /// 两个不同位置同样符合地图，调用方应报告歧义。
+    /// 两个不同位置同样符合地图。
     pub ambiguous: bool,
-    /// 最好的结果其它条件都满足、只差水平约束度而未接受。
+    /// 最好的结果只差水平约束度而未接受。
     pub one_direction: bool,
-    /// 本次全局阶段的逐候选评分与处理原因，交给入口汇总日志。
+    /// 本次全局阶段的逐候选评分与处理原因。
     pub attempts: Vec<String>,
 }
 
-/// Run the complete multi-scale FPFH, deterministic RANSAC, and seeded ICP pipeline.
-#[must_use]
-pub fn relocation_pipeline_with_config(
-    source: &[Point3<f64>],
-    target: &[Point3<f64>],
-    config: RelocalizationConfig,
-) -> RelocalizationResult {
-    let source = SourceCloud::from_rays(source.iter().map(|p| (*p, Point3::origin())));
-    relocation_pipeline_cached(&source, &TargetCache::new(target, config), config)
-}
-
-/// 已加载地图上的全局配准，目标预处理由会话持有。
+/// 搜索重力对齐的平面位姿，由源与目标的地面高度确定平移高度。
 pub fn relocation_pipeline_cached(
     source: &SourceCloud,
     target: &TargetCache,
-    config: RelocalizationConfig,
+    odom: Isometry3<f64>,
+    prior: Option<Isometry3<f64>>,
 ) -> RelocalizationResult {
-    let fine_source = &source.points;
-    if !valid_relocalization_config(config) || fine_source.len() < 3 || target.points.len() < 3 {
-        let mut result = rejected_relocalization(0, 0, 0);
-        result.attempts.push("全局阶段：原配置或点数条件未通过，无可评分候选".into());
-        return result;
-    }
-    let mut maximum_feature_matches = 0;
-    let mut maximum_ransac_inliers = 0;
-    let mut ransac_iterations = 0;
-    let mut candidates = Vec::new();
+    search_relocalization(source, target, odom, None, prior)
+}
 
-    for (voxel_size, target_features) in config
-        .voxel_sizes
-        .into_iter()
-        .zip(target.global_scales(config))
-    {
-        let feature_config = FeatureConfig::for_voxel(voxel_size, config.max_feature_neighbors);
-        let source_features = preprocess(fine_source, feature_config);
-        if source_features.descriptors.len() != source_features.points.len()
-            || target_features.descriptors.len() != target_features.points.len()
-        {
-            continue;
-        }
+/// 用同一占据搜索核心在调用方给出的位姿邻域内寻找候选。
+pub fn relocation_near_seed(
+    source: &SourceCloud,
+    target: &TargetCache,
+    odom: Isometry3<f64>,
+    seed: Isometry3<f64>,
+) -> RelocalizationResult {
+    let region = SeedRegion {
+        position: (seed * odom).translation.vector,
+        yaw: seed.rotation.euler_angles().2,
+    };
+    search_relocalization(source, target, odom, Some(region), None)
+}
 
-        let feature_matches = match_fpfh_indexed(
-            &source_features.descriptors,
-            &target_features.descriptors,
-            &source_features.feature_index,
-            &target_features.feature_index,
-        );
-        maximum_feature_matches = maximum_feature_matches.max(feature_matches.len());
-        if feature_matches.len() < config.min_feature_matches {
-            continue;
-        }
-
-        let ransac = ransac_align(
-            &source_features.points,
-            &target_features.points,
-            &target_features.index,
-            &feature_matches,
-            RansacConfig {
-                max_iterations: config.ransac_iterations,
-                inlier_threshold: voxel_size * 1.5,
-                min_inliers: 3,
-                min_inlier_ratio: config.min_final_fitness.min(0.5),
-                ..RansacConfig::default()
-            },
-        );
-        ransac_iterations += ransac.iterations;
-        maximum_ransac_inliers = maximum_ransac_inliers.max(ransac.inlier_count);
-        if !ransac.converged {
-            continue;
-        }
-
-        consider_candidate(source, target, ransac.transformation, &mut candidates);
-        consider_candidate(
-            source,
-            target,
-            ransac.transformation * centroid_yaw_flip(&fine_source),
-            &mut candidates,
-        );
-    }
-
-    finish_global_candidates(
-        source,
-        target,
-        config,
-        candidates,
-        maximum_feature_matches,
-        maximum_ransac_inliers,
-        ransac_iterations,
-    )
+fn search_relocalization(
+    source: &SourceCloud,
+    target: &TargetCache,
+    odom: Isometry3<f64>,
+    region: Option<SeedRegion>,
+    prior: Option<Isometry3<f64>>,
+) -> RelocalizationResult {
+    let body = odom.translation.vector;
+    let mut ground: Vec<_> = source
+        .points
+        .iter()
+        .zip(&source.normals)
+        .filter(|(point, normal)| {
+            normal.z.abs() >= WALL_NORMAL_Z_MAX
+                && point.z <= body.z
+                && (point.x - body.x).powi(2) + (point.y - body.y).powi(2) <= 1.5_f64.powi(2)
+        })
+        .map(|(point, _)| point.z)
+        .collect();
+    ground.sort_unstable_by(f64::total_cmp);
+    let walls: Vec<_> = source
+        .points
+        .iter()
+        .zip(&source.walls)
+        .filter_map(|(p, &wall)| wall.then_some(*p))
+        .collect();
+    let candidates = ground.get(ground.len() / 2).map_or_else(Vec::new, |&z| {
+        target
+            .global()
+            .best_positions(&walls, Point3::new(body.x, body.y, z), region, prior)
+    });
+    finish_global_candidates(source, target, odom, &candidates, region.is_none())
 }
 
 fn different_positions(a: &Isometry3<f64>, b: &Isometry3<f64>) -> bool {
@@ -748,98 +640,74 @@ fn sort_candidates(candidates: &mut [(Isometry3<f64>, RelocalizationScore, usize
 fn finish_global_candidates(
     source: &SourceCloud,
     target: &TargetCache,
-    config: RelocalizationConfig,
-    candidates: Vec<(Isometry3<f64>, RelocalizationScore)>,
-    feature_matches: usize,
-    ransac_inliers: usize,
-    mut iterations: usize,
+    odom: Isometry3<f64>,
+    candidates: &[Isometry3<f64>],
+    automatic: bool,
 ) -> RelocalizationResult {
-    // 编号只用于日志，贯穿初评和精配准，不改变候选排序。
-    let mut candidates: Vec<_> = candidates
-        .into_iter()
-        .enumerate()
-        .map(|(index, (transform, score))| (transform, score, index + 1))
-        .collect();
-    sort_candidates(&mut candidates);
-    let Some(first) = candidates.first().copied() else {
-        let mut result = rejected_relocalization(feature_matches, ransac_inliers, iterations);
-        result.attempts.push("全局阶段：没有生成可评分候选".into());
-        return result;
+    let origin = if automatic {
+        "全局"
+    } else {
+        "调用方初值"
     };
-    let second = candidates
-        .iter()
-        .skip(1)
-        .find(|candidate| different_positions(&first.0, &candidate.0))
-        .copied();
-    let mut attempts = Vec::new();
-    for (transform, score, number) in &candidates {
-        let decision =
-            if *number == first.2 || second.is_some_and(|candidate| candidate.2 == *number) {
-                "未直接接受：进入精配准"
-            } else {
-                "拒绝：未进入评分最高的两个不同位置的精配准"
-            };
-        attempts.push(score.diagnostic(
-            &format!("全局第{number}候选（初评）"),
-            transform,
-            decision,
-        ));
-    }
+    let registrations: Vec<_> = candidates
+        .par_iter()
+        .map(|&initial| local_registration(source, target, initial, odom))
+        .collect();
+    let mut result = RelocalizationResult {
+        registration: IcpResult {
+            transformation: Isometry3::identity(),
+            mse: f64::INFINITY,
+            iterations: 0,
+            converged: false,
+        },
+        fitness: 0.0,
+        ambiguous: false,
+        one_direction: false,
+        attempts: Vec::new(),
+    };
     let mut refined = Vec::new();
-    for (candidate, _, number) in std::iter::once(first).chain(second) {
-        let seeded: Vec<_> = source.points.iter().map(|p| candidate * p).collect();
-        let mut icp = config.icp;
-        icp.max_correspondence_distance = icp
-            .max_correspondence_distance
-            .min(config.fine_correspondence_distance);
-        let refinement = IcpSolver::new(icp).align_indexed(&seeded, &target.points, &target.index);
-        iterations += refinement.iterations;
-        let transform = refinement.transformation * candidate;
-        refined.push((
-            transform,
-            score_relocalization(source, transform, target),
-            number,
-        ));
+    for (index, registration) in registrations.into_iter().enumerate() {
+        let number = index + 1;
+        match registration {
+            Ok(registration) => {
+                let transform = registration.transformation;
+                result.registration.iterations += registration.iterations;
+                refined.push((
+                    transform,
+                    score_relocalization(source, transform, target),
+                    number,
+                ));
+            }
+            Err(error) => result.attempts.push(format!(
+                "来源={origin}第{number}候选（精配准），拒绝：局部配准出错：{error}"
+            )),
+        }
     }
     sort_candidates(&mut refined);
-    let (transformation, score, _) = refined[0];
-    let mut result = (|| {
-        if !score.accepts(&transformation) {
-            let mut result = rejected_relocalization(feature_matches, ransac_inliers, iterations);
-            result.fitness = score.wall_fitness;
-            return result;
-        }
-        if !score.constrained() {
-            let mut result = rejected_relocalization(feature_matches, ransac_inliers, iterations);
-            result.fitness = score.wall_fitness;
+    let Some(&(transformation, score, _)) = refined.first() else {
+        result.attempts.push(if automatic {
+            "全局阶段：没有生成可评分候选".into()
+        } else {
+            "来源=调用方初值，墙面适配度=未计算，射线穿透比例=未计算，水平约束度=未计算，拒绝：初值附近没有生成可评分候选".into()
+        });
+        return result;
+    };
+    result.fitness = score.wall_fitness;
+    if score.accepts(&transformation) {
+        if automatic && !score.constrained() {
             result.one_direction = true;
-            return result;
-        }
-        if refined.get(1).is_some_and(|(second, runner_up, _)| {
-            different_positions(&transformation, second)
+        } else if refined.get(1).is_some_and(|(second, runner_up, _)| {
+            different_positions(&(transformation * odom), &(*second * odom))
                 && runner_up.accepts(second)
                 && runner_up.wall_fitness >= score.wall_fitness * 0.9
         }) {
-            let mut result = rejected_relocalization(feature_matches, ransac_inliers, iterations);
             result.ambiguous = true;
-            result.fitness = score.wall_fitness;
-            return result;
+        } else {
+            result.registration.transformation = transformation;
+            result.registration.converged = true;
+            result.registration.mse = score.rmse * score.rmse;
         }
-        RelocalizationResult {
-            registration: IcpResult {
-                transformation,
-                mse: score.rmse * score.rmse,
-                iterations,
-                converged: true,
-            },
-            feature_matches,
-            ransac_inliers,
-            fitness: score.wall_fitness,
-            ambiguous: false,
-            one_direction: false,
-            attempts: Vec::new(),
-        }
-    })();
+    }
     for (rank, (transform, score, number)) in refined.iter().enumerate() {
         let decision = if rank == 0 && result.registration.converged {
             "接受".to_owned()
@@ -852,85 +720,13 @@ fn finish_global_candidates(
         } else {
             "拒绝：评分排序不是首位，仅用于原歧义判断".into()
         };
-        attempts.push(score.diagnostic(
-            &format!("全局第{number}候选（精配准）"),
+        result.attempts.push(score.diagnostic(
+            &format!("{origin}第{number}候选（精配准）"),
             transform,
             &decision,
         ));
     }
-    result.attempts = attempts;
     result
-}
-
-/// Run relocalization with parity-oriented defaults.
-#[must_use]
-pub fn relocation_pipeline(source: &[Point3<f64>], target: &[Point3<f64>]) -> IcpResult {
-    relocation_pipeline_with_config(source, target, RelocalizationConfig::default()).registration
-}
-
-fn valid_relocalization_config(config: RelocalizationConfig) -> bool {
-    config
-        .voxel_sizes
-        .iter()
-        .all(|size| size.is_finite() && *size > 0.0)
-        && config.max_feature_neighbors >= 3
-        && config.ransac_iterations > 0
-        && config.min_feature_matches >= 3
-        && config.fine_voxel_size.is_finite()
-        && config.fine_voxel_size > 0.0
-        && config.fine_correspondence_distance.is_finite()
-        && config.fine_correspondence_distance > 0.0
-        && config.min_final_fitness.is_finite()
-        && (0.0..=1.0).contains(&config.min_final_fitness)
-        && config.icp.max_iterations > 0
-        && config.icp.mse_tolerance.is_finite()
-        && config.icp.mse_tolerance >= 0.0
-        && config.icp.max_correspondence_distance.is_finite()
-        && config.icp.max_correspondence_distance > 0.0
-}
-
-fn consider_candidate(
-    source: &SourceCloud,
-    target: &TargetCache,
-    transformation: Isometry3<f64>,
-    candidates: &mut Vec<(Isometry3<f64>, RelocalizationScore)>,
-) {
-    candidates.push((
-        transformation,
-        score_relocalization(source, transformation, target),
-    ));
-}
-
-fn centroid_yaw_flip(source: &[Point3<f64>]) -> Isometry3<f64> {
-    let centroid = source
-        .iter()
-        .fold(Vector3::zeros(), |sum, point| sum + point.coords)
-        / source.len() as f64;
-    let rotation = UnitQuaternion::from_axis_angle(&Vector3::z_axis(), core::f64::consts::PI);
-    let flat_centroid = Vector3::new(centroid.x, centroid.y, 0.0);
-    let translation = flat_centroid - rotation * flat_centroid;
-    Isometry3::from_parts(Translation3::from(translation), rotation)
-}
-
-fn rejected_relocalization(
-    feature_matches: usize,
-    ransac_inliers: usize,
-    iterations: usize,
-) -> RelocalizationResult {
-    RelocalizationResult {
-        registration: IcpResult {
-            transformation: Isometry3::identity(),
-            mse: f64::INFINITY,
-            iterations,
-            converged: false,
-        },
-        feature_matches,
-        ransac_inliers,
-        fitness: 0.0,
-        ambiguous: false,
-        one_direction: false,
-        attempts: Vec::new(),
-    }
 }
 
 #[cfg(test)]
@@ -1070,31 +866,31 @@ mod tests {
         let b = Isometry3::translation(42.0, 20.0, 0.0);
         let target: Vec<_> = points.iter().flat_map(|p| [a * p, b * p]).collect();
         let config = RelocalizationConfig::default();
-        let target = TargetCache::new(&target, config);
-        let result = relocation_pipeline_cached(&source, &target, config);
+        let ground: Vec<_> = target
+            .iter()
+            .filter(|point| point.z == -1.0)
+            .copied()
+            .collect();
+        let target = TargetCache::with_ground(&target, ground, config);
+        let odom = Isometry3::identity();
+        let result = relocation_pipeline_cached(&source, &target, odom, None);
         assert!(
             !result.registration.converged && result.ambiguous,
             "相同房间须报告歧义：{result:?}"
         );
-        // 同一候选附近的重复结果不能挤掉另一个房间。
-        let candidates = [a, a, b]
-            .into_iter()
-            .map(|p| (p, score_relocalization(&source, p, &target)))
-            .collect();
-        let result = finish_global_candidates(&source, &target, config, candidates, 0, 0, 0);
+        let result = finish_global_candidates(&source, &target, odom, &[a, b], true);
         assert!(result.ambiguous, "两个平移不同的房间须进入歧义出口");
-        assert_eq!(result.attempts.len(), 5, "三个初评、两个精配准都应有记录");
-        assert!(result.attempts.iter().any(|entry| entry.contains("全局第2候选（初评）")
-            && entry.contains("拒绝：未进入评分最高的两个不同位置的精配准")));
-        for number in [1, 3] {
-            assert!(result.attempts.iter().any(|entry| entry.contains(&format!("全局第{number}候选（精配准）"))
-                && entry.contains("拒绝：两个不同位置同样吻合，存在歧义")));
-        }
-        let single = vec![(a, score_relocalization(&source, a, &target))];
-        let single = finish_global_candidates(&source, &target, config, single, 0, 0, 0);
+        assert_eq!(result.attempts.len(), 2, "两个精配准都应有记录");
+        assert!(result.attempts.iter().all(|entry| {
+            entry.contains("精配准") && entry.contains("拒绝：两个不同位置同样吻合，存在歧义")
+        }));
+        let single = finish_global_candidates(&source, &target, odom, &[a], true);
         assert!(single.registration.converged);
-        assert_eq!(single.attempts.len(), 2);
-        assert!(single.attempts[1].contains("全局第1候选（精配准）") && single.attempts[1].ends_with("，接受"));
+        assert_eq!(single.attempts.len(), 1);
+        assert!(
+            single.attempts[0].contains("全局第1候选（精配准）")
+                && single.attempts[0].ends_with("，接受")
+        );
         assert!(!different_positions(
             &a,
             &(a * Isometry3::translation(1.0, 0.0, 0.0))
@@ -1150,53 +946,68 @@ mod tests {
                     .map(move |z| Point3::new(3.05, (y as f64 + 0.5) * 0.1, (z as f64 + 0.5) * 0.1))
             })
             .collect();
-        let mut target = points.clone();
-        target.extend(points.iter().map(|p| Point3::new(1.55, p.y, p.z)));
+        let target: Vec<_> = points.iter().map(|p| Point3::new(1.55, p.y, p.z)).collect();
         let target = TargetCache::new(&target, RelocalizationConfig::default());
         let through = SourceCloud::from_rays(points.iter().map(|p| (*p, Point3::origin())));
         let score = score_relocalization(&through, Isometry3::identity(), &target);
-        assert_eq!(score.wall_fitness, 1.0);
-        assert!(score.penetration > 0.9, "完全贴墙仍须排除穿墙：{score:?}");
-        assert!(!score.accepts(&Isometry3::identity()));
+        assert_eq!(score.wall_fitness, 0.0);
+        assert!(
+            score.penetration > 0.9,
+            "穿过内墙且终点对不上是冲突：{score:?}"
+        );
         let clear = SourceCloud::from_rays(points.iter().map(|p| (*p, Point3::new(2.0, p.y, p.z))));
         let score = score_relocalization(&clear, Isometry3::identity(), &target);
-        assert!(
-            score.accepts(&Isometry3::identity()),
-            "帧原点改变后不经过内墙：{score:?}"
-        );
+        assert_eq!(score.penetration, 0.0, "帧原点改变后不经过内墙：{score:?}");
         // 占据点只在0.5米起点排除段或0.3米终点排除段内。
-        let mut endpoints = points.clone();
-        endpoints.extend(points.iter().flat_map(|p| {
-            [
-                Point3::from(p.coords.normalize() * 0.2),
-                p - p.coords.normalize() * 0.1,
-            ]
-        }));
+        let endpoints: Vec<_> = points
+            .iter()
+            .flat_map(|p| [Point3::new(0.25, p.y, p.z), Point3::new(2.85, p.y, p.z)])
+            .collect();
         let endpoints = TargetCache::new(&endpoints, RelocalizationConfig::default());
         let score = score_relocalization(&through, Isometry3::identity(), &endpoints);
+        assert_eq!(score.wall_fitness, 0.0);
         assert_eq!(score.penetration, 0.0, "两端排除段不能计为穿透：{score:?}");
     }
 
     #[test]
     fn rays_without_samples_do_not_dilute_penetration_at_rotated_pose() {
         let source = SourceCloud {
-            points: vec![point![0.8, 0.0, 0.0], point![2.0, 2.0, 0.0], point![2.0, 4.0, 0.0]],
-            origins: vec![point![0.0, 0.0, 0.0], point![0.0, 2.0, 0.0], point![0.0, 4.0, 0.0]],
-            normals: vec![vector![1.0, 0.0, 0.0], vector![0.0, 1.0, 0.0], vector![1.0, 0.0, 0.0]],
+            points: vec![
+                point![0.8, 0.0, 0.0],
+                point![2.0, 2.0, 0.0],
+                point![2.0, 4.0, 0.0],
+            ],
+            origins: vec![
+                point![0.0, 0.0, 0.0],
+                point![0.0, 2.0, 0.0],
+                point![0.0, 4.0, 0.0],
+            ],
+            normals: vec![
+                vector![1.0, 0.0, 0.0],
+                vector![0.0, 1.0, 0.0],
+                vector![1.0, 0.0, 0.0],
+            ],
             walls: vec![true; 3],
         };
         // 第一条恰好没有剩余长度，第二条与端点平面平行；只有第三条参评且穿透。
         // 同时旋转点、原点和法线，验证评分使用相同坐标系中的射线方向与法线。
         for yaw in [0.0, core::f64::consts::FRAC_PI_2] {
-            let transform = Isometry3::from_parts(Translation3::identity(),
-                UnitQuaternion::from_euler_angles(0.0, 0.0, yaw));
-            let points: Vec<_> = source.points.iter().map(|point| transform * point).collect();
+            let transform = Isometry3::from_parts(
+                Translation3::identity(),
+                UnitQuaternion::from_euler_angles(0.0, 0.0, yaw),
+            );
+            let points: Vec<_> = source.points[..2]
+                .iter()
+                .map(|point| transform * point)
+                .collect();
             let mut target = TargetCache::new(&points, RelocalizationConfig::default());
-            target.occupied = std::collections::HashSet::from([
-                voxel_key(&(transform * point![0.5, 4.0, 0.0])),
-            ]);
+            target.occupied =
+                std::collections::HashSet::from([voxel_key(&(transform * point![0.5, 4.0, 0.0]))]);
             let score = score_relocalization(&source, transform, &target);
-            assert_eq!(score.penetration, 1.0, "没有取样点的射线不能稀释分母：{score:?}");
+            assert_eq!(
+                score.penetration, 1.0,
+                "没有取样点的射线不能稀释分母：{score:?}"
+            );
         }
     }
 
@@ -1220,11 +1031,23 @@ mod tests {
         let origin = Point3::new(0.0, 0.0, center(0));
         let source = SourceCloud::from_rays(wall.iter().map(|p| (*p, origin)));
         let score = score_relocalization(&source, Isometry3::identity(), &target);
-        assert_eq!(score.penetration, 0.0, "贴地射线不能把地面算作穿透：{score:?}");
-        assert!(score.accepts(&Isometry3::identity()), "正确位姿应通过：{score:?}");
-        assert!(!target.occupied.contains(&voxel_key(&Point3::new(center(10), 0.05, center(0)))));
-        assert!(!target.occupied.contains(&voxel_key(&Point3::new(center(10), 0.05, center(15)))));
-        assert!(target.occupied.contains(&voxel_key(&Point3::new(center(30), 0.05, center(7)))));
+        assert_eq!(
+            score.penetration, 0.0,
+            "贴地射线不能把地面算作穿透：{score:?}"
+        );
+        assert!(
+            score.accepts(&Isometry3::identity()),
+            "正确位姿应通过：{score:?}"
+        );
+        assert!(!target
+            .occupied
+            .contains(&voxel_key(&Point3::new(center(10), 0.05, center(0)))));
+        assert!(!target
+            .occupied
+            .contains(&voxel_key(&Point3::new(center(10), 0.05, center(15)))));
+        assert!(target
+            .occupied
+            .contains(&voxel_key(&Point3::new(center(30), 0.05, center(7)))));
     }
 
     #[test]
@@ -1267,96 +1090,59 @@ mod tests {
     }
 
     #[test]
-    fn local_registration_leaves_global_features_unbuilt() {
+    fn local_registration_builds_the_global_cache_only_when_first_needed() {
         let points = synthetic_room();
         let config = RelocalizationConfig::default();
-        let target = TargetCache::new(&points, config);
+        let ground = points
+            .iter()
+            .filter(|point| point.z == -1.0)
+            .copied()
+            .collect();
         let source = SourceCloud::from_rays(points.iter().map(|p| (*p, Point3::origin())));
-        assert!(target.scales.get().is_none());
+        use super::super::nearest::builds;
+        builds::watch(vec![(
+            "精细点云".into(),
+            voxel_downsample(&points, config.fine_voxel_size),
+        )]);
+        let target = TargetCache::with_ground(&points, ground, config);
+        let odom = Isometry3::identity();
         for _ in 0..2 {
-            let local = local_registration(
-                &source,
-                &target,
-                Isometry3::identity(),
-                Isometry3::identity(),
-            )
-            .unwrap();
+            let local = local_registration(&source, &target, odom, odom).unwrap();
             assert!(score_relocalization(&source, local.transformation, &target)
                 .accepts(&local.transformation));
-            assert!(target.scales.get().is_none());
+            assert!(target.global.get().is_none());
         }
-        let started = std::time::Instant::now();
-        let _ = relocation_pipeline_cached(&source, &target, config);
-        let first = target.scales.get().unwrap();
-        let _ = relocation_pipeline_cached(&source, &target, config);
-        assert!(std::ptr::eq(first, target.scales.get().unwrap()));
-        assert_eq!(first.len(), 3);
-        eprintln!(
-            "全局首次使用后缓存三个尺度，重复调用复用，验证耗时={:?}",
-            started.elapsed()
-        );
+        let _ = relocation_pipeline_cached(&source, &target, odom, None);
+        let first = target.global.get().unwrap();
+        let _ = relocation_pipeline_cached(&source, &target, odom, None);
+        assert!(std::ptr::eq(first, target.global.get().unwrap()));
+        assert_eq!(builds::counts(), vec![("精细点云".into(), 1)]);
+        builds::watch(Vec::new());
     }
 
     #[test]
-    fn target_cache_builds_and_timing() {
-        use super::super::{features::descriptor_builds, nearest::builds};
-        let source = synthetic_room();
-        let truth = Isometry3::translation(30.0, 20.0, 0.0);
-        let mut target: Vec<_> = source.iter().map(|p| truth * p).collect();
-        target.extend(
-            source
-                .iter()
-                .map(|p| Point3::new(p.x * 0.7 + 42.0, p.y * 1.3 + 20.0, p.z)),
+    fn crossing_a_vertical_layer_is_only_a_conflict_without_a_map_endpoint() {
+        let source = SourceCloud {
+            points: vec![point![3.05, 0.05, 0.55], point![3.05, 0.45, 0.55]],
+            origins: vec![point![0.05, 0.05, 0.55], point![0.05, 0.45, 0.55]],
+            normals: vec![vector![1.0, 0.0, 0.0]; 2],
+            walls: vec![true; 2],
+        };
+        let mut points: Vec<_> = [0.05, 0.45]
+            .into_iter()
+            .flat_map(|y| {
+                [0.45, 0.55, 0.65]
+                    .into_iter()
+                    .map(move |z| point![1.05, y, z])
+            })
+            .collect();
+        points.push(source.points[0]);
+        let score = score_relocalization(
+            &source,
+            Isometry3::identity(),
+            &TargetCache::new(&points, Default::default()),
         );
-        let config = RelocalizationConfig::default();
-        let fine = voxel_downsample(&target, 0.1);
-        let mut watched = vec![("精细点".into(), fine.clone())];
-        let mut descriptors = Vec::new();
-        for scale in config.voxel_sizes {
-            let cloud = preprocess(
-                &fine,
-                FeatureConfig::for_voxel(scale, config.max_feature_neighbors),
-            );
-            watched.push((format!("尺度{scale}"), cloud.points));
-            descriptors.push((format!("特征{scale}"), cloud.descriptors));
-        }
-        builds::watch(watched);
-        descriptor_builds::watch(descriptors);
-        let started = std::time::Instant::now();
-        let target = TargetCache::new(&target, config);
-        let created = started.elapsed();
-        assert_eq!(
-            builds::counts(),
-            vec![
-                ("精细点".into(), 1),
-                ("尺度0.2".into(), 0),
-                ("尺度0.3".into(), 0),
-                ("尺度0.8".into(), 0)
-            ]
-        );
-        assert!(descriptor_builds::counts().iter().all(|(_, n)| *n == 0));
-        let source_cloud = SourceCloud::from_rays(source.iter().map(|p| (*p, Point3::origin())));
-        let result = relocation_pipeline_cached(&source_cloud, &target, config);
-        let cold = started.elapsed();
-        assert!(builds::counts().iter().all(|(_, n)| *n == 1));
-        assert!(descriptor_builds::counts().iter().all(|(_, n)| *n == 1));
-        let started = std::time::Instant::now();
-        let source_cloud = SourceCloud::from_rays(source.iter().map(|p| (*p, Point3::origin())));
-        let _ = relocation_pipeline_cached(&source_cloud, &target, config);
-        eprintln!(
-            "源点={} 目标点={} 精细缓存创建={:?} 首次总耗时={:?} 复用总耗时={:?} 结果={} 点索引={:?} 特征索引={:?}",
-            source.len(),
-            12968,
-            created,
-            cold,
-            started.elapsed(),
-            result.registration.converged,
-            builds::counts(),
-            descriptor_builds::counts()
-        );
-        assert!(builds::counts().iter().all(|(_, n)| *n == 1));
-        assert!(descriptor_builds::counts().iter().all(|(_, n)| *n == 1));
-        builds::watch(Vec::new());
-        descriptor_builds::watch(Vec::new());
+        assert_eq!(score.wall_fitness, 0.5);
+        assert_eq!(score.penetration, 0.5, "只有终点对不上的穿墙射线计入冲突");
     }
 }

@@ -1,6 +1,6 @@
 //! 局部控制的完整机体与制动尾段检查，不复制整张地图。
 use super::*;
-use nuwax_nav_control::{choose_control, PlanarPose};
+use nuwax_nav_control::{choose_control_with_candidate_filter, integrate, PlanarPose, TaskBoundary};
 use std::collections::BTreeSet;
 
 impl LocalPlanner {
@@ -14,7 +14,13 @@ impl LocalPlanner {
         let path = self.path_distancer.as_ref()?;
         let (x, y, yaw) = pose_xy_yaw(odom);
         let position = Point2::new(x, y);
-        let target = if self.oriented_path {
+        let pose = PlanarPose { x, y, yaw };
+        let control_dt = 1.0 / self.config.control_frequency;
+        let boundary = TaskBoundary::new(&self.task_boundary, &self.robot_geometry.footprint_xy_m);
+        let penetration = boundary.penetration(pose);
+        let target = if penetration > 0. {
+            path.find_lookahead_from_position(position)
+        } else if self.oriented_path {
             self.tracking_target?.0
         } else if matches!(
             self.state,
@@ -24,7 +30,9 @@ impl LocalPlanner {
         } else {
             path.find_lookahead_from_position(position)
         };
-        let target_yaw = if let Some(yaw) = self.rotation_target_yaw() {
+        let target_yaw = if penetration > 0. {
+            (target.y - y).atan2(target.x - x)
+        } else if let Some(yaw) = self.rotation_target_yaw() {
             yaw
         } else if self.oriented_path {
             self.tracking_target?.1
@@ -87,8 +95,16 @@ impl LocalPlanner {
                 self.observed_velocity.angular_z,
             ),
         };
-        choose_control(
-            PlanarPose { x, y, yaw },
+        let preferred = if penetration > 0. {
+            let (sin, cos) = yaw.sin_cos();
+            let delta = (target.x - x) * cos + (target.y - y) * sin;
+            let correction = (target_yaw - yaw).sin().atan2((target_yaw - yaw).cos());
+            Twist2 { linear: Point2::new(delta / control_dt, 0.), angular_z: correction / control_dt }
+        } else {
+            preferred
+        };
+        choose_control_with_candidate_filter(
+            pose,
             current,
             preferred,
             PlanarPose {
@@ -97,12 +113,13 @@ impl LocalPlanner {
                 yaw: target_yaw,
             },
             limits,
-            1.0 / self.config.control_frequency,
+            control_dt,
             grid.resolution() * 0.5,
             radius,
             self.allow_reverse,
+            |command| penetration == 0. || boundary.penetration(integrate(pose, command, control_dt)) < penetration,
             |from, to, _| {
-                footprint.visit_motion(
+                boundary.permits_motion(from, to) && footprint.visit_motion(
                     origin,
                     (Point2::new(from.x, from.y), from.yaw),
                     (Point2::new(to.x, to.y), to.yaw),
@@ -181,6 +198,34 @@ mod tests {
         }
         panic!("有标定控制器未在合成期限内到达");
     }
+    #[test]
+    fn bounded_planar_control_moves_inward_from_a_clipped_body() {
+        let model = geometry();
+        let mut planner = LocalPlanner::new(0.5, 20.0, 0.2, model.clone());
+        planner.set_motion_limits(limits()).unwrap();
+        planner.configure_task_boundary(&[[0.85, 0.2], [3.5, 0.2], [3.5, 2.0], [0.85, 2.0]]);
+        planner.start_planning(make_path2d(vec![Point2::new(1.0, 1.0), Point2::new(2.5, 1.0)]));
+        planner.update_costmap(CostMap2D::new("map", 50, 30, 0.1));
+        planner.handle_odom(make_pose_stamped("map", 1.0, 1.0, 0.0));
+        let forward = Twist2 { linear: Point2::new(0.5, 0.), angular_z: 0. };
+        let command = planner.choose_bounded_control(forward).unwrap();
+        assert!(command.linear.x > 0. && command.linear.y == 0.);
+        planner.handle_odom(make_pose_stamped("map", 0.75, 1.0, 0.0));
+        assert!(planner.choose_bounded_control(forward).is_none());
+    }
+
+    #[test]
+    fn clipped_planar_body_with_no_braking_model_waits_for_a_provable_action() {
+        let mut planner = LocalPlanner::new(0.5, 20.0, 0.2, geometry());
+        planner.configure_task_boundary(&[[0.85, 0.2], [3.5, 0.2], [3.5, 2.0], [0.85, 2.0]]);
+        planner.start_planning(make_path2d(vec![Point2::new(1.0, 1.0), Point2::new(2.5, 1.0)]));
+        planner.update_costmap(CostMap2D::new("map", 50, 30, 0.1));
+        for x in [1.0, 0.75] {
+            planner.handle_odom(make_pose_stamped("map", x, 1.0, 0.0));
+            assert_eq!(planner.step(), (Twist2::ZERO, Some(StopMessage::ObstacleFound)));
+        }
+    }
+
     #[test]
     fn unobserved_stopping_tail_does_not_allow_motion_into_unknown() {
         let mut planner = LocalPlanner::new(0.5, 20.0, 0.1, nuwax_nav_types_messages::RobotGeometry { self_collision: None, footprint_xy_m: vec![[ -(0.3)/2., -(0.3)/2.], [(0.3)/2., -(0.3)/2.], [(0.3)/2., (0.3)/2.], [-(0.3)/2., (0.3)/2.]], z_min_m: -(0.4), z_max_m: (0.6)-(0.4), source: "测试外形".into() });

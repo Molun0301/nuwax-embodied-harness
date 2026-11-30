@@ -64,6 +64,46 @@ impl Route {
         best
     }
 
+    /// 用实际出发朝向和剩余路线检查有向转接，只有命中实体的段才参与换路。
+    pub(crate) fn blocked_transition(
+        &self, snapshot: &CollisionSnapshot, config: &Config, position: [f64; 3], yaw: f64,
+    ) -> Option<[[f64; 3]; 2]> {
+        if self.points.len() < 2 || snapshot.pose_clearance(position, yaw).occupied != 0 {
+            // 当前实体重叠由原脱困裁决。这里只拒绝前方路线的转接。
+            return None;
+        }
+        let (arc, _) = self.nearest(position);
+        let end = arc + LOOKAHEAD_MIN_M.max(PREDICTION_SECONDS * config.max_velocity);
+        let radius = (config.body_length / 2. + config.body_center_x.abs())
+            .hypot(config.body_width / 2. + config.body_center_y.abs());
+        let point_index = self.arc.partition_point(|&value| value <= arc).saturating_sub(1);
+        let mut from = position;
+        let mut heading = yaw;
+        for (index, edge) in self.points.windows(2).enumerate().skip(point_index) {
+            if self.arc[index] > end {
+                break;
+            }
+            let to = edge[1];
+            let target_yaw = (to[1] - from[1]).atan2(to[0] - from[0]);
+            let rotation = angle_delta(target_yaw, heading);
+            let distance = squared_distance(from, to).sqrt() + radius * rotation.abs();
+            let count = (2. * distance / config.resolution).ceil().max(1.) as usize;
+            let poses: Vec<_> = (1..=count).map(|step| {
+                let t = step as f64 / count as f64;
+                [from[0] + t * (to[0] - from[0]), from[1] + t * (to[1] - from[1]),
+                    from[2] + t * (to[2] - from[2]), heading + t * rotation]
+            }).collect();
+            let mut cells = CollisionEvidence::new(position, config.body_to_ground);
+            snapshot.check_poses(config, &poses, &mut vec![BodySample::default(); poses.len()], Some(&mut cells), None);
+            if cells.has_physical_contact() {
+                return Some([edge[0], to]);
+            }
+            from = to;
+            heading = target_yaw;
+        }
+        None
+    }
+
     fn point_at(&self, distance: f64) -> [f64; 3] {
         let index = self.arc.partition_point(|&v| v <= distance);
         if index == self.arc.len() {
@@ -120,6 +160,7 @@ pub(crate) struct Selection {
     pub(crate) only_stop: bool,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct PoseGoal<'a> {
     pub(crate) position: [f64; 3],
     pub(crate) yaw: f64,
@@ -135,6 +176,7 @@ fn blocked(sample: &BodySample) -> bool {
 struct Candidate {
     remaining_overlap: f64,
     executable_progress: f64,
+    route_advance: f64,
     score: f64,
     same_turn: bool,
     index: usize,
@@ -303,11 +345,9 @@ impl Sampler {
             let to_route = distance_to_route(position, nearest);
             let largest_step = translations.iter().map(|v| v.x.hypot(v.y)).fold(0., f64::max);
             let measurable = (largest_step * PREDICTION_SECONDS).min(config.resolution);
-            let measurable = if mode == SelectionMode::Departure {
-                measurable.min(reference.length() - arc + to_route)
-            } else {
-                measurable
-            };
+            // 接续路线的第一拍只有很短的速度窗，不能要求它独立走完一格。
+            // 自由脱困仍保留原可分辨平移要求。
+            let measurable = if mode == SelectionMode::Departure { 0. } else { measurable };
             Some((to_route, measurable))
         } else {
             None
@@ -341,6 +381,7 @@ impl Sampler {
                 continue;
             }
             let endpoint = self.poses[(index + 1) * PREDICTION_STEPS - 1];
+            let mut route_advance = 0.;
             if let Some((to_route, measurable)) = departure_progress {
                 let end = [endpoint[0], endpoint[1], endpoint[2]];
                 let advance = if mode == SelectionMode::Departure {
@@ -350,8 +391,14 @@ impl Sampler {
                     // 退出只要求当前位置能安全移动，全局规划负责从这里另选路线。
                     distance_to_route(end, position)
                 };
-                if advance <= 0. || advance < measurable {
+                let turns_into_route = mode == SelectionMode::Departure
+                    && linear == Point2::new(0., 0.) && w != 0.
+                    && angle_delta(heading, endpoint[3]).abs() < angle_delta(heading, yaw).abs();
+                if (advance <= 0. || advance < measurable) && !turns_into_route {
                     continue;
+                }
+                if mode == SelectionMode::Departure {
+                    route_advance = advance.max(0.);
                 }
             }
             let clearance = samples
@@ -387,6 +434,7 @@ impl Sampler {
             ranked.push(Candidate {
                 remaining_overlap: samples.last().unwrap().depth,
                 executable_progress,
+                route_advance,
                 score,
                 same_turn: w * previous.angular_z > 0.,
                 index,
@@ -398,6 +446,7 @@ impl Sampler {
             a.remaining_overlap
                 .total_cmp(&b.remaining_overlap)
                 .then_with(|| b.executable_progress.total_cmp(&a.executable_progress))
+                .then_with(|| b.route_advance.total_cmp(&a.route_advance))
                 .then_with(|| a.score.total_cmp(&b.score))
                 .then_with(|| b.same_turn.cmp(&a.same_turn))
         });

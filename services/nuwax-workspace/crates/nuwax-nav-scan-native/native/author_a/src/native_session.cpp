@@ -439,6 +439,19 @@ extern "C" void nuwax_scan_sample_poses(const void* snapshot,const ScanConfig* c
   }
 }
 
+// 单段扫掠的一次保守外包。只有调用侧已核对任务边界才使用独立禁行列。
+extern "C" bool nuwax_scan_departure_clear(const void* snapshot,const double* pose,double padding,
+    bool task_boundary_checked) {
+  const auto& view=*static_cast<const Snapshot*>(snapshot);
+  GridMap map;map.bindCollisionSnapshot(view);
+  if(task_boundary_checked && view.business) {
+    map.setBusinessEnvelopeQuery([&view](const Vector3d& p,double yaw,double pad){
+      return view.business->rejectsEnvelope(p,yaw,pad,false);
+    });
+  }
+  return map.bodyContacts(Vector3d(pose[0],pose[1],pose[2]),pose[3],padding)==0;
+}
+
 extern "C" double nuwax_scan_clearance_speed_cap(const ScanConfig* config,double clearance) {
   return scan_planner::clearanceSpeedCap(*config,clearance);
 }

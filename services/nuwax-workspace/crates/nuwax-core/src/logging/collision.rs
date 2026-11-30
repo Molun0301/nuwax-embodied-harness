@@ -59,6 +59,11 @@ impl CollisionEvidence {
         Self { x: position[0], y: position[1], ground: position[2] - body_to_ground, ..Default::default() }
     }
 
+    /// 实体接触参与局部有向转接拒绝，业务边界仍由各自的几何规则裁决。
+    pub fn has_physical_contact(&self) -> bool {
+        self.cells[..self.count].iter().any(|cell| matches!(cell.layer, 0 | 1))
+    }
+
     /// 只在本次失败可能写入日志时收集碰撞证据。
     pub fn capture(limiter: &DiagnosticLimiter, now: Instant) -> bool {
         tracing::enabled!(target: "navigation.collision", tracing::Level::INFO) && limiter.ready_at(now)

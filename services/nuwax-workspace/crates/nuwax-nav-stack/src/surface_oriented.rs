@@ -1,4 +1,6 @@
 //! PCT原生全局路线适配；全局参考通过原SCAN窗口进入局部执行。
+use nuwax_nav_control::{PlanarPose, TaskBoundary};
+use nuwax_nav_runtime::start_connection::{needs_start_support, supports_start_connection, UNOBSERVED_EXIT};
 use std::sync::{Arc, Mutex, atomic::{AtomicBool}};
 use nuwax_nav_mls_planner::SurfaceSnapshot;
 use nuwax_nav_runtime::native_map;
@@ -57,13 +59,20 @@ impl PctPlanner {
     pub fn route(&self, map: &SurfaceSnapshot, start: BodyPose, goal: BodyPose,
         options: GoalOptions, boundary: &[[f64; 2]], offset: f64,
         cancelled: Option<&AtomicBool>) -> Result<Vec<BodyPose>, String> {
-        self.route_inner(map,start,goal,options,boundary,offset,cancelled,false).map(|route|route.poses)
+        self.route_inner(map,start,goal,options,boundary,offset,cancelled,false,None).map(|route|route.poses)
     }
     pub fn route_progressive(&self, map: &SurfaceSnapshot, start: BodyPose, goal: BodyPose,
         options: GoalOptions, boundary: &[[f64; 2]], offset: f64,
         cancelled: Option<&AtomicBool>) -> Result<SurfaceRoute, String> {
-        self.route_inner(map,start,goal,options,boundary,offset,cancelled,true)
+        self.route_progressive_avoiding(map,start,goal,options,boundary,offset,cancelled,None)
     }
+    /// 导航执行反馈为本次搜索提供一个有向转接约束。
+    pub fn route_progressive_avoiding(&self, map: &SurfaceSnapshot, start: BodyPose, goal: BodyPose,
+        options: GoalOptions, boundary: &[[f64; 2]], offset: f64,
+        cancelled: Option<&AtomicBool>, rejected: Option<&[[f64; 3]; 2]>) -> Result<SurfaceRoute, String> {
+        self.route_inner(map, start, goal, options, boundary, offset, cancelled, true, rejected)
+    }
+
     fn route_inner(
         &self,
         map: &SurfaceSnapshot,
@@ -74,16 +83,53 @@ impl PctPlanner {
         offset: f64,
         cancelled: Option<&AtomicBool>,
         progressive: bool,
+        rejected: Option<&[[f64; 3]; 2]>,
     ) -> Result<SurfaceRoute, String> {
         let terrain_source = self.terrain_source;
         let mut cache = self.cached.lock().map_err(|error| error.to_string())?;
         let cached = cache.get_or_insert_with(|| native_map::CachedPctPlanner::new(terrain_source));
         cached.update(map, offset, boundary)?;
         let resolution = cached.config().resolution;
+        let start_pose = PlanarPose { x: start.0[0], y: start.0[1],
+            yaw: nuwax_nav_types_messages::Quaternion {
+                x: start.1[0], y: start.1[1], z: start.1[2], w: start.1[3],
+            }.yaw() };
+        let planned_start = if progressive && !boundary.is_empty() {
+            let body = map.body_envelope().unwrap();
+            let fence = TaskBoundary::new(boundary, &body.footprint_xy_m);
+            if !fence.contains_reference(start_pose) {
+                return Err("机体参考点在任务边界外".into());
+            }
+            if fence.penetration(start_pose) > 0. {
+                let q = f64::from(map.source_voxel_size_m());
+                let span = (2. * body.radius() / q).ceil() as i32;
+                let anchor = (-span..=span).flat_map(|x| (-span..=span).map(move |y| [x, y]))
+                    .map(|[x, y]| PlanarPose { x: start_pose.x + q * f64::from(x),
+                        y: start_pose.y + q * f64::from(y), yaw: start_pose.yaw })
+                    .filter(|pose| fence.penetration(*pose) == 0. && fence.permits_motion(start_pose, *pose))
+                    .filter_map(|pose| {
+                        let ground = map.query_ground([pose.x, pose.y], start.0[2] - offset);
+                        matches!(ground.state, nuwax_nav_mls_planner::surface::GroundQueryState::Observed
+                            | nuwax_nav_mls_planner::surface::GroundQueryState::LegacyGeometry)
+                            .then_some(ground.height).flatten()
+                            .map(|height| [pose.x, pose.y, height + offset])
+                    })
+                    .filter(|point| map.validate_body_motion(start, (*point, start.1), &[]).is_ok())
+                    .min_by(|a, b| distance_sq(*a, start.0).total_cmp(&distance_sq(*b, start.0)))
+                    .ok_or("任务边界内没有可从现位姿接入的实测地面")?;
+                (anchor, start.1)
+            } else {
+                start
+            }
+        } else {
+            start
+        };
+        let needs_support = progressive && needs_start_support(map, start.0, offset);
         let route = if progressive {
             cached
                 .planner()
-                .plan_progressive(start, goal, cancelled)?
+                .plan_progressive_avoiding(planned_start, goal, cancelled, rejected)
+                .map_err(|error| if needs_support && !error.contains("取消") { UNOBSERVED_EXIT.into() } else { error })?
         } else {
             match cancelled {
                 Some(flag) => cached.planner().plan_cancellable(start, goal, flag)?,
@@ -111,8 +157,14 @@ impl PctPlanner {
                 (point, [0.0, 0.0, (yaw * 0.5).sin(), (yaw * 0.5).cos()])
             })
             .collect();
-        if let Some(first) = poses.first_mut() {
-            *first = start;
+        let snapped = poses[0].0;
+        if needs_support && !supports_start_connection(map, start.0, start_pose.yaw, snapped, offset) {
+            return Err(UNOBSERVED_EXIT.into());
+        }
+        if (planned_start != start || needs_support) && snapped[..2] != start.0[..2] {
+            poses.insert(0, start);
+        } else {
+            poses[0] = start;
         }
         if route.kind == RouteKind::Complete && options.requires_orientation() {
             if let Some(last) = poses.last_mut() {
@@ -132,6 +184,10 @@ impl PctPlanner {
 /// 格边长（由f32体素尺寸换算的值）按`floor(坐标/格边长)`计算。原生`snap_endpoint`遇到等距候选时
 /// 保留先遍历到的索引较小的格，格角或格边上的目标会绑定到该格，而`floor`把边界坐标归入索引较大的格，
 /// 因此按闭区间判断目标是否在端点格内。
+fn distance_sq(a: [f64; 3], b: [f64; 3]) -> f64 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum()
+}
+
 fn goal_bound_endpoint(endpoint: [f64; 3], goal: [f64; 3], resolution: f64) -> [f64; 3] {
     let inside = (0..2).all(|axis| {
         let cell = (endpoint[axis] / resolution).floor();
@@ -192,6 +248,38 @@ mod tests {
         let refreshed = planner.route(&changed,start,goal,GoalOptions::default(),&[],0.4,None).unwrap();
         assert!(route.iter().skip(1).all(|pose|(pose.0[2]-0.41).abs()<1e-6));
         assert!(refreshed.iter().skip(1).all(|pose|(pose.0[2]-0.42).abs()<1e-6));
+    }
+
+    #[test]
+    fn route_keeps_the_actual_clipped_start_then_uses_an_inside_supported_anchor() {
+        let geometry = nuwax_nav_types_messages::RobotGeometry {
+            self_collision: None, source: "测试外形".into(), z_min_m: -0.4, z_max_m: 0.2,
+            footprint_xy_m: vec![[-0.2, -0.15], [0.2, -0.15], [0.2, 0.15], [-0.2, 0.15]],
+        };
+        let config = crate::surface_config::SurfaceNavigationConfig::new(
+            "map".into(), geometry, 0.05, 0.15, 18., 0.2, 0.15,
+        ).unwrap();
+        let points = (-20..60).flat_map(|x| (-20..20).map(move |y|
+            ((x as f32 + 0.5) * 0.05, (y as f32 + 0.5) * 0.05, 0.01)
+        )).collect::<Vec<_>>();
+        let map = nuwax_nav_mls_planner::SurfaceMapBuilder::configured(
+            config.geometry, Some(config.body_envelope.clone()),
+        ).build(&points, 0.05).unwrap().snapshot;
+        let polygon = [[0., -0.8], [2.5, -0.8], [2.5, 0.8], [0., 0.8]];
+        let start = ([0.11, 0., 0.41], [0., 0., 0., 1.]);
+        let goal = ([1.55, 0., 0.41], start.1);
+        let planner = PctPlanner::default();
+        let route = planner.route_progressive(&map, start, goal, GoalOptions::default(),
+            &polygon, 0.4, None).unwrap();
+        assert_eq!(route.kind, RouteKind::Complete);
+        assert_eq!(route.poses[0], start);
+        let body = TaskBoundary::new(&polygon, &config.body_envelope.footprint_xy_m);
+        assert!(body.penetration(PlanarPose { x: start.0[0], y: 0., yaw: 0. }) > 0.);
+        let anchor = route.poses[1].0;
+        assert_eq!(body.penetration(PlanarPose { x: anchor[0], y: anchor[1], yaw: 0. }), 0.);
+        let outside = ([-0.05, 0., 0.41], start.1);
+        assert!(planner.route_progressive(&map, outside, goal, GoalOptions::default(),
+            &polygon, 0.4, None).is_err());
     }
 
     #[test]

@@ -54,14 +54,15 @@ class BusinessConstraintMask {
   }
 
   // 半径padding包住整段机体点的位移，业务边界与禁行格同样不能在采样间隙穿越。
-  bool rejectsEnvelope(const Eigen::Vector3d& reference, double yaw, double padding) const {
+  bool rejectsEnvelope(const Eigen::Vector3d& reference, double yaw, double padding,
+                       bool check_task_boundary=true) const {
     Eigen::Vector2d heading(std::cos(yaw), std::sin(yaw));
     Eigen::Vector2d center = reference.head<2>() + Eigen::Vector2d(
         body_center_x_*heading.x()-body_center_y_*heading.y(),
         body_center_x_*heading.y()+body_center_y_*heading.x());
     for (const auto& p : std::array<Eigen::Vector2d,2>{
         center+offset_*heading,center-offset_*heading}) {
-      if (boundary_.size() >= 3) {
+      if (check_task_boundary && boundary_.size() >= 3) {
         if (!insideBoundary(p)) {
           recordForbiddenPoint(p.x(), p.y(), resolution_);
           return true;

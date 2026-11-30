@@ -55,9 +55,11 @@ pub(crate) struct SamplingFollower {
     options: GoalOptions,
     boundary: Arc<Vec<[f64; 2]>>,
     reference: Vec<[f64; 3]>,
+    origin_yaw: f64,
     route: Route,
     stop: Option<([f64; 3], nuwax_nav_scan_native::CollisionSnapshot)>,
     applied: Twist2,
+    measured_departure_motion: Option<crate::MeasuredMotion>,
     registered_frame: Option<Arc<crate::RegisteredFrame>>,
     map_worker: MapWorker,
     prepared: Option<PreparedMap>,
@@ -68,6 +70,7 @@ pub(crate) struct SamplingFollower {
     sampler: Sampler,
     prediction: Option<Path3D>,
     collision_log: DiagnosticLimiter,
+    rejected_transition: Option<[[f64; 3]; 2]>,
 }
 
 impl SamplingFollower {
@@ -85,9 +88,11 @@ impl SamplingFollower {
             options: GoalOptions::default(),
             boundary: Arc::new(Vec::new()),
             reference: Vec::new(),
+            origin_yaw: 0.,
             route: Route::default(),
             stop: None,
             applied: Twist2::ZERO,
+            measured_departure_motion: None,
             registered_frame: None,
             map_worker: MapWorker::new(initializer).map_err(RuntimeError::Planner)?,
             prepared: None,
@@ -98,6 +103,7 @@ impl SamplingFollower {
             sampler: Sampler::default(),
             prediction: None,
             collision_log: DiagnosticLimiter::default(),
+            rejected_transition: None,
         })
     }
 
@@ -292,6 +298,7 @@ impl NavPlanner for SamplingFollower {
             });
         }
         self.retire_route();
+        self.origin_yaw = path.poses[0].pose.orientation.yaw();
         self.reference = path.poses.iter().map(Self::position).collect();
         self.route = Route::new(self.reference.clone());
         self.progress.remaining = None;
@@ -351,6 +358,10 @@ impl NavPlanner for SamplingFollower {
         }
         self.registered_frame = frame;
         self.submit_map();
+    }
+
+    fn observe_measured_motion(&mut self, motion: Option<crate::MeasuredMotion>) {
+        self.measured_departure_motion = motion;
     }
 
     fn refresh_execution_context(
@@ -432,7 +443,12 @@ impl NavPlanner for SamplingFollower {
         None
     }
 
+    fn rejected_transition(&self) -> Option<[[f64; 3]; 2]> {
+        self.rejected_transition
+    }
+
     fn step(&mut self) -> PlannerStep {
+        self.rejected_transition = None;
         self.prediction = None;
         self.sampler.supported_terminal = false;
         self.sampler.yaw_error = None;
@@ -482,6 +498,9 @@ impl NavPlanner for SamplingFollower {
         self.progress.observe(now, remaining);
         let elapsed = self.progress.elapsed(now);
         if elapsed >= FAIL_AFTER_NS {
+            if self.wait_reason.as_deref() == Some(crate::start_connection::UNOBSERVED_EXIT) {
+                return PlannerStep::Failed(crate::start_connection::UNOBSERVED_EXIT.into());
+            }
             return PlannerStep::Failed(self.blocked(
                 self.prepared.clone().as_ref(),
                 BLOCKED,
@@ -520,13 +539,46 @@ impl NavPlanner for SamplingFollower {
                 ))
                 .map(|_| map.source.as_ref()),
         });
-        let planned = if can_retrace && self.progress.replanned {
+        let measured = crate::motion_feedback::boundary_for_pose(&pose, self.measured_departure_motion.as_ref());
+        let state = nuwax_nav_scan_native::MotionState {
+            position, yaw, velocity: measured.velocity.unwrap_or([0.; 3]),
+            yaw_rate: measured.yaw_rate.unwrap_or(0.), ..Default::default()
+        };
+        if let Some((command, reason)) = crate::start_connection::departure_command(
+            &self.config, &config, &map, &self.boundary, &self.reference,
+            self.origin_yaw, &state, self.applied,
+        ) {
+            if reason == crate::start_connection::OUTSIDE_TASK_BOUNDARY {
+                return PlannerStep::Blocked(self.blocked(Some(&map), BLOCKED, false));
+            }
+            self.wait_reason = (command == Twist2::ZERO).then(|| reason.into());
+            return PlannerStep::Command(command);
+        }
+        let seeking_departure = can_retrace && self.progress.replanned;
+        let mut planned = if seeking_departure {
             self.sampler.select_departure(&map.snapshot, &config, reference, position, yaw, self.applied, pose_goal, true)
         } else {
             self.sampler.select(&map.snapshot, &config, reference, position, yaw, self.applied, pose_goal)
         };
+        if !position_reached && !self.sampler.supported_terminal && self.applied == Twist2::ZERO
+            && planned.as_ref().is_none_or(|choice| choice.command == Twist2::ZERO)
+        {
+            if self.map.as_ref().is_some_and(|source| source.same_body_query_view(&map.source)) {
+                self.rejected_transition = reference.blocked_transition(&map.snapshot, &config, position, yaw);
+            }
+            if !seeking_departure && self.rejected_transition.is_some() {
+                if let Some(departure) = self.sampler.select_departure(
+                    &map.snapshot, &config, reference, position, yaw, self.applied, pose_goal, true,
+                ) {
+                    planned = Some(departure);
+                    self.rejected_transition = None;
+                }
+            }
+        }
         if let Some(selection) = planned {
-            if selection.only_stop && self.applied == Twist2::ZERO {
+            if self.applied == Twist2::ZERO
+                && (selection.only_stop || self.rejected_transition.is_some() && selection.command == Twist2::ZERO)
+            {
                 return PlannerStep::Blocked(self.blocked(Some(&map), BLOCKED, false));
             }
             self.wait_reason = None;

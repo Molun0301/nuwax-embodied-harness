@@ -335,13 +335,13 @@ fn body_path(surface: &SurfaceSnapshot, start: &PoseStamped, goal: &schema::Navi
 }
 
 fn body_path_progressive(surface: &SurfaceSnapshot, start: &PoseStamped, goal: &schema::NavigationGoal,
-    config: &SurfaceNavigationConfig) -> NavStackResult<SurfacePlan> {
+    config: &SurfaceNavigationConfig, rejected_transition: Option<&[[f64; 3]; 2]>) -> NavStackResult<SurfacePlan> {
     let p = start.pose.position;
     let q = start.pose.orientation;
     let boundary: Vec<_> = goal.boundary_points.iter().map(|point| [point[0], point[1]]).collect();
-    let route = config.planner.route_progressive(surface, ([p.x, p.y, p.z], [q.x, q.y, q.z, q.w]),
+    let route = config.planner.route_progressive_avoiding(surface, ([p.x, p.y, p.z], [q.x, q.y, q.z, q.w]),
         (goal.goal.pose.position, goal.goal.pose.orientation_xyzw), goal.options(), &boundary,
-        config.follower.body_to_support_z_m, config.planning_cancelled.as_deref())
+        config.follower.body_to_support_z_m, config.planning_cancelled.as_deref(), rejected_transition)
         .map_err(NavStackError::Planning)?;
     Ok(SurfacePlan { kind: route.kind, resolution: route.resolution, path: Path3D { poses: route.poses.into_iter().map(|(point, orientation)| PoseStamped {
         frame_id: start.frame_id.clone(), stamp: start.stamp,
@@ -371,6 +371,13 @@ fn surface_replan_input(surface: &Arc<SurfaceSnapshot>, start: &PoseStamped,
         boundary: Arc::new(goal.boundary_points.iter().map(|point| [point[0],point[1]]).collect()),
         actual: matching.and_then(|feedback| feedback.current_context.clone()),
         offset: config.follower.body_to_support_z_m,
+        rejected_transition: matching.and_then(|feedback| {
+            let rejected = feedback.rejected_context.as_ref()?;
+            let current = feedback.current_context.as_ref()?;
+            (feedback.zero_sent_rejection && rejected.source.same_body_query_view(&current.source)
+                && nuwax_nav_runtime::native_map::same_source_geometry(surface, &current.source))
+                    .then_some(feedback.rejected_transition).flatten()
+        }),
     })
 }
 
@@ -489,7 +496,7 @@ struct SurfaceJobTicket {
 
 /// 联验可注入真实但隔离的LCM连接，生产包装仍执行同一循环。
 type SurfacePathComputer = Arc<dyn Fn(&SurfaceSnapshot, &PoseStamped, &schema::NavigationGoal,
-    &SurfaceNavigationConfig) -> NavStackResult<SurfacePlan> + Send + Sync>;
+    &SurfaceNavigationConfig, Option<&[[f64; 3]; 2]>) -> NavStackResult<SurfacePlan> + Send + Sync>;
 type SurfaceMapComputer = Arc<dyn Fn(Arc<schema::NavigationMap3D>, Instant,
     &SurfaceNavigationConfig, &mut SurfaceGeometryCache) -> PreparedSurfaceMap + Send + Sync>;
 
@@ -805,7 +812,8 @@ async fn run_surface_planner_with_computer(
                     nuwax_nav_runtime::native_map::same_source_geometry(&old.source, &input.source)
                     && nuwax_nav_runtime::replan_feedback::same_pose(&old.start, &input.start)
                     && old.goal.same_geometry(&input.goal) && old.options == input.options
-                    && old.boundary == input.boundary && old.actual == input.actual) {
+                    && old.boundary == input.boundary && old.actual == input.actual
+                    && old.rejected_transition == input.rejected_transition) {
                     continue;
                 }
                 if successful.should_reuse(surface_replan_rejection(execution_feedback.as_ref(), active_goal), &input) {
@@ -832,7 +840,7 @@ async fn run_surface_planner_with_computer(
                 hub.planning.send_replace(Some((planned_goal.session_id.clone(), planned_goal.goal_key(), surface_planning_diagnostic(execution_feedback.as_ref(),&planned_goal,"正在计算PCT全局路线"),false,false)));
                 path_computations.spawn_blocking(move || {
                     let started = Instant::now();
-                    let result = computer(&surface, &pose, &planned_goal, &config);
+                    let result = computer(&surface, &pose, &planned_goal, &config, input.rejected_transition.as_ref());
                     tracing::info!(goal_id=%planned_goal.session_id, elapsed_ms=started.elapsed().as_secs_f64()*1000.0,
                         points=result.as_ref().ok().map(|plan|plan.path.poses.len()), error=?result.as_ref().err(), "PCT原生全局路线计算完成");
                     (epoch, planned_goal, input, result)
@@ -1802,7 +1810,7 @@ goal: schema::PoseStamped {
 
     impl Harness {
         async fn start() -> Self {
-            Self::start_with_computer(Arc::new(|m,p,g,c|body_path(m,p,g,c).map(SurfacePlan::complete))).await
+            Self::start_with_computer(Arc::new(|m,p,g,c,_rejected|body_path(m,p,g,c).map(SurfacePlan::complete))).await
         }
 
         async fn start_with_computer(computer: SurfacePathComputer) -> Self {
@@ -2184,7 +2192,7 @@ goal: schema::PoseStamped {
 
     #[tokio::test]
     async fn continuous_inputs_do_not_starve_path_generation() {
-        let mut harness=Harness::start_with_rate(Arc::new(|m,p,g,c|body_path(m,p,g,c).map(SurfacePlan::complete)),Duration::from_micros(100)).await;
+        let mut harness=Harness::start_with_rate(Arc::new(|m,p,g,c,_rejected|body_path(m,p,g,c).map(SurfacePlan::complete)),Duration::from_micros(100)).await;
         harness.wait_ready().await;
         let goal=goal_for(&harness.feed.lock().unwrap().map,1,[1.55,1.55,2.5]);
         let started=Instant::now();harness.goal(&goal).await;
@@ -2235,7 +2243,7 @@ goal: schema::PoseStamped {
         let entered=Arc::new(AtomicBool::new(false));let retired=Arc::new(AtomicBool::new(false));
         let calls=Arc::new(AtomicUsize::new(0));
         let (a,b,c)=(Arc::clone(&entered),Arc::clone(&retired),Arc::clone(&calls));
-        let computer:SurfacePathComputer=Arc::new(move |map,pose,goal,config| {
+        let computer:SurfacePathComputer=Arc::new(move |map,pose,goal,config, _rejected| {
             if c.fetch_add(1,Order::SeqCst)==0 {
                 a.store(true,Order::SeqCst);
                 while !config.planning_cancelled.as_ref().unwrap().load(Order::Relaxed) {
@@ -2277,7 +2285,7 @@ goal: schema::PoseStamped {
         use std::sync::atomic::{AtomicBool,AtomicUsize,Ordering as Order};
         // 每次搜索都比几何更新间隔慢；被新几何退休一次后，下一次搜索必须算完并交付。
         let retired=Arc::new(AtomicUsize::new(0));let counted=Arc::clone(&retired);
-        let computer:SurfacePathComputer=Arc::new(move |map,pose,goal,config| {
+        let computer:SurfacePathComputer=Arc::new(move |map,pose,goal,config, _rejected| {
             let deadline=Instant::now()+Duration::from_millis(250);
             while Instant::now()<deadline {
                 if config.planning_cancelled.as_ref().is_some_and(|flag|flag.load(Order::Relaxed)) {
@@ -2389,7 +2397,7 @@ goal: schema::PoseStamped {
 
     #[tokio::test]
     async fn approach_endpoint_inside_goal_tolerance_executes_as_complete_and_arrives() {
-        let computer: SurfacePathComputer = Arc::new(|map, pose, goal, config| {
+        let computer: SurfacePathComputer = Arc::new(|map, pose, goal, config, _rejected| {
             let mut endpoint = goal.clone();
             endpoint.goal.pose.position[0] -= 0.10;
             endpoint.goal.pose.position[2] += 0.05;
@@ -2414,7 +2422,7 @@ goal: schema::PoseStamped {
 
     #[tokio::test]
     async fn n6_first_short_approach_is_published_and_executes_before_stagnation() {
-        let computer: SurfacePathComputer = Arc::new(|map, pose, goal, config| {
+        let computer: SurfacePathComputer = Arc::new(|map, pose, goal, config, _rejected| {
             let mut endpoint = goal.clone();
             endpoint.goal.pose.position[0] = 0.75;
             Ok(SurfacePlan {
@@ -2475,7 +2483,7 @@ goal: schema::PoseStamped {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let calls = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&calls);
-        let computer: SurfacePathComputer = Arc::new(move |_, _, _, _| {
+        let computer: SurfacePathComputer = Arc::new(move |_, _, _, _, _rejected| {
             counter.fetch_add(1, Ordering::SeqCst);
             Err(module_error("test global search", "目标没有完整路线"))
         });
@@ -2503,7 +2511,7 @@ goal: schema::PoseStamped {
         let observed_cancel=Arc::new(AtomicBool::new(false));
         let cancelled=Arc::clone(&observed_cancel);
         let started=Arc::clone(&entered);let resume=Arc::clone(&release);
-        let computer:SurfacePathComputer=Arc::new(move |map,pose,goal,config| {
+        let computer:SurfacePathComputer=Arc::new(move |map,pose,goal,config, _rejected| {
             if !started.swap(true,AtomicOrdering::SeqCst) {
                 let deadline=std::time::Instant::now()+Duration::from_secs(2);
                 while !resume.load(AtomicOrdering::SeqCst) && std::time::Instant::now()<deadline {
@@ -2731,7 +2739,7 @@ goal: schema::PoseStamped {
     async fn distant_route_changes_replan_locally_without_replacing_global_route() {
         let starts = Arc::new(Mutex::new(Vec::new()));
         let captured = Arc::clone(&starts);
-        let computer: SurfacePathComputer = Arc::new(move |map, pose, goal, config| {
+        let computer: SurfacePathComputer = Arc::new(move |map, pose, goal, config, _rejected| {
             captured.lock().unwrap().push(pose.pose.position.x);
             body_path(map, pose, goal, config).map(SurfacePlan::complete)
         });
@@ -2755,6 +2763,62 @@ goal: schema::PoseStamped {
         assert_eq!(starts.lock().unwrap().len(),1,"局部受阻由局部规划线程处理，保留全局路线身份");
         assert_eq!(harness.scheduler.status().path_revision,1);
         assert!(harness.scheduler.status().pose_source_timestamp_ns>0);
+        harness.cancel(&goal).await;
+        harness.terminal(TerminalOutcome::Cancelled).await;
+        harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn stopped_scan_with_no_reverse_can_book_a_route_around_a_new_door_obstacle() {
+        // 封门后的横向出口在局部窗口之外，但完整地图上仍能绕过去。
+        let mut configured = config();
+        configured.follower.scan.planning_horizon = 0.65;
+        let mut harness = Harness::start_with_config_rate(
+            Arc::new(body_path_progressive), Duration::from_millis(25), configured,
+        ).await;
+        harness.wait_ready().await;
+        let mut options = nuwax_nav_types_messages::GoalOptions::default();
+        options.allow_reverse = false;
+        let goal = goal_for_with_options(&harness.feed.lock().unwrap().map, 1, [3.2, 1.55, 2.5], options);
+        harness.goal(&goal).await;
+        let original = harness.path_for(&goal).await;
+        harness.wait_controlling().await;
+        harness.feed.lock().unwrap().integrate = true;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if harness.feed.lock().unwrap().position[0] >= 1.0 { break; }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        }).await.expect("关门前必须已有真实控制采样和模拟平移");
+        {
+            let mut feed = harness.feed.lock().unwrap();
+            for y in 9..22 {
+                for z in 22..31 {
+                    for value in [1.65_f32, (y as f32 + 0.5) * 0.1, z as f32 * 0.1] {
+                        feed.map.cloud.data.extend_from_slice(&value.to_le_bytes());
+                    }
+                    feed.map.cloud.width += 1;
+                    feed.map.cloud.row_step += 12;
+                }
+            }
+        }
+        let new = tokio::time::timeout(Duration::from_secs(22), async {
+            loop {
+                let frame = harness.paths.next().await.unwrap().unwrap();
+                let path = schema::decode_path_envelope_body(&frame.payload).unwrap();
+                if path.session_id == goal.session_id && path.path_revision > original.path_revision {
+                    return path;
+                }
+            }
+        }).await.unwrap_or_else(|error| panic!("局部实测受阻之后应交付新的全局修订：{error}, {:?}, {:?}",
+            harness.feed.lock().unwrap().position, harness.scheduler.status()));
+        assert_eq!(new.goal_key(), original.goal_key());
+        assert!(new.path_revision > original.path_revision);
+        assert_eq!(new.route_kind, 0);
+        assert!(new.path.poses.iter().any(|p| {
+            let [x, y, _] = p.pose.position;
+            (1.45..=1.85).contains(&x) && !(0.9..=2.2).contains(&y)
+        }));
         harness.cancel(&goal).await;
         harness.terminal(TerminalOutcome::Cancelled).await;
         harness.shutdown().await;

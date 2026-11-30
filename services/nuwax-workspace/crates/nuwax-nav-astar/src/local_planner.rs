@@ -161,6 +161,7 @@ pub struct LocalPlanner {
     path_clearance: Option<PathClearance>,
     costmap: Option<CostMap2D>,
     robot_geometry: nuwax_nav_types_messages::RobotGeometry,
+    task_boundary: Vec<[f64; 2]>,
     /// 上次 navigation_costmap 发布时间
     last_navigation_costmap_at: Option<nuwax_nav_types_messages::clock::Instant>,
     /// navigation_costmap 订阅者列表(sync stub;见 type alias 注释)
@@ -226,10 +227,16 @@ impl LocalPlanner {
             path_clearance: None,
             costmap: None,
             robot_geometry: geometry,
+            task_boundary: Vec::new(),
             last_navigation_costmap_at: None,
             navigation_costmap_subs: Vec::new(),
             last_goal_reached: GoalReached::default(),
         }
+    }
+
+    /// 原导航目标的任务边界，局部每拍与占据约束一起核对。
+    pub fn configure_task_boundary(&mut self, boundary: &[[f64; 2]]) {
+        self.task_boundary = boundary.to_vec();
     }
 
     /// 原目标和容差与路径分开保存，不能把近似路径终点当作用户目标。
@@ -462,6 +469,20 @@ impl LocalPlanner {
     /// - 若返回 `Some(StopMessage)`，全局规划器应据此触发 arrived / replan / cancel。
     /// - 若返回 `None`，表示继续按当前 twist 运动。
     pub fn step(&mut self) -> (Twist2, Option<StopMessage>) {
+        if self.motion_limits.is_none() && !self.task_boundary.is_empty()
+            && self.current_odom.as_ref().is_some_and(|odom| {
+                let (x, y, yaw) = pose_xy_yaw(odom);
+                let pose = nuwax_nav_control::PlanarPose { x, y, yaw };
+                let boundary = nuwax_nav_control::TaskBoundary::new(
+                    &self.task_boundary, &self.robot_geometry.footprint_xy_m,
+                );
+                !boundary.contains_reference(pose) || boundary.penetration(pose) > 0.
+            })
+        {
+            // 无制动模型时无法证明压边或范围外的动作符合整段扫掠。
+            self.last_command = make_twist2_zero();
+            return (make_twist2_zero(), Some(StopMessage::ObstacleFound));
+        }
         if self.motion_limits.is_some() && self.braking_latch {
             self.last_command = make_twist2_zero();
             if self.observed_velocity_valid

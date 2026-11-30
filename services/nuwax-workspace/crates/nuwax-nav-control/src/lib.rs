@@ -2,6 +2,8 @@
 #![deny(unsafe_code)]
 #![warn(missing_docs)]
 use nuwax_nav_types_messages::{MotionLimits, MotionModel, Point2, Twist2};
+mod task_boundary;
+pub use task_boundary::TaskBoundary;
 
 /// 连续机体平面位姿，所有坐标保持地图参考。
 #[derive(Debug, Clone, Copy, PartialEq)]

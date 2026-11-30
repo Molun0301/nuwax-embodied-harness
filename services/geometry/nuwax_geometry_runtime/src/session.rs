@@ -912,10 +912,10 @@ impl Session {
         if mapper.planar_view_only() {
             return Err(Status::failed_precondition(PLANAR_VIEW_ONLY));
         }
-        self.stop_localizer().await;
-        self.state.localization_quality = None;
         let planar = self.state.info.as_ref().unwrap().pipeline == "slam_2d";
         let result = if planar {
+            self.stop_localizer().await;
+            self.state.localization_quality = None;
             let seed = request.seed.map(|seed| {
                 pose_from_isometry(
                     nalgebra::Isometry3::new(
@@ -944,10 +944,21 @@ impl Session {
             result.finished_at_ns = now_ns();
             result
         } else {
-            corrector::Corrector::relocalize(
+            let (result, candidate) = corrector::Corrector::relocalize(
                 &mapper, self.router.recent_frames(), &mut self.relocalization_target,
                 self.saved_last_pose, request.seed,
-            ).await?
+            ).await?;
+            let Some(transform) = candidate else {
+                if self.phase() == SessionPhase::Loaded {
+                    self.state.reason = result.message.clone();
+                }
+                self.state.relocalization = Some(result.clone());
+                return Ok(result);
+            };
+            self.stop_localizer().await;
+            self.state.localization_quality = None;
+            self.subsystem(mapper.set_map_from_odom(transform).await).await?;
+            result
         };
         self.state.reason = if result.succeeded {
             String::new()

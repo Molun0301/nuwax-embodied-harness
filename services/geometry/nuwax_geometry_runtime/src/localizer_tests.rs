@@ -251,7 +251,7 @@ async fn quality_warns_after_ten_bad_rounds_and_recovers_without_changing_phase_
 }
 
 #[tokio::test]
-async fn relocalization_stops_old_writer_restarts_on_success_and_failure_leaves_no_writer() {
+async fn relocalization_restarts_the_writer_on_success_and_retains_it_on_failure() {
     use crate::proto::{RelocalizeRequest, SessionPhase};
     let mut points = room();
     // 提供同一侧的墙角，让全局阶段能辨别朝向并获得可采用的位姿。
@@ -309,7 +309,7 @@ async fn relocalization_stops_old_writer_restarts_on_success_and_failure_leaves_
         "旧跟踪线程必须已退出，接收端已回收"
     );
     assert!(session.localizer.is_some());
-    let second_stop = session.localizer.as_ref().unwrap().stop.clone();
+    let transform = mapper.map_from_odom();
     session.router.clear_recent_frames();
     assert!(
         !session
@@ -318,17 +318,13 @@ async fn relocalization_stops_old_writer_restarts_on_success_and_failure_leaves_
             .unwrap()
             .succeeded
     );
-    assert!(second_stop.send(()).is_err());
-    assert!(session.localizer.is_none());
-    assert_eq!(session.phase(), SessionPhase::Loaded);
-    let stopped_transform = mapper.map_from_odom();
+    assert_eq!(session.phase(), SessionPhase::Localized);
+    assert_eq!(mapper.map_from_odom(), transform);
     publish(&session);
-    tokio::time::sleep(Duration::from_millis(1150)).await;
-    assert_eq!(
-        mapper.map_from_odom(),
-        stopped_transform,
-        "退回已加载后不能继续跟踪写入"
-    );
+    let update = tokio::time::timeout(Duration::from_secs(3), session.localizer.as_mut().unwrap().next())
+        .await.unwrap().unwrap();
+    assert_eq!(update.bad_rounds, 0);
+    session.stop_localizer().await;
     session.install(mapper.clone(), SessionPhase::Localized);
     session.state.info.as_mut().unwrap().pipeline = "slam_2d".into();
     session.start_localizer(mapper.clone());
@@ -838,7 +834,7 @@ async fn l6_sparse_floor_accumulates_frame_hits_in_coarse_cells() {
 }
 
 #[test]
-fn pending_relocalization_command_has_no_tracking_writes() {
+fn pending_relocalization_leaves_transform_writes_with_the_old_tracker() {
     use crate::proto::{RelocalizeRequest, SessionPhase};
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -879,16 +875,16 @@ fn pending_relocalization_command_has_no_tracking_writes() {
                 result = &mut pending => panic!("阻塞槽未释放时命令不应完成：{result:?}"),
                 _ = tokio::time::sleep(Duration::from_millis(1300)) => {}
             }
-            assert!(old_stop.send(()).is_err(), "命令尚未完成时旧跟踪线程已退出");
-            assert_eq!(
+            assert_ne!(
                 mapper.map_from_odom(),
                 before,
-                "重定位命令待完成期间跟踪器不得写回"
+                "等待候选期间原跟踪线程继续修正已采用变换"
             );
             release.send(()).unwrap();
             assert!(pending.await.unwrap().succeeded);
         }
         blocker.await.unwrap();
+        assert!(old_stop.send(()).is_err(), "候选采用后旧跟踪线程已退出");
         assert!(session.localizer.is_some());
         session.end_current().await.unwrap();
         session.nav.shutdown().await;

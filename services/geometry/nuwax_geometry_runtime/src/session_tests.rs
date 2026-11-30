@@ -273,6 +273,22 @@ async fn recent_input_survives_end_and_load_for_immediate_relocalization() {
     assert!(result.succeeded, "{}", result.message);
     assert_eq!(result.frames_used, 2);
     assert_eq!(session.phase(), SessionPhase::Localized);
+
+    let mapper = session.mapper().unwrap();
+    let transform = mapper.map_from_odom();
+    let session_id = session.router.session_id();
+    let quality = LocalizationQuality { wall_fitness: 0.9, timestamp_ns: now_ns(), ..Default::default() };
+    session.state.localization_quality = Some(quality.clone());
+    session.router.clear_recent_frames();
+    let failed = session.relocalize(RelocalizeRequest::default()).await.unwrap();
+    assert!(!failed.succeeded);
+    assert_eq!(session.state.relocalization, Some(failed));
+    assert_eq!(session.phase(), SessionPhase::Localized);
+    assert_eq!(session.router.session_id(), session_id);
+    assert_eq!(mapper.map_from_odom(), transform);
+    assert_eq!(session.state.localization_quality, Some(quality));
+    assert!(session.localizer.is_some());
+
     session.end_current().await.unwrap();
     session.nav.shutdown().await;
 }

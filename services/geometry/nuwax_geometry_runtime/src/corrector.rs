@@ -212,9 +212,9 @@ impl Corrector {
         cache: &mut Option<Arc<TargetCache>>,
         last_pose: Option<Isometry3<f64>>,
         seed: Option<proto::PlanarSeed>,
-    ) -> Result<proto::RelocalizationResult, tonic::Status> {
+    ) -> Result<(proto::RelocalizationResult, Option<Isometry3<f64>>), tonic::Status> {
         let mut attempts = Vec::new();
-        let result: Result<proto::RelocalizationResult, tonic::Status> = async {
+        let result = async {
             let backend = mapper.correction_backend();
             if matches!(backend, "library_pgo" | "native_pgo") {
                 return Err(tonic::Status::failed_precondition(
@@ -328,20 +328,14 @@ impl Corrector {
             let result = computed.map_err(tonic::Status::unavailable)?;
             let (mut result, transform, cached) = result;
             *cache = cached;
-            if let Some(transform) = transform {
-                mapper
-                    .set_map_from_odom(transform)
-                    .await
-                    .map_err(tonic::Status::unavailable)?;
-                if let Some(pose) = result.pose.as_mut() {
-                    pose.frame_id = mapper.map_frame_id().into();
-                }
+            if let Some(pose) = result.pose.as_mut() {
+                pose.frame_id = mapper.map_frame_id().into();
             }
-            Ok(result)
+            Ok::<_, tonic::Status>((result, transform))
         }
         .await;
         let final_result = match &result {
-            Ok(result) => result.message.clone(),
+            Ok((result, _)) => result.message.clone(),
             Err(error) => error.to_string(),
         };
         tracing::info!(attempts = ?attempts, final_result = %final_result, "三维重定位尝试汇总");

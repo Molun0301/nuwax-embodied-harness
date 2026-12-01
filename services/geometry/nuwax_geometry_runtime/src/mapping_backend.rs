@@ -5,13 +5,13 @@ use nuwax_mapping::OccupancyGrid;
 #[cfg(test)]
 use nuwax_mapping_raytracing::voxel_ray_tracer::iter_global_points;
 use nuwax_mapping_raytracing::voxel_ray_tracer::{
-    append_voxel_map_checkpoint, decode_voxel_map_checkpoint_for_config, try_update_map,
+    write_voxel_map_checkpoint, read_voxel_map_checkpoint_for_config, try_update_map,
     voxel_map_checkpoint_encoded_len, Config, PreparedRayUpdate, VoxelMap,
     VOXEL_MAP_CHECKPOINT_ENTRY_BYTES, VOXEL_MAP_CHECKPOINT_HEADER_BYTES,
 };
 #[cfg(test)]
 use std::time::Instant;
-use std::{collections::VecDeque, mem::size_of};
+use std::{collections::VecDeque, fs::File, io::{self, BufReader, BufWriter, Read, Write}, mem::size_of, os::unix::fs::FileExt, sync::Arc};
 pub(crate) const MAPPING_CANDIDATE_INTERVAL_NS: u64 = 33_333_333;
 pub(crate) const MAPPING_BACKEND_CHECKPOINT_SCHEMA_VERSION: u32 = 1;
 pub(crate) const MAX_MAPPING_BACKEND_CHECKPOINT_BYTES: usize = 64 * 1024 * 1024;
@@ -853,17 +853,49 @@ fn mapping_backend_ray_checkpoint_encoded_len(ray: &RaytracingKernel) -> Result<
         })
 }
 
-fn allocate_mapping_checkpoint(encoded_len: usize) -> Result<Vec<u8>, String> {
-    if encoded_len == 0 || encoded_len > MAX_MAPPING_BACKEND_CHECKPOINT_BYTES {
-        return Err(format!(
-            "MAPPING_BACKEND_CHECKPOINT_INVALID: payload size {encoded_len} is outside 1..={MAX_MAPPING_BACKEND_CHECKPOINT_BYTES} bytes"
-        ));
+/// 已冻结的 v1 文件。独立位置读取让并发保存与载入互不移动对方的文件游标。
+#[derive(Clone, Debug)]
+pub(crate) struct BackendCheckpoint {
+    file: Arc<File>,
+    pub(crate) length: usize,
+}
+struct CheckpointCursor<'a> {
+    file: &'a File,
+    position: u64,
+}
+impl Read for CheckpointCursor<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = self.file.read_at(buffer, self.position)?;
+        self.position += count as u64;
+        Ok(count)
     }
-    let mut payload = Vec::new();
-    payload.try_reserve_exact(encoded_len).map_err(|error| {
-        format!("MAPPING_BACKEND_CHECKPOINT_INVALID: allocation failed: {error}")
-    })?;
-    Ok(payload)
+}
+impl BackendCheckpoint {
+    pub(crate) fn open(file: File) -> Result<Self, String> {
+        let bytes = file.metadata().map_err(|e| e.to_string())?.len();
+        if bytes == 0 || bytes > MAX_MAPPING_BACKEND_CHECKPOINT_BYTES as u64 {
+            return Err(format!("MAPPING_BACKEND_CHECKPOINT_INVALID: payload size {bytes} is outside checkpoint budget"));
+        }
+        Ok(Self { file: Arc::new(file), length: bytes as usize })
+    }
+    pub(crate) fn reader(&self) -> impl Read + '_ {
+        BufReader::with_capacity(128 * 1024, CheckpointCursor { file: &self.file, position: 0 })
+    }
+    pub(crate) fn capture(kernel: &MappingKernel) -> Result<Self, String> {
+        let file = tempfile::tempfile().map_err(|e| e.to_string())?;
+        let mut output = BufWriter::with_capacity(128 * 1024, &file);
+        let expected = write_mapping_kernel_checkpoint(kernel, &mut output)?;
+        output.flush().map_err(|e| e.to_string())?;
+        drop(output);
+        let checkpoint = Self::open(file)?;
+        if checkpoint.length != expected {
+            return Err(format!("MAPPING_BACKEND_CHECKPOINT_INVALID: encoded length mismatch: expected={expected} actual={}", checkpoint.length));
+        }
+        Ok(checkpoint)
+    }
+    pub(crate) fn restore(&self, spec: MappingBackendSpec, config: MappingBackendComputeConfig) -> Result<MappingKernel, String> {
+        read_mapping_kernel_checkpoint(spec, config, self.reader(), self.length)
+    }
 }
 
 fn encode_mapping_checkpoint_header(payload: &mut Vec<u8>, backend_kind: u8) {
@@ -890,7 +922,7 @@ fn encode_ray_config(payload: &mut Vec<u8>, config: &Config) {
 }
 
 fn encode_checkpoint_occupancy(
-    payload: &mut Vec<u8>,
+    output: &mut impl Write,
     occupancy: &OccupancyGrid,
 ) -> Result<(), String> {
     let frame_id_len = u32::try_from(occupancy.frame_id.len()).map_err(|_| {
@@ -899,6 +931,7 @@ fn encode_checkpoint_occupancy(
     let data_len = u64::try_from(occupancy.data.len()).map_err(|_| {
         "MAPPING_BACKEND_CHECKPOINT_INVALID: occupancy data length overflow".to_owned()
     })?;
+    let mut payload = Vec::with_capacity(MAPPING_BACKEND_OCCUPANCY_FIXED_BYTES);
     payload.extend_from_slice(&occupancy.width.to_le_bytes());
     payload.extend_from_slice(&occupancy.height.to_le_bytes());
     payload.extend_from_slice(&occupancy.resolution.to_bits().to_le_bytes());
@@ -911,12 +944,23 @@ fn encode_checkpoint_occupancy(
     payload.extend_from_slice(&occupancy.ts.to_bits().to_le_bytes());
     payload.extend_from_slice(&frame_id_len.to_le_bytes());
     payload.extend_from_slice(&data_len.to_le_bytes());
-    payload.extend_from_slice(occupancy.frame_id.as_bytes());
-    payload.extend(occupancy.data.iter().map(|value| *value as u8));
+    output.write_all(&payload).and_then(|_| output.write_all(occupancy.frame_id.as_bytes())).map_err(|e| e.to_string())?;
+    for chunk in occupancy.data.chunks(64 * 1024) {
+        payload.clear();
+        payload.extend(chunk.iter().map(|value| *value as u8));
+        output.write_all(&payload).map_err(|e| e.to_string())?;
+    }
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn export_mapping_kernel_checkpoint(kernel: &MappingKernel) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    write_mapping_kernel_checkpoint(kernel, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn write_mapping_kernel_checkpoint(kernel: &MappingKernel, output: &mut impl Write) -> Result<usize, String> {
     let dirty = match kernel {
         MappingKernel::Voxel(voxel) => voxel.dirty_since_candidate,
         MappingKernel::Raytracing(ray) => ray.dirty_since_candidate,
@@ -931,9 +975,12 @@ pub(crate) fn export_mapping_kernel_checkpoint(kernel: &MappingKernel) -> Result
         MappingKernel::Voxel(voxel) => mapping_backend_voxel_checkpoint_encoded_len(voxel)?,
         MappingKernel::Raytracing(ray) => mapping_backend_ray_checkpoint_encoded_len(ray)?,
     };
-    let mut payload = match kernel {
+    if encoded_len == 0 || encoded_len > MAX_MAPPING_BACKEND_CHECKPOINT_BYTES {
+        return Err(format!("MAPPING_BACKEND_CHECKPOINT_INVALID: payload size {encoded_len} is outside checkpoint budget"));
+    }
+    let mut payload = Vec::with_capacity(MAPPING_BACKEND_RAY_HEADER_BYTES);
+    match kernel {
         MappingKernel::Voxel(voxel) => {
-            let mut payload = allocate_mapping_checkpoint(encoded_len)?;
             encode_mapping_checkpoint_header(&mut payload, MAPPING_BACKEND_KIND_VOXEL);
             payload.extend_from_slice(
                 &u64::try_from(voxel.capacity)
@@ -953,15 +1000,21 @@ pub(crate) fn export_mapping_kernel_checkpoint(kernel: &MappingKernel) -> Result
                     .to_le_bytes(),
             );
             payload.extend_from_slice(&voxel.last_candidate_received_at_ns.to_le_bytes());
+            output.write_all(&payload).map_err(|e| e.to_string())?;
+            // 顺序写有界批次，限制临时内存且避免每个坐标单独写文件。
+            payload.clear();
             for point in voxel.current_window.iter() {
-                payload.extend_from_slice(&point.x.to_bits().to_le_bytes());
-                payload.extend_from_slice(&point.y.to_bits().to_le_bytes());
-                payload.extend_from_slice(&point.z.to_bits().to_le_bytes());
+                for value in point.coords.iter() {
+                    payload.extend_from_slice(&value.to_le_bytes());
+                }
+                if payload.len() >= 96 * 1024 {
+                    output.write_all(&payload).map_err(|e| e.to_string())?;
+                    payload.clear();
+                }
             }
-            payload
+            output.write_all(&payload).map_err(|e| e.to_string())?;
         }
         MappingKernel::Raytracing(ray) => {
-            let mut payload = allocate_mapping_checkpoint(encoded_len)?;
             let voxel_map_len = voxel_map_checkpoint_encoded_len(&ray.map).map_err(|error| {
                 format!("MAPPING_BACKEND_CHECKPOINT_INVALID: ray map length failed: {error}")
             })?;
@@ -989,54 +1042,38 @@ pub(crate) fn export_mapping_kernel_checkpoint(kernel: &MappingKernel) -> Result
                     .map_err(|_| "MAPPING_BACKEND_CHECKPOINT_INVALID: occupancy length overflow")?
                     .to_le_bytes(),
             );
-            append_voxel_map_checkpoint(&ray.map, &mut payload).map_err(|error| {
+            output.write_all(&payload).map_err(|e| e.to_string())?;
+            write_voxel_map_checkpoint(&ray.map, output).map_err(|error| {
                 format!("MAPPING_BACKEND_CHECKPOINT_INVALID: ray map encode failed: {error}")
             })?;
             if let Some(occupancy) = ray.last_occupancy.as_ref() {
-                encode_checkpoint_occupancy(&mut payload, occupancy)?;
+                encode_checkpoint_occupancy(output, occupancy)?;
             }
-            payload
         }
-    };
-    if payload.len() != encoded_len {
-        let actual_len = payload.len();
-        payload.clear();
-        return Err(format!(
-            "MAPPING_BACKEND_CHECKPOINT_INVALID: encoded length mismatch: expected={encoded_len} actual={actual_len}"
-        ));
     }
-    Ok(payload)
+    Ok(encoded_len)
 }
 
-struct MappingCheckpointReader<'a> {
-    payload: &'a [u8],
-    offset: usize,
+struct MappingCheckpointReader<R> {
+    input: R,
+    remaining: usize,
 }
-
-impl<'a> MappingCheckpointReader<'a> {
-    fn new(payload: &'a [u8]) -> Self {
-        Self { payload, offset: 0 }
+impl<R: Read> Read for MappingCheckpointReader<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let size = self.remaining.min(out.len());
+        let count = self.input.read(&mut out[..size])?;
+        self.remaining -= count;
+        Ok(count)
     }
-
-    fn remaining(&self) -> usize {
-        self.payload.len() - self.offset
-    }
-
-    fn read_bytes(&mut self, length: usize) -> Result<&'a [u8], String> {
-        let end = self.offset.checked_add(length).ok_or_else(|| {
-            "MAPPING_BACKEND_CHECKPOINT_INVALID: decode offset overflow".to_owned()
-        })?;
-        let bytes = self.payload.get(self.offset..end).ok_or_else(|| {
-            "MAPPING_BACKEND_CHECKPOINT_INVALID: checkpoint is truncated".to_owned()
-        })?;
-        self.offset = end;
-        Ok(bytes)
-    }
+}
+impl<R: Read> MappingCheckpointReader<R> {
+    fn new(input: R, remaining: usize) -> Self { Self { input, remaining } }
+    fn remaining(&self) -> usize { self.remaining }
 
     fn read_array<const N: usize>(&mut self) -> Result<[u8; N], String> {
-        self.read_bytes(N)?
-            .try_into()
-            .map_err(|_| "MAPPING_BACKEND_CHECKPOINT_INVALID: checkpoint is truncated".to_owned())
+        let mut bytes = [0; N];
+        self.read_exact(&mut bytes).map_err(|e| format!("MAPPING_BACKEND_CHECKPOINT_INVALID: checkpoint is truncated or unreadable: {e}"))?;
+        Ok(bytes)
     }
 
     fn read_u8(&mut self) -> Result<u8, String> {
@@ -1080,7 +1117,7 @@ impl<'a> MappingCheckpointReader<'a> {
 }
 
 fn decode_mapping_checkpoint_header(
-    reader: &mut MappingCheckpointReader<'_>,
+    reader: &mut MappingCheckpointReader<impl Read>,
     spec: MappingBackendSpec,
 ) -> Result<(), String> {
     if reader.read_array::<8>()? != MAPPING_BACKEND_CHECKPOINT_MAGIC {
@@ -1116,7 +1153,7 @@ fn decode_mapping_checkpoint_header(
 }
 
 fn decode_ray_config(
-    reader: &mut MappingCheckpointReader<'_>,
+    reader: &mut MappingCheckpointReader<impl Read>,
 ) -> Result<RayConfigCheckpoint, String> {
     Ok(RayConfigCheckpoint {
         voxel_size: reader.read_f32()?,
@@ -1134,8 +1171,7 @@ fn decode_ray_config(
     })
 }
 
-fn decode_checkpoint_occupancy(payload: &[u8]) -> Result<OccupancyGrid, String> {
-    let mut reader = MappingCheckpointReader::new(payload);
+fn decode_checkpoint_occupancy(reader: &mut MappingCheckpointReader<impl Read>) -> Result<OccupancyGrid, String> {
     let width = reader.read_u32()?;
     let height = reader.read_u32()?;
     let resolution = reader.read_f64()?;
@@ -1163,16 +1199,14 @@ fn decode_checkpoint_occupancy(payload: &[u8]) -> Result<OccupancyGrid, String> 
             reader.remaining()
         ));
     }
-    let frame_id =
-        String::from_utf8(reader.read_bytes(frame_id_len)?.to_vec()).map_err(|error| {
-            format!("MAPPING_BACKEND_CHECKPOINT_INVALID: occupancy frame id is not UTF-8: {error}")
-        })?;
-    let data = reader
-        .read_bytes(data_len)?
-        .iter()
-        .map(|value| *value as i8)
-        .collect();
-    reader.finish()?;
+    let mut frame_bytes = vec![0; frame_id_len];
+    reader.read_exact(&mut frame_bytes).map_err(|e| e.to_string())?;
+    let frame_id = String::from_utf8(frame_bytes).map_err(|error| {
+        format!("MAPPING_BACKEND_CHECKPOINT_INVALID: occupancy frame id is not UTF-8: {error}")
+    })?;
+    let mut cells = vec![0; data_len];
+    reader.read_exact(&mut cells).map_err(|e| e.to_string())?;
+    let data = cells.into_iter().map(|value| value as i8).collect();
     let occupancy = OccupancyGrid {
         data,
         width,
@@ -1187,19 +1221,20 @@ fn decode_checkpoint_occupancy(payload: &[u8]) -> Result<OccupancyGrid, String> 
     Ok(occupancy)
 }
 
+#[cfg(test)]
 pub(crate) fn restore_mapping_kernel_checkpoint(
-    spec: MappingBackendSpec,
-    compute_config: MappingBackendComputeConfig,
-    payload: &[u8],
+    spec: MappingBackendSpec, config: MappingBackendComputeConfig, payload: &[u8],
 ) -> Result<MappingKernel, String> {
-    if payload.is_empty() || payload.len() > MAX_MAPPING_BACKEND_CHECKPOINT_BYTES {
-        return Err(format!(
-            "MAPPING_BACKEND_CHECKPOINT_INVALID: payload size {} is outside 1..={} bytes",
-            payload.len(),
-            MAX_MAPPING_BACKEND_CHECKPOINT_BYTES
-        ));
+    read_mapping_kernel_checkpoint(spec, config, payload, payload.len())
+}
+
+fn read_mapping_kernel_checkpoint(
+    spec: MappingBackendSpec, compute_config: MappingBackendComputeConfig, input: impl Read, length: usize,
+) -> Result<MappingKernel, String> {
+    if length == 0 || length > MAX_MAPPING_BACKEND_CHECKPOINT_BYTES {
+        return Err(format!("MAPPING_BACKEND_CHECKPOINT_INVALID: payload size {length} is outside 1..={MAX_MAPPING_BACKEND_CHECKPOINT_BYTES} bytes"));
     }
-    let mut reader = MappingCheckpointReader::new(payload);
+    let mut reader = MappingCheckpointReader::new(input, length);
     decode_mapping_checkpoint_header(&mut reader, spec)?;
 
     match spec {
@@ -1303,17 +1338,15 @@ pub(crate) fn restore_mapping_kernel_checkpoint(
                 - MAPPING_BACKEND_RAY_HEADER_BYTES
                 - VOXEL_MAP_CHECKPOINT_HEADER_BYTES)
                 / VOXEL_MAP_CHECKPOINT_ENTRY_BYTES;
-            let map = decode_voxel_map_checkpoint_for_config(
-                reader.read_bytes(voxel_map_len)?,
+            let map = read_voxel_map_checkpoint_for_config(
+                &mut reader, voxel_map_len,
                 max_voxels,
                 &config,
             )?;
             let last_occupancy = if occupancy_len == 0 {
                 None
             } else {
-                Some(decode_checkpoint_occupancy(
-                    reader.read_bytes(occupancy_len)?,
-                )?)
+                Some(decode_checkpoint_occupancy(&mut reader)?)
             };
             reader.finish()?;
             if last_candidate_point_count > max_voxels {
@@ -1687,12 +1720,14 @@ pub(crate) fn flush_candidate(
 pub(crate) mod ray_count_equivalence_tests;
 
 /// 目录读取边界用资产内的原配置校验结构；运行后端选择仍由启动配置决定。
-pub(crate) fn validate_saved_checkpoint(payload: &[u8]) -> Result<(), String> {
-    if payload.len() < MAPPING_BACKEND_CHECKPOINT_HEADER_BYTES {
+pub(crate) fn validate_saved_checkpoint(checkpoint: &BackendCheckpoint) -> Result<(), String> {
+    if checkpoint.length < MAPPING_BACKEND_CHECKPOINT_HEADER_BYTES {
         return Err("建图后端检查点截断".into());
     }
-    let mut reader = MappingCheckpointReader::new(payload);
-    let (spec, capacity) = match payload[12] {
+    let mut kind = [0; 1];
+    checkpoint.file.read_exact_at(&mut kind, 12).map_err(|e| e.to_string())?;
+    let mut reader = MappingCheckpointReader::new(checkpoint.reader(), checkpoint.length);
+    let (spec, capacity) = match kind[0] {
         MAPPING_BACKEND_KIND_VOXEL => {
             decode_mapping_checkpoint_header(&mut reader, MappingBackendSpec::Voxel)?;
             (
@@ -1733,14 +1768,13 @@ pub(crate) fn validate_saved_checkpoint(payload: &[u8]) -> Result<(), String> {
         }
         _ => return Err("未知建图后端检查点类型".into()),
     };
-    restore_mapping_kernel_checkpoint(
+    checkpoint.restore(
         spec,
         MappingBackendComputeConfig {
             resolution: 0.05,
             initial_safe_radius_meters: 0.,
             window_capacity: capacity,
         },
-        payload,
     )
     .map(|_| ())
 }

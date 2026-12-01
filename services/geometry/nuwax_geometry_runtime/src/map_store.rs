@@ -134,8 +134,8 @@ impl MapStore {
         if let Some(grid) = &snapshot.occupancy {
             write_file(&path.join("occupancy.pb"), &grid.encode_to_vec())?;
         }
-        if !snapshot.backend_checkpoint.is_empty() {
-            write_file(&path.join("backend.bin"), &snapshot.backend_checkpoint)?;
+        if let Some(checkpoint) = &snapshot.backend_checkpoint {
+            copy_stream(checkpoint.reader(), &path.join("backend.bin"), checkpoint.length as u64)?;
         }
         if let Some(checkpoint) = &snapshot.planar_checkpoint {
             write_file(&path.join("planar.bin"), checkpoint)?;
@@ -177,7 +177,7 @@ impl MapStore {
             map_from_odom: snapshot.map_from_odom,
             last_pose: snapshot.last_pose.as_ref().map(Message::encode_to_vec),
             occupancy: snapshot.occupancy.is_some(),
-            backend: !snapshot.backend_checkpoint.is_empty(),
+            backend: snapshot.backend_checkpoint.is_some(),
             planar: snapshot.planar_checkpoint.is_some(),
             planar_resume_unavailable_reason: snapshot.planar_resume_unavailable_reason.clone(),
             fine,
@@ -225,14 +225,17 @@ impl MapStore {
                 .map_err(|e| data_error(&path.join("occupancy.pb"), e))?;
         }
         let backend_checkpoint = if descriptor.backend {
-            read_file(&path.join("backend.bin"))?
+            let asset = path.join("backend.bin");
+            let file = File::open(&asset).map_err(|e| data_error(&asset, e))?;
+            let checkpoint = crate::mapping_backend::BackendCheckpoint::open(file)
+                .and_then(|checkpoint| {
+                    crate::mapping_backend::validate_saved_checkpoint(&checkpoint)?;
+                    Ok(checkpoint)
+                }).map_err(|e| data_error(&asset, e))?;
+            Some(checkpoint)
         } else {
-            Vec::new()
+            None
         };
-        if descriptor.backend {
-            crate::mapping_backend::validate_saved_checkpoint(&backend_checkpoint)
-                .map_err(|e| data_error(&path.join("backend.bin"), e))?;
-        }
         let planar_checkpoint = if descriptor.planar {
             let bytes = read_file(&path.join("planar.bin"))?;
             nuwax_slam_2d_runtime::archive::grid_structure(&mut std::io::Cursor::new(&bytes))
@@ -353,8 +356,11 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), Status> {
 fn copy_file(source: &mut File, path: &Path, size: Option<u64>) -> Result<(), Status> {
     use std::io::{Seek, SeekFrom};
     source.seek(SeekFrom::Start(0)).map_err(write_error)?;
-    let mut target = File::create(path).map_err(write_error)?;
     let expected = size.unwrap_or(source.metadata().map_err(write_error)?.len());
+    copy_stream(source, path, expected)
+}
+fn copy_stream(source: impl Read, path: &Path, expected: u64) -> Result<(), Status> {
+    let mut target = File::create(path).map_err(write_error)?;
     let copied = std::io::copy(&mut source.take(expected), &mut target).map_err(write_error)?;
     if copied != expected {
         return Err(Status::data_loss("地图快照文件截断"));

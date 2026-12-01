@@ -274,8 +274,16 @@ pub fn encode_voxel_map_checkpoint(map: &VoxelMap) -> Result<Vec<u8>, String> {
 
 /// Append one complete checkpoint to an already budgeted outer payload.
 pub fn append_voxel_map_checkpoint(map: &VoxelMap, payload: &mut Vec<u8>) -> Result<(), String> {
-    validate_voxel_checkpoint_frame(map.frame)?;
     let encoded_len = voxel_map_checkpoint_encoded_len(map)?;
+    payload.try_reserve_exact(encoded_len).map_err(|error| {
+        format!("RAYTRACING_CHECKPOINT_INVALID: payload allocation failed: {error}")
+    })?;
+    write_voxel_map_checkpoint(map, payload)
+}
+
+/// 沿用既有顺序和记录格式，逐条向外层检查点写入。
+pub fn write_voxel_map_checkpoint(map: &VoxelMap, output: &mut impl std::io::Write) -> Result<(), String> {
+    validate_voxel_checkpoint_frame(map.frame)?;
     let voxel_count = u64::try_from(map.voxels.len()).map_err(|_| {
         "RAYTRACING_CHECKPOINT_INVALID: voxel count cannot be represented as u64".to_owned()
     })?;
@@ -294,25 +302,22 @@ pub fn append_voxel_map_checkpoint(map: &VoxelMap, payload: &mut Vec<u8>) -> Res
         validate_voxel_checkpoint_entry(&entry, map.frame, None)?;
     }
 
-    let original_len = payload.len();
-    payload.try_reserve_exact(encoded_len).map_err(|error| {
-        format!("RAYTRACING_CHECKPOINT_INVALID: payload allocation failed: {error}")
-    })?;
-    payload.extend_from_slice(&VOXEL_MAP_CHECKPOINT_MAGIC);
-    payload.extend_from_slice(&VOXEL_MAP_CHECKPOINT_SCHEMA_VERSION.to_le_bytes());
-    payload.extend_from_slice(&map.frame.to_le_bytes());
-    payload.extend_from_slice(&voxel_count.to_le_bytes());
-
+    let mut record = Vec::with_capacity(VOXEL_MAP_CHECKPOINT_ENTRY_BYTES);
+    record.extend_from_slice(&VOXEL_MAP_CHECKPOINT_MAGIC);
+    record.extend_from_slice(&VOXEL_MAP_CHECKPOINT_SCHEMA_VERSION.to_le_bytes());
+    record.extend_from_slice(&map.frame.to_le_bytes());
+    record.extend_from_slice(&voxel_count.to_le_bytes());
+    output.write_all(&record).map_err(|e| e.to_string())?;
     for (&key, voxel) in sorted_voxels {
-        let entry = voxel_checkpoint_entry(key, voxel);
-        encode_voxel_checkpoint_entry(payload, &entry);
+        record.clear();
+        encode_voxel_checkpoint_entry(&mut record, &voxel_checkpoint_entry(key, voxel));
+        output.write_all(&record).map_err(|e| e.to_string())?;
     }
-    debug_assert_eq!(payload.len(), original_len + encoded_len);
     Ok(())
 }
 
 pub fn decode_voxel_map_checkpoint(payload: &[u8], max_voxels: usize) -> Result<VoxelMap, String> {
-    decode_voxel_map_checkpoint_inner(payload, max_voxels, None)
+    decode_voxel_map_checkpoint_inner(&mut &payload[..], payload.len(), max_voxels, None)
 }
 
 pub fn decode_voxel_map_checkpoint_for_config(
@@ -320,29 +325,32 @@ pub fn decode_voxel_map_checkpoint_for_config(
     max_voxels: usize,
     config: &Config,
 ) -> Result<VoxelMap, String> {
-    config
-        .validate()
-        .map_err(|error| format!("RAYTRACING_CHECKPOINT_INVALID: invalid config: {error}"))?;
-    decode_voxel_map_checkpoint_inner(
-        payload,
-        max_voxels,
-        Some((config.min_health, config.max_health)),
-    )
+    read_voxel_map_checkpoint_for_config(&mut &payload[..], payload.len(), max_voxels, config)
+}
+
+/// 从外层已经界定长度的输入读取一张射线体素图。
+pub fn read_voxel_map_checkpoint_for_config(
+    source: &mut impl std::io::Read, length: usize, max_voxels: usize, config: &Config,
+) -> Result<VoxelMap, String> {
+    config.validate().map_err(|error| format!("RAYTRACING_CHECKPOINT_INVALID: invalid config: {error}"))?;
+    decode_voxel_map_checkpoint_inner(source, length, max_voxels, Some((config.min_health, config.max_health)))
 }
 
 fn decode_voxel_map_checkpoint_inner(
-    payload: &[u8],
-    max_voxels: usize,
+    source: &mut impl std::io::Read, length: usize, max_voxels: usize,
     health_bounds: Option<(VoxelHealth, VoxelHealth)>,
 ) -> Result<VoxelMap, String> {
-    if payload.len() < VOXEL_MAP_CHECKPOINT_HEADER_BYTES {
+    if length < VOXEL_MAP_CHECKPOINT_HEADER_BYTES {
         return Err(format!(
             "RAYTRACING_CHECKPOINT_INVALID: payload has {} bytes, shorter than the {}-byte header",
-            payload.len(),
+            length,
             VOXEL_MAP_CHECKPOINT_HEADER_BYTES
         ));
     }
 
+    let mut header = [0; VOXEL_MAP_CHECKPOINT_HEADER_BYTES];
+    source.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let payload = &header[..];
     let mut cursor = 0;
     let magic = read_checkpoint_array::<8>(payload, &mut cursor)?;
     if magic != VOXEL_MAP_CHECKPOINT_MAGIC {
@@ -366,16 +374,16 @@ fn decode_voxel_map_checkpoint_inner(
         ));
     }
     let expected_len = voxel_map_checkpoint_encoded_len_for_count(voxel_count_u64)?;
-    if payload.len() < expected_len {
+    if length < expected_len {
         return Err(format!(
             "RAYTRACING_CHECKPOINT_INVALID: payload has {} bytes, expected {expected_len}",
-            payload.len()
+            length
         ));
     }
-    if payload.len() > expected_len {
+    if length > expected_len {
         return Err(format!(
             "RAYTRACING_CHECKPOINT_INVALID: payload has {} trailing bytes",
-            payload.len() - expected_len
+            length - expected_len
         ));
     }
 
@@ -384,7 +392,9 @@ fn decode_voxel_map_checkpoint_inner(
         format!("RAYTRACING_CHECKPOINT_INVALID: voxel allocation failed: {error}")
     })?;
     for _ in 0..voxel_count {
-        let entry = decode_voxel_checkpoint_entry(payload, &mut cursor)?;
+        let mut record = [0; VOXEL_MAP_CHECKPOINT_ENTRY_BYTES];
+        source.read_exact(&mut record).map_err(|e| e.to_string())?;
+        let entry = decode_voxel_checkpoint_entry(&record, &mut 0)?;
         validate_voxel_checkpoint_entry(&entry, frame, health_bounds)?;
         let key = (entry.key[0], entry.key[1], entry.key[2]);
         let normal = entry
@@ -405,7 +415,6 @@ fn decode_voxel_map_checkpoint_inner(
             ));
         }
     }
-    debug_assert_eq!(cursor, expected_len);
     Ok(VoxelMap { voxels, frame })
 }
 

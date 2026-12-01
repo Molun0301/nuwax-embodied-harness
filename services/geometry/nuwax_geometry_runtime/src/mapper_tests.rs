@@ -848,7 +848,7 @@ async fn restored_checkpoint_accepts_later_live_frames() {
         2_000_000_000
     );
     assert!(later.cloud.revision > checkpoint.cloud.revision);
-    assert!(!later.backend_checkpoint.is_empty());
+    assert!(later.backend_checkpoint.is_some());
     resumed.shutdown().await.unwrap();
 }
 #[tokio::test]

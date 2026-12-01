@@ -146,7 +146,7 @@ impl MapperConfig {
 #[derive(Clone)]
 pub struct MapSnapshot {
     pub occupancy: Option<proto::OccupancyGrid>,
-    pub backend_checkpoint: Vec<u8>,
+    pub(crate) backend_checkpoint: Option<mapping_backend::BackendCheckpoint>,
     pub planar_checkpoint: Option<Vec<u8>>,
     pub planar_resume_unavailable_reason: Option<String>,
     pub map_from_odom: [f64; 16],
@@ -596,16 +596,8 @@ impl Worker {
             None
         } else {
             Some(
-                if let Some(snapshot) = snapshot
-                    .as_ref()
-                    .filter(|s| !s.backend_checkpoint.is_empty())
-                {
-                    mapping_backend::restore_mapping_kernel_checkpoint(
-                        config.backend,
-                        config.compute,
-                        &snapshot.backend_checkpoint,
-                    )
-                    .map_err(Status::failed_precondition)?
+                if let Some(checkpoint) = snapshot.as_ref().and_then(|s| s.backend_checkpoint.as_ref()) {
+                    checkpoint.restore(config.backend, config.compute).map_err(Status::failed_precondition)?
                 } else {
                     config.backend.into_kernel(config.compute.window_capacity)
                 },
@@ -1140,9 +1132,8 @@ impl Worker {
             backend_checkpoint: self
                 .kernel
                 .as_ref()
-                .map(mapping_backend::export_mapping_kernel_checkpoint)
-                .transpose()?
-                .unwrap_or_default(),
+                .map(mapping_backend::BackendCheckpoint::capture)
+                .transpose()?,
             planar_checkpoint: None,
             planar_resume_unavailable_reason: self.planar_resume_unavailable_reason.clone(),
             map_from_odom: isometry_matrix(&self.map_from_odom),

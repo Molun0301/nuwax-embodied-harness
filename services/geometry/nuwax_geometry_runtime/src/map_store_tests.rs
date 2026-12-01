@@ -55,7 +55,11 @@ async fn map_directory_round_trip_and_atomic_replacement_follow_source_name() {
     let loaded = store.load("源图").unwrap();
     assert_eq!(loaded.planar_resume_unavailable_reason, None);
     assert_eq!(loaded.occupancy, first.occupancy);
-    assert_eq!(loaded.backend_checkpoint, first.backend_checkpoint);
+    let mut saved_bytes = Vec::new();
+    let mut original_bytes = Vec::new();
+    loaded.backend_checkpoint.as_ref().unwrap().reader().read_to_end(&mut saved_bytes).unwrap();
+    first.backend_checkpoint.as_ref().unwrap().reader().read_to_end(&mut original_bytes).unwrap();
+    assert_eq!(saved_bytes, original_bytes);
     assert_eq!(loaded.cloud.display, first.cloud.display);
     assert!(loaded.cloud.fine_archive.is_some());
     assert!(loaded.cloud.dense.is_some());

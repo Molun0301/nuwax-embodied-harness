@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 
 _INDEX_VERSION = 2
 _ANCHOR_CACHE_FILES = 256
+_ANCHOR_BYTES = 256
 _RAW_READER_FILES = 8
 _INDEX_MAX_BYTES = 2 * 1024 * 1024 * 1024
 _LOGGER = logging.getLogger("nuwax.log_index")
@@ -332,9 +333,12 @@ class PersistentLogIndex:
 
     @staticmethod
     def _anchors(handle, size):
-        from . import logs as protocol
         # 原始边界仅在拥有方私有RAM中保留，绝不写入派生数据库。
-        return protocol._file_anchors(handle, size)
+        length = min(size, _ANCHOR_BYTES)
+        handle.seek(0)
+        prefix = handle.read(length)
+        handle.seek(size - length)
+        return prefix, handle.read(length)
 
     def _cached_anchors(self, file_key, version):
         value = self._anchor_cache.get(file_key)

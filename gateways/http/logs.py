@@ -1,25 +1,18 @@
 """统一日志历史查询与导出。路由使用独立查询进程，按记录游标翻页。"""
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from contextlib import asynccontextmanager, ExitStack
-import asyncio
+from datetime import datetime, timedelta, timezone
+from contextlib import asynccontextmanager
 import multiprocessing
 import base64
-from collections import OrderedDict
 import heapq
-from itertools import islice
 import json
 import os
 from pathlib import Path
 import re
 import sys
 import threading
-from typing import Iterator, Optional
-
-from fastapi import APIRouter, Query
-from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import Response
+from typing import Optional
 
 from core.logging_utils import _redact_sensitive_text, _is_sensitive_key
 from core.process_title import set_process_title
@@ -28,7 +21,9 @@ _TEXT_LINE = re.compile(r"^(?P<timestamp>\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d[,.]\d
 _RUST_LINE = re.compile(r"^(?P<timestamp>\d{4}-\d\d-\d\dT\S+)\s+(?P<level>TRACE|DEBUG|INFO|WARN|ERROR)\s+(?P<message>.*)$")
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 _EXCEPTION_LINE = re.compile(r"^[\w.]+(?:Error|Exception|Interrupt|Exit|Warning):")
+_LOG_WRITE_ORDER_TOLERANCE = timedelta(seconds=60)
 _RECENT_FILE_BYTES = 256 * 1024
+_LOG_SOURCES = frozenset({"python", "rust", "native"})
 _COMPONENT_LOGS = ("motion_guard", "nav_stack", "geometry", "person_follow", "gateway", "video")
 
 
@@ -50,26 +45,6 @@ def _reverse_open_lines(handle, start: int, end: int):
                 yield offset + 1, raw.decode("utf-8", errors="replace"), offset + 1 + len(raw) < end
     if pending.strip():
         yield start, pending.decode("utf-8", errors="replace"), start + len(pending) < end
-
-
-def _reverse_lines(path: Path, skipped_prefixes=None) -> Iterator[tuple[int, str, os.stat_result]]:
-    """从文件尾部分块读取；历史大文件不会被一次读入内存。"""
-    try:
-        with path.open("rb") as handle:
-            opened_stat = os.fstat(handle.fileno())
-            start = 0
-            starts_at_line = True
-            if skipped_prefixes is not None and opened_stat.st_size > _RECENT_FILE_BYTES:
-                skipped_prefixes.add(path)
-                start = opened_stat.st_size - _RECENT_FILE_BYTES
-                handle.seek(start - 1)
-                starts_at_line = handle.read(1) == b"\n"
-            for offset, raw, _complete in _reverse_open_lines(handle, start, opened_stat.st_size):
-                if offset != start or starts_at_line:
-                    yield offset, raw, opened_stat
-    except FileNotFoundError:
-        # 容量轮转恰好发生时，下一轮查询会从当前文件列表继续。
-        return
 
 
 def _parse_entry(raw: str, *, identity: str, fallback_time: Optional[str]) -> Optional[dict]:
@@ -159,37 +134,40 @@ def _log_paths(log_file: str, log_dir: str = "") -> list[list[Path]]:
 
 
 def _time_key(value: str) -> str:
+    value = str(value)
+    if (len(value) == 32 and value[4] == "-" and value[5].isdecimal() and value[7] == "-"
+            and value[10] == "T" and value[13] == ":" and value[16] == ":"
+            and value[19] == "." and value.endswith("+00:00")):
+        return value
     try:
-        timestamp = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        timestamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
         return timestamp.astimezone(timezone.utc).isoformat(timespec="microseconds")
-    except (ValueError, TypeError):
-        return str(value)
+    except ValueError:
+        return value
 
 
 def _entry_key(entry: dict) -> tuple[str, str]:
     return _time_key(entry["timestamp"]), str(entry["id"])
 
 
-def _component_entries(paths: list[Path], seen_files: set, skipped_prefixes=None):
-    for path in paths:
-        fallback_time = None
-        continuation = []
-        for offset, raw, stat in _reverse_lines(path, skipped_prefixes):
-            if fallback_time is None:
-                identity = (stat.st_dev, stat.st_ino)
-                if identity in seen_files:
-                    break
-                seen_files.add(identity)
-                fallback_time = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
-            identity = f"{stat.st_dev:020}:{stat.st_ino:020}:{offset:020}"
-            entry = _parse_entry(raw, identity=identity, fallback_time=fallback_time)
-            if entry is None:
-                continuation.append(raw)
-                continue
-            if continuation:
-                entry["exception"] = "\n".join(reversed(continuation))
-                continuation.clear()
-            yield entry
+def _file_entries(handle, stat, start):
+    continuation = []
+    identity_prefix = f"{stat.st_dev:020}:{stat.st_ino:020}:"
+    starts_at_line = True
+    if start:
+        handle.seek(start - 1)
+        starts_at_line = handle.read(1) == b"\n"
+    for offset, raw, _complete in _reverse_open_lines(handle, start, stat.st_size):
+        if offset == start and not starts_at_line:
+            continue
+        entry = _parse_entry(raw, identity=f"{identity_prefix}{offset:020}", fallback_time=None)
+        if entry is None:
+            continuation.append(raw)
+            continue
+        if continuation:
+            entry["exception"] = "\n".join(reversed(continuation))
+            continuation.clear()
+        yield offset, entry
 
 
 def _encode_cursor(entry: dict) -> str:
@@ -215,13 +193,12 @@ class _LogFilter:
         self.valid = not before or self.cursor is not None or bool(self.timestamp_before)
         self.levels = {"warning" if item.strip().lower() == "warn" else item.strip().lower() for item in level.split(",") if item.strip()}
         self.source, self.component, self.search = source, component.casefold(), query.casefold()
-        self.search_token = max(re.findall(r"[^\W_]+", self.search), key=len, default="")
         self.request_id, self.task_id = request_id, task_id
 
     def before_key(self, key):
         return not ((self.cursor and key >= self.cursor) or (self.timestamp_before and key[0] >= self.timestamp_before))
 
-    def matches(self, entry, redacted_entry=None):
+    def matches(self, entry):
         return not (
             (self.levels and entry["level"] not in self.levels)
             or (self.source and entry["source"] != self.source)
@@ -229,7 +206,7 @@ class _LogFilter:
             or (self.request_id and entry["request_id"] != self.request_id)
             or (self.task_id and entry["task_id"] != self.task_id)
             or (self.search and self.search not in json.dumps(
-                _redact_entry(entry) if redacted_entry is None else redacted_entry,
+                _redact_entry(entry),
                 ensure_ascii=False).casefold())
         )
 
@@ -241,441 +218,120 @@ def _page_result(entries, sources, limit, *, cursor_expired=False, already_redac
             "has_more": has_more, "sources": sorted(sources), "cursor_expired": cursor_expired}
 
 
+def _log_files(log_file, log_dir, recent):
+    files = []
+    for rank, path in enumerate(path for family in _log_paths(log_file, log_dir) for path in family):
+        if not recent:
+            files.append((rank, path, 0))
+            continue
+        try:
+            mtime = path.stat().st_mtime_ns
+        except FileNotFoundError:
+            continue
+        files.append((rank, path, mtime))
+    if recent:
+        files.sort(key=lambda item: -item[2])
+    return files
+
+
 def _scan_logs(log_file: str, *, log_dir: str = "", limit: int = 200, before: str = "", level: str = "", source: str = "",
                component: str = "", query: str = "", request_id: str = "", task_id: str = "",
-               recent: bool = False) -> dict:
-    """按源时间和标识全局排序，仅保留页容量；线程写入造成的文件内乱序也不会漏页。"""
-    sources = set()
-    skipped_prefixes = set() if recent else None
+               recent: bool = False, tail_only: bool = False) -> dict:
+    """普通页按修改时间剪枝，历史查询可沿同一排序规则扫描全量。"""
     matcher = _LogFilter(before, level, source, component, query, request_id, task_id)
     if not matcher.valid:
         return _page_result([], set(), limit, cursor_expired=True)
 
-    def candidates():
-        seen_files = set()
-        for paths in _log_paths(log_file, log_dir):
-            for entry in _component_entries(paths, seen_files, skipped_prefixes):
-                key = _entry_key(entry) if matcher.cursor or matcher.timestamp_before else None
-                if key is not None and not matcher.before_key(key):
-                    continue
-                sources.add(str(entry["source"]))
-                if matcher.matches(entry):
-                    yield key or _entry_key(entry), entry
-
-    # 不假定多线程写入的单个文件严格有序，选择最近一页而不把全量日志载入内存。
-    entries = [entry for _, entry in heapq.nlargest(limit + 1, candidates(), key=lambda item: item[0])]
-    result = _page_result(entries, sources, limit)
-    if skipped_prefixes and result["next_before"]:
+    sources, seen_files = set(), set()
+    selected = []
+    omitted_prefix = False
+    capacity = limit + 1
+    cutoff_time, cutoff_with_tolerance = "", ""
+    for rank, path, mtime in _log_files(log_file, log_dir, recent):
+        below_page = False
+        if recent and selected and len(selected) == capacity:
+            # 归档复制可能只保留到整秒，向上取下一秒作为单调上界。
+            upper = datetime.fromtimestamp(mtime // 1_000_000_000 + 1, timezone.utc).isoformat(timespec="microseconds")
+            below_page = upper < selected[0][0][0]
+            if below_page and _LOG_SOURCES <= sources:
+                break
+        try:
+            handle = path.open("rb")
+        except FileNotFoundError:
+            # 轮转期间已从目录消失的文件在下一次查询重新发现。
+            continue
+        with handle:
+            stat = os.fstat(handle.fileno())
+            identity = (stat.st_dev, stat.st_ino)
+            if identity in seen_files:
+                continue
+            seen_files.add(identity)
+            fallback_time = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
+            fallback_key = _time_key(fallback_time)
+            fallback_before = matcher.before_key((fallback_key, ""))
+            # 监督者的标准输出日志可以混合原始文本，结构化组件日志写入时带时间。
+            has_untimed = path.name.partition(".log")[0] in _COMPONENT_LOGS
+            start = max(0, stat.st_size - _RECENT_FILE_BYTES) if tail_only else 0
+            omitted_prefix = omitted_prefix or bool(start)
+            for offset, entry in _file_entries(handle, stat, start):
+                stamp = entry["timestamp"]
+                if stamp is None:
+                    has_untimed = True
+                    entry["timestamp"] = fallback_time
+                    timestamp = fallback_key
+                else:
+                    timestamp = _time_key(stamp)
+                key = (timestamp, str(entry["id"]))
+                if matcher.before_key(key):
+                    sources.add(str(entry["source"]))
+                    if (not below_page and (len(selected) < capacity or (selected and key >= selected[0][0]))
+                            and matcher.matches(entry)):
+                        item = (key, -rank, offset, entry)
+                        if len(selected) < capacity:
+                            heapq.heappush(selected, item)
+                        elif selected and item[:3] > selected[0][:3]:
+                            heapq.heapreplace(selected, item)
+                if recent and selected and len(selected) == capacity and _LOG_SOURCES <= sources:
+                    if below_page:
+                        break
+                    boundary = selected[0][0][0]
+                    # 未记时间的行使用文件时间，可能夹在更早的结构化记录中。
+                    if timestamp < boundary and (not has_untimed or not fallback_before or fallback_key < boundary):
+                        if cutoff_time != boundary:
+                            cutoff_time = boundary
+                            try:
+                                cutoff_with_tolerance = (datetime.fromisoformat(boundary) - _LOG_WRITE_ORDER_TOLERANCE
+                                                         ).isoformat(timespec="microseconds")
+                            except ValueError:
+                                cutoff_with_tolerance = ""
+                        if timestamp < cutoff_with_tolerance:
+                            break
+    result = _page_result([entry for _, _, _, entry in sorted(selected, reverse=True)], sources, limit)
+    if omitted_prefix and result["next_before"]:
         result["has_more"] = True
     return result
 
 
-_LOG_CACHE_MAX_QUERIES = 4
-_LOG_CACHE_MAX_FILES = 64
-_LOG_CACHE_MAX_BYTES = 16 * 1024 * 1024
-_LOG_CACHE_PAGE_SIZE = 200
-_LOG_CACHE_ANCHOR_BYTES = 256
-_LOG_QUERY_CACHE = OrderedDict()
-_LOG_QUERY_CACHE_LOCK = threading.Lock()
+query_logs = _scan_logs
 
 
 class _LogSnapshotChanged(Exception):
-    """读取期间旧字节范围发生变化，交回完整扫描处理。"""
-
-
-class _LogCacheFull(Exception):
-    """候选索引已达到保留容量，交回原有完整扫描。"""
-
-
-class _LogCacheBudget:
-    def __init__(self, existing_bytes):
-        # 包含查询登记容器；旧快照在事务提交前仍由读者持有。
-        self.used = existing_bytes + 16 * 1024
-
-    def retain(self, size):
-        if self.used + size > _LOG_CACHE_MAX_BYTES:
-            raise _LogCacheFull()
-        self.used += size
-
-    def release(self, size):
-        self.used -= size
-
-
-def _file_anchors(handle, size):
-    """核对旧文件头和追加边界，识别通常的覆盖及截断后增长。"""
-    length = min(size, _LOG_CACHE_ANCHOR_BYTES)
-    handle.seek(0)
-    prefix = handle.read(length)
-    handle.seek(size - length)
-    return prefix, handle.read(length)
-
-
-class _FileLogIndex:
-    def __init__(self):
-        self.stat = None
-        self.path = None
-        self.tail_start = 0
-        self.mutable = []
-        self.heap = []
-        self.untimed_heap = []
-        self.sources = set()
-        self.mutable_sources = set()
-        self.ordered = ()
-        self.untimed_ordered = ()
-        self.heap_bytes = 0
-        self.source_bytes = 0
-        self.cache_bytes = 0
-        self.requires_full_refresh = False
-        self.fallback_time = ""
-        self.anchors = (b"", b"")
-
-    def refresh(self, handle, stat, path, matcher, capacity, budget=None):
-        old = self.stat
-        if old is not None and (old.st_size, old.st_mtime_ns, old.st_ctime_ns) == (stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns):
-            self.path = path
-            return False
-        unchanged_content = bool(old and old.st_size == stat.st_size and old.st_mtime_ns == stat.st_mtime_ns and self.path != path)
-        append = bool(old and stat.st_size > old.st_size and not self.requires_full_refresh)
-        if (append or unchanged_content) and _file_anchors(handle, old.st_size) != self.anchors:
-            append = unchanged_content = False
-        if unchanged_content:
-            self.stat, self.path = stat, path
-            return False
-        budget = budget or _LogCacheBudget(0)
-        # 为局部堆、来源集合和容量记账容器预留空间，不等全部文件完成才限额。
-        budget.retain(16 * 1024)
-        retained_sizes = {}
-        anchors = _file_anchors(handle, stat.st_size)
-        start = self.tail_start if append else 0
-        heap = list(self.heap) if append else []
-        untimed_heap = list(self.untimed_heap) if append else []
-        heap_bytes = self.heap_bytes if append else 0
-        sources = set(self.sources) if append else set()
-        budget.retain(sys.getsizeof(sources))
-        source_bytes = self.source_bytes if append else 0
-        requires_full_refresh = False
-        mutable = []
-        mutable_sources = set()
-        mutable_bytes = 0
-        mutable_source_bytes = 0
-        fallback_time = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
-        fallback_key = _time_key(fallback_time)
-        continuation = []
-        complete_header_seen = False
-        next_tail_start = 0
-        identity_prefix = f"{stat.st_dev:020}:{stat.st_ino:020}:"
-        restrict_time = matcher.cursor or matcher.timestamp_before
-        timestamp_affects_match = restrict_time or matcher.search
-        for offset, raw, complete in _reverse_open_lines(handle, start, stat.st_size):
-            identity = f"{identity_prefix}{offset:020}"
-            entry = _parse_entry(raw, identity=identity, fallback_time=None)
-            if entry is None:
-                continuation.append(raw)
-                continue
-            if continuation:
-                entry["exception"] = "\n".join(reversed(continuation))
-                continuation.clear()
-            untimed = entry["timestamp"] is None
-            moves_with_file = untimed and not timestamp_affects_match and complete_header_seen
-            if untimed:
-                entry["timestamp"] = fallback_time
-                key = ("" if moves_with_file else fallback_key, str(entry["id"]))
-            else:
-                key = _entry_key(entry) if restrict_time else None
-            before = key is None or matcher.before_key(key)
-            if not complete_header_seen:
-                # 无换行末行以后可能变成异常续行，连同前一个完整头一起回读。
-                if before:
-                    source = str(entry["source"])
-                    if source not in mutable_sources:
-                        previous_container_size = sys.getsizeof(mutable_sources)
-                        mutable_sources.add(source)
-                        size = sys.getsizeof(source)
-                        budget.retain(size + sys.getsizeof(mutable_sources) - previous_container_size)
-                        mutable_source_bytes += size
-                    item = _matched_cached_item(entry, key, offset, matcher)
-                    if item is not None:
-                        budget.retain(item[3])
-                        mutable_bytes += item[3]
-                        mutable.append(item)
-                if complete:
-                    complete_header_seen = True
-                    next_tail_start = offset
-                continue
-            # 时间参加筛选时，修改时间变化可以改变哪些旧条目匹配。
-            requires_full_refresh = requires_full_refresh or bool(untimed and timestamp_affects_match)
-            if before:
-                source = str(entry["source"])
-                if source not in sources:
-                    previous_container_size = sys.getsizeof(sources)
-                    sources.add(source)
-                    size = sys.getsizeof(source)
-                    budget.retain(size + sys.getsizeof(sources) - previous_container_size)
-                    source_bytes += size
-                # 未记录时间的条目一起随文件修改时间移动，单独保留其最新候选。
-                targets = untimed_heap if moves_with_file else heap
-                if len(targets) >= capacity:
-                    key = key or _entry_key(entry)
-                    if (key, offset) <= targets[0][:2]:
-                        continue
-                item = _matched_cached_item(entry, key, offset, matcher, omit_timestamp=moves_with_file)
-                if item is not None:
-                    size = item[3]
-                    if len(targets) < capacity:
-                        budget.retain(size)
-                        retained_sizes[offset] = size
-                        heapq.heappush(targets, item)
-                        heap_bytes += size
-                    else:
-                        # 本轮新候选被淘汰即退回预算；旧快照对象仍保守计入。
-                        budget.release(retained_sizes.pop(targets[0][1], 0))
-                        budget.retain(size)
-                        retained_sizes[offset] = size
-                        replaced = heapq.heapreplace(targets, item)
-                        heap_bytes += size - replaced[3]
-        finished = os.fstat(handle.fileno())
-        if finished.st_size < stat.st_size:
-            raise _LogSnapshotChanged("文件在索引期间被截断")
-        if finished.st_size == stat.st_size and (finished.st_mtime_ns, finished.st_ctime_ns) != (stat.st_mtime_ns, stat.st_ctime_ns):
-            raise _LogSnapshotChanged("固定大小文件的修改/元数据时间在索引期间变化")
-        if _file_anchors(handle, stat.st_size) != anchors:
-            raise _LogSnapshotChanged("文件头或读取边界在索引期间被覆盖")
-        ordered = tuple(sorted(heap + mutable, key=lambda item: item[:2], reverse=True))
-        cache_bytes = (16 * 1024 + heap_bytes + source_bytes + mutable_bytes + mutable_source_bytes
-                       + sys.getsizeof(sources) + sys.getsizeof(mutable_sources))
-        self.heap, self.sources, self.mutable = heap, sources, mutable
-        self.untimed_heap = untimed_heap
-        self.untimed_ordered = tuple(sorted(untimed_heap, key=lambda item: item[:2], reverse=True))
-        self.fallback_time = fallback_time
-        self.mutable_sources = mutable_sources
-        self.ordered = ordered
-        self.heap_bytes, self.source_bytes = heap_bytes, source_bytes
-        self.cache_bytes = cache_bytes
-        self.requires_full_refresh = requires_full_refresh
-        self.tail_start = next_tail_start
-        self.anchors = anchors
-        self.stat, self.path = stat, path
-        return True
-
-    def candidates(self, matcher, sources, budget=None):
-        for contribution in (self.sources, self.mutable_sources):
-            previous_size = sys.getsizeof(sources)
-            sources.update(contribution)
-            if budget is not None:
-                budget.retain(sys.getsizeof(sources) - previous_size)
-        if not self.untimed_ordered:
-            return self.ordered
-        fallback_key = _time_key(self.fallback_time)
-        prefix = b'{"timestamp":' + json.dumps(self.fallback_time).encode("ascii") + b","
-        untimed = (((fallback_key, key[1]), offset, prefix + encoded[1:], size)
-                   for key, offset, encoded, size in self.untimed_ordered)
-        return heapq.merge(self.ordered, untimed, key=lambda item: item[:2], reverse=True)
-
-
-def _cache_size(value):
-    """估算实际保留对象容量；不把文件大小或记录条数当作内存容量。"""
-    pending, seen, size = [value], set(), 0
-    while pending:
-        item = pending.pop()
-        if id(item) in seen:
-            continue
-        seen.add(id(item))
-        size += sys.getsizeof(item)
-        if isinstance(item, dict):
-            pending.extend(item.keys())
-            pending.extend(item.values())
-        elif isinstance(item, (tuple, list, set)):
-            pending.extend(item)
-        elif isinstance(item, _FileLogIndex):
-            pending.append(vars(item))
-    return size
-
-
-def _matched_cached_item(entry, key, offset, matcher, *, omit_timestamp=False):
-    """只缓存脱敏后的紧凑字节，避免各查询重复保留大量字典与字符串对象。"""
-    # 脱敏用星号替换敏感内容，无法产生新的字母数字子串。
-    if matcher.search_token and matcher.search_token not in json.dumps(entry, ensure_ascii=False).casefold():
-        return None
-    redacted = _redact_entry(entry) if matcher.search else None
-    if not matcher.matches(entry, redacted):
-        return None
-    if redacted is None:
-        redacted = _redact_entry(entry)
-    if omit_timestamp:
-        del redacted["timestamp"]
-    encoded = json.dumps(redacted, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    key = key or _entry_key(entry)
-    size = _cache_size((key, offset, encoded)) + 64
-    return key, offset, encoded, size
-
-
-def _read_cold_log_file(arguments):
-    descriptor, stat, path, matcher = arguments
-    with os.fdopen(os.dup(descriptor), "rb") as handle:
-        index = _FileLogIndex()
-        index.refresh(handle, stat, path, matcher, _LOG_CACHE_PAGE_SIZE + 1)
-        return index
-
-
-def _encode_cached_page(items, sources):
-    """拼接已脱敏候选，不重新解析、脱敏或深拷贝历史记录。"""
-    chunks = [b'{"entries":[']
-    for index, item in enumerate(items):
-        if index:
-            chunks.append(b",")
-        chunks.append(item[2])
-    chunks.extend((b'],"sources":', json.dumps(sorted(sources), ensure_ascii=False).encode("utf-8"), b"}"))
-    return b"".join(chunks)
-
-
-class _LogQueryIndex:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.files = {}
-        self.order = ()
-        self.response = None
-        self.files_bytes = 0
-        self.response_bytes = 0
-        self.cache_bytes = 0
-
-    def read(self, log_file, log_dir, limit, matcher, parallel=False):
-        with self.lock:
-            try:
-                with ExitStack() as opened:
-                    return self._read_files(log_file, log_dir, limit, matcher, parallel, opened)
-            except _LogCacheFull:
-                self.files.clear()
-                self.order = ()
-                self.response = None
-                self.files_bytes = self.response_bytes = 0
-                self.cache_bytes = 0
-                return None
-
-    def _read_files(self, log_file, log_dir, limit, matcher, parallel, opened):
-        cached_response = self.response
-        cached_response_bytes = self.response_bytes
-        # 某文件刷新后其它文件可能失败；已持有本索引的等待者也须重建页面。
-        self.response = None
-        self.response_bytes = 0
-        budget = _LogCacheBudget(self.files_bytes + cached_response_bytes)
-        seen, order, changed = set(), [], False
-        pending = {}
-        for paths in _log_paths(log_file, log_dir):
-            for path in paths:
-                try:
-                    with ExitStack() as entry:
-                        handle = entry.enter_context(path.open("rb"))
-                        stat = os.fstat(handle.fileno())
-                        identity = (stat.st_dev, stat.st_ino)
-                        if identity in seen:
-                            continue
-                        seen.add(identity)
-                        order.append(identity)
-                        if len(seen) > _LOG_CACHE_MAX_FILES:
-                            self.files.clear()
-                            self.response = None
-                            self.files_bytes = self.response_bytes = 0
-                            self.cache_bytes = 0
-                            return None
-                        index = self.files.setdefault(identity, _FileLogIndex())
-                        if parallel and index.stat is None:
-                            # 冷文件用预先打开的描述符，轮转仍按本轮已经打开的文件读取。
-                            opened.enter_context(entry.pop_all())
-                            pending[identity] = (handle.fileno(), stat, str(path), matcher)
-                            continue
-                        previous_bytes = index.cache_bytes
-                        previous_budget = budget.used
-                        try:
-                            changed = index.refresh(handle, stat, str(path), matcher, _LOG_CACHE_PAGE_SIZE + 1, budget) or changed
-                        finally:
-                            self.files_bytes += index.cache_bytes - previous_bytes
-                            self.cache_bytes = self.files_bytes
-                            # refresh返回后旧局部堆已释放；缓存页独立持有字节，不引用旧候选。
-                            # 只在单文件构建时保留新旧峰值，不能把已释放快照累计到后续文件。
-                            budget.used = previous_budget - previous_bytes + index.cache_bytes
-                except FileNotFoundError:
-                    continue
-        if pending:
-            count = min(len(pending), os.cpu_count() or 1, 2)
-            context = multiprocessing.get_context("fork")
-            with context.Pool(count, initializer=os.nice, initargs=(10,)) as pool:
-                for identity, index in zip(pending, pool.imap(_read_cold_log_file, pending.values())):
-                    budget.retain(index.cache_bytes)
-                    self.files[identity] = index
-                    self.files_bytes += index.cache_bytes
-            changed = True
-        changed = changed or tuple(order) != self.order
-        removed_bytes = sum(index.cache_bytes for identity, index in self.files.items() if identity not in seen)
-        self.files_bytes -= removed_bytes
-        self.files = {identity: self.files[identity] for identity in order}
-        budget.release(removed_bytes)
-        self.order = tuple(order)
-        if changed or cached_response is None:
-            sources = set()
-            # 先汇总全部文件来源，再惰性取一页；未取到的文件不能丢失来源贡献。
-            candidates = [self.files[identity].candidates(matcher, sources, budget) for identity in order]
-            selected = list(islice(heapq.merge(*candidates, key=lambda item: item[0], reverse=True), _LOG_CACHE_PAGE_SIZE + 1))
-            # 缓存最大普通页的紧凑字节；数量变化共用文件索引，返回时才解码独立对象。
-            self.response_bytes = 16 * 1024 + sum(len(item[2]) + 1 for item in selected) + sum(sys.getsizeof(source) + 64 for source in sources)
-            budget.retain(2 * self.response_bytes)
-            self.response = _encode_cached_page(selected, sources)
-        else:
-            self.response = cached_response
-            self.response_bytes = cached_response_bytes
-        self.cache_bytes = 16 * 1024 + self.files_bytes + self.response_bytes
-        decoded = json.loads(self.response)
-        return _page_result(decoded["entries"], decoded["sources"], limit, already_redacted=True)
-
-
-def query_logs(log_file: str, *, log_dir: str = "", limit: int = 200, before: str = "", level: str = "", source: str = "",
-               component: str = "", query: str = "", request_id: str = "", task_id: str = "",
-               parallel: bool = False) -> dict:
-    """最近四种普通页查询按文件增量更新；追加不再使全部历史失去缓存。"""
-    if limit > _LOG_CACHE_PAGE_SIZE or limit < 1:
-        return _scan_logs(log_file, log_dir=log_dir, limit=limit, before=before, level=level, source=source,
-                          component=component, query=query, request_id=request_id, task_id=task_id)
-    matcher = _LogFilter(before, level, source, component, query, request_id, task_id)
-    if not matcher.valid:
-        return _page_result([], set(), limit, cursor_expired=True)
-    signature = (log_file, log_dir, before, level, source, component, query, request_id, task_id)
-    with _LOG_QUERY_CACHE_LOCK:
-        index = _LOG_QUERY_CACHE.setdefault(signature, _LogQueryIndex())
-        _LOG_QUERY_CACHE.move_to_end(signature)
-        while len(_LOG_QUERY_CACHE) > _LOG_CACHE_MAX_QUERIES:
-            _LOG_QUERY_CACHE.popitem(last=False)
-    try:
-        result = index.read(log_file, log_dir, limit, matcher, parallel)
-    except _LogSnapshotChanged:
-        with _LOG_QUERY_CACHE_LOCK:
-            if _LOG_QUERY_CACHE.get(signature) is index:
-                _LOG_QUERY_CACHE.pop(signature)
-        result = None
-    except Exception:
-        with _LOG_QUERY_CACHE_LOCK:
-            if _LOG_QUERY_CACHE.get(signature) is index:
-                _LOG_QUERY_CACHE.pop(signature)
-        raise
-    with _LOG_QUERY_CACHE_LOCK:
-        while _LOG_QUERY_CACHE and sum(item.cache_bytes for item in _LOG_QUERY_CACHE.values()) > _LOG_CACHE_MAX_BYTES:
-            _LOG_QUERY_CACHE.popitem(last=False)
-    if result is None:
-        return _scan_logs(log_file, log_dir=log_dir, limit=limit, before=before, level=level, source=source,
-                          component=component, query=query, request_id=request_id, task_id=task_id)
-    return result
+    """持久索引读取期间旧字节范围发生变化。"""
 
 
 def _render_log_response(log_file, options, export_format, *, reader=None, recent_page=False):
-    if recent_page and export_format is None and not any(options.get(key) for key in
-            ("before", "level", "source", "component", "query", "request_id", "task_id")):
-        # 首屏只读各文件的末尾。历史翻页、筛选和导出仍走同一套持久索引。
-        result = _scan_logs(log_file, **options, recent=True)
-    elif (recent_page and export_format is None and not options.get("before")
-          and options.get("limit", _LOG_CACHE_PAGE_SIZE) <= _LOG_CACHE_PAGE_SIZE
-          and (options.get("level") or options.get("query"))):
-        # 首个筛选页精确扫描记录，并复用按文件维护的有界候选缓存。
-        result = query_logs(log_file, **options, parallel=True)
+    read = _scan_logs if reader is None else reader
+    if recent_page and export_format is None:
+        if not any(options.get(key) for key in ("source", "component", "query", "request_id", "task_id")):
+            # 不带筛选的控制台概览仍只读取固定字节的最新尾段。
+            tail_only = not options.get("before") and not options.get("level")
+            result = _scan_logs(log_file, **options, recent=not tail_only, tail_only=tail_only)
+        elif not options.get("before") and (options.get("level") or options.get("query")):
+            result = _scan_logs(log_file, **options)
+        else:
+            result = read(log_file, **options)
     else:
-        result = (query_logs if reader is None else reader)(log_file, **options)
+        result = read(log_file, **options)
     if export_format is None:
         return json.dumps(result, ensure_ascii=False, separators=(",", ":")).encode("utf-8"), {}
     rows = reversed(result["entries"])
@@ -692,24 +348,32 @@ def _render_log_response(log_file, options, export_format, *, reader=None, recen
 
 def _log_query_process(connection):
     """只读取日志并维护派生索引；不构造设备、网关运行时或业务服务。"""
-    from .log_index import LogHistoryReader
     set_process_title("nuwax-log-query")
     if hasattr(os, "nice"):
         os.nice(10)  # 历史扫描让出调度优先级，给实时采集和交付保留余量。
-    reader = LogHistoryReader()
+    reader = None
+
+    def read_history(log_file, **options):
+        nonlocal reader
+        if reader is None:
+            from .log_index import LogHistoryReader
+            reader = LogHistoryReader()
+        return reader.query(log_file, **options)
+
     try:
         while True:
             request = connection.recv()
             if request is None:
                 return
             try:
-                connection.send((True, _render_log_response(*request, reader=reader.query, recent_page=True)))
+                connection.send((True, _render_log_response(*request, reader=read_history, recent_page=True)))
             except Exception as error:
                 connection.send((False, f"{type(error).__name__}: {error}"))
     except (EOFError, BrokenPipeError):
         pass
     finally:
-        reader.close()
+        if reader is not None:
+            reader.close()
         connection.close()
 
 
@@ -760,6 +424,8 @@ class _LogQueryWorker:
         raise RuntimeError("日志查询已随网关关闭")
 
     async def query(self, log_file, options, export_format=None):
+        import asyncio
+
         if self._slot is None:
             self._slot = asyncio.Semaphore(1)
         await self._slot.acquire()
@@ -797,8 +463,12 @@ class _LogQueryWorker:
             self._process = self._connection = None
 
 
-def build_logs_router(runtime, access_manager=None) -> APIRouter:
+def build_logs_router(runtime, access_manager=None):
     """沿用控制台访问边界，独立查询进程随路由生命周期关闭。"""
+    from fastapi import APIRouter, Query
+    from fastapi.concurrency import run_in_threadpool
+    from fastapi.responses import Response
+
     worker = _LogQueryWorker()
     @asynccontextmanager
     async def lifespan(app):

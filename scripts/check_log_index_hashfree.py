@@ -38,7 +38,7 @@ def digest_guard():
         yield
 
 
-# 不执行gateways.http.__init__，避免它导入真实网关/settings及读取.env。
+# 在隔离包内对账查询和索引模块。
 PACKAGE = '_isolated_log_checks'
 package = types.ModuleType(PACKAGE); package.__path__ = [str(ROOT / 'gateways/http')]
 sys.modules[PACKAGE] = package
@@ -72,7 +72,6 @@ class LogIndexChecks(unittest.TestCase):
         self.log = self.root / 'main.log'
         self.log.write_text('')
         self.index = PersistentLogIndex(str(self.log), str(self.root)); self.addCleanup(self.index.close)
-        with protocol._LOG_QUERY_CACHE_LOCK: protocol._LOG_QUERY_CACHE.clear()
 
     def write(self, entries, *, path=None, append=False):
         with (path or self.log).open('a' if append else 'w', encoding='utf-8') as stream:
@@ -127,7 +126,7 @@ class LogIndexChecks(unittest.TestCase):
         self.assertNotEqual(before['entries'], after['entries'])
         self.assertTrue(after['has_more'])
 
-        options = {'log_dir': str(self.root), 'limit': 201, 'level': 'WARN'}
+        options = {'log_dir': str(self.root), 'limit': 201, 'component': 'synthetic.worker'}
         with patch.object(self.index, 'query', wraps=self.index.query) as history:
             encoded, _ = protocol._render_log_response(str(self.log), options, None,
                 reader=history, recent_page=True)

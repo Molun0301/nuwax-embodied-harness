@@ -585,10 +585,7 @@ def _distance_to_boundary(point, polygon) -> float:
 
 def _public_space(space):
     """界面只序列化所需轮廓，不先展开再丢弃内部栅格索引。"""
-    return space.model_dump(mode="json", exclude={
-        "boundary": {"metadata": {"room_geometry"}},
-        "metadata": {"navigable", "non_navigable_reason"},
-    })
+    return space.model_dump(mode="json", exclude={"boundary": {"metadata": {"room_geometry"}}})
 
 
 def _consistent_visual_votes(result, images, winner):

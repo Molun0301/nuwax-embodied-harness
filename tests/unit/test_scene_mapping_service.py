@@ -613,3 +613,19 @@ def test_recall_persists_historical_evidence_and_uses_only_matching_cloud(setup,
         assert not setup.memory.records("instance")
     finally:
         service.close()
+
+
+def test_empty_object_search_explains_explicit_recall_cost(setup):
+    from gateways.capabilities.keyframes import KEYFRAME_RECALL
+    from gateways.capabilities.memory_queries import search_memory
+
+    runtime = SimpleNamespace(memory=setup.memory, geometry_state=setup.view, scene_mapping=setup.service)
+    for kind in ({}, {"kind": "object"}, {"kind": "room"}):
+        response = search_memory(runtime, {"query": "refrigerator", **kind})
+        assert response["items"] == []
+        if kind.get("kind") == "room":
+            assert response["message"] == "当前记忆查询没有命中。"
+        else:
+            assert all(word in response["message"] for word in ("显式调用 recall_keyframes", "24 帧", "120 秒", "每帧运行"))
+    assert all(word in KEYFRAME_RECALL.description for word in ("24 帧", "120 秒", "机器人端", "max_frames"))
+    assert setup.memory.records("observation") == ()

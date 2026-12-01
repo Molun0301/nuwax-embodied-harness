@@ -5,7 +5,7 @@ from contracts.geometry import Pose
 from core.capability import Capability
 from core.errors import GatewayError
 from gateways.capabilities.common import schema
-from gateways.capabilities.memory_queries import first_photo, waypoint
+from gateways.capabilities.memory_queries import KEYFRAME_RECALL_GUIDANCE, first_photo, waypoint
 from services.memory.semantic_map.scene_graph_geometry import target_in_scene_spaces
 
 
@@ -67,7 +67,7 @@ def recall_keyframes(platform, ctx, args):
 
 
 KEYFRAME_RECALL = Capability("recall_keyframes",
-    "用开放词汇检测回查已存关键帧并记录命中。可等待任务结果，使用 approach_pose 回访拍摄地点。"
+    KEYFRAME_RECALL_GUIDANCE + "提交后用 wait_task 等结果。命中时可用 approach_pose 回访拍摄地点。"
     "position 有值时表示历史图像与地图点云得到的物品坐标。零命中只覆盖本次检查的照片。",
     schema({"query": {"type": "string", "pattern": r"\S", "description": "英文物品类别，例如 refrigerator。"},
             "room": {"type": "string", "description": "只看该区域内拍摄的照片，可填名称、编号或标识。"},

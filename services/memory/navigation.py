@@ -72,6 +72,8 @@ class NavigationMixin:
         negative_constraint_count = len(negative_constraints) if isinstance(negative_constraints, (list, tuple, set)) else 0
         candidate_ranking_hints = planner_metadata.get('candidate_ranking_hints')
         candidate_ranking_hints_present = bool(candidate_ranking_hints)
+        # 区域位姿来自分区，边界置信度与观察样本不表示物品投影质量。
+        uses_projection_evidence = object_target or metadata.get('record_kind') != MemoryRecordKind.SCENE_SPACE.value
         reason_codes: List[str] = []
 
         def add_reason(code: str) -> None:
@@ -79,12 +81,13 @@ class NavigationMixin:
                 reason_codes.append(code)
         if expected_map_name and map_name and (map_name != expected_map_name):
             add_reason('map_binding_mismatch')
-        if projection_method == 'current_pose_fallback':
-            add_reason('current_pose_fallback')
-        if projection_confidence is not None and projection_confidence < self._NAVIGATION_PROJECTION_CONFIDENCE_HARD_MIN:
-            add_reason('projection_confidence_low')
-        if projection_method and support_point_count is not None and (support_point_count <= 0):
-            add_reason('projection_geometry_missing')
+        if uses_projection_evidence:
+            if projection_method == 'current_pose_fallback':
+                add_reason('current_pose_fallback')
+            if projection_confidence is not None and projection_confidence < self._NAVIGATION_PROJECTION_CONFIDENCE_HARD_MIN:
+                add_reason('projection_confidence_low')
+            if projection_method and support_point_count is not None and (support_point_count <= 0):
+                add_reason('projection_geometry_missing')
         if self._coerce_optional_bool(metadata.get('navigable')) is False:
             add_reason(str(metadata.get('non_navigable_reason') or 'not_navigable'))
         segmentation_reason_codes = self._navigation_quality_reason_codes_from_segmentation(segmentation_summary)
@@ -96,7 +99,7 @@ class NavigationMixin:
             level = 'not_navigable'
         else:
             review_codes: List[str] = []
-            if projection_confidence is not None and projection_confidence < self._NAVIGATION_PROJECTION_CONFIDENCE_DIRECT_MIN:
+            if uses_projection_evidence and projection_confidence is not None and projection_confidence < self._NAVIGATION_PROJECTION_CONFIDENCE_DIRECT_MIN:
                 review_codes.append('projection_confidence_low')
             if bool(segmentation_summary.get('segmentation_review_required')):
                 review_codes.append('segmentation_review_required')
@@ -117,7 +120,7 @@ class NavigationMixin:
                     exploration_codes.append('candidate_score_low')
                 if candidate_score is None:
                     exploration_codes.append('evidence_insufficient')
-                if projection_method and projection_confidence is None:
+                if uses_projection_evidence and projection_method and projection_confidence is None:
                     exploration_codes.append('evidence_insufficient')
                 if bool(segmentation_summary.get('has_structured_segmentation')):
                     direct_signals = self._navigation_quality_direct_segmentation_signals(segmentation_summary)

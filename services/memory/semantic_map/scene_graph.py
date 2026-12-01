@@ -198,7 +198,7 @@ class SceneGraphService:
                             "dynamic_state": row["dynamic_state"], "last_seen_ts": row["last_seen_ts"],
                             "projection_method": row["projection_method"], "observation_count": row["observation_count"],
                             "position_status": "map_object_position" if position_valid else "unverified_or_stale",
-                            "non_navigable_reason": row["non_navigable_reason"], "attributes": row["attributes"]})
+                            "approach_pose": row["approach_pose"], "attributes": row["attributes"]})
             if region_id:
                 edge("contains", region_id, identifier, {"source": "object_position_in_region",
                      "projection_method": row["projection_method"], "last_seen_ts": row["last_seen_ts"]}, True)

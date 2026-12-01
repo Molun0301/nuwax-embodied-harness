@@ -27,6 +27,7 @@ from core.process_title import set_process_title
 _TEXT_LINE = re.compile(r"^(?P<timestamp>\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d[,.]\d+)\s+\[(?P<level>\w+)\]\s+\[(?P<component>[^]]+)\]\s*(?P<message>.*)$")
 _RUST_LINE = re.compile(r"^(?P<timestamp>\d{4}-\d\d-\d\dT\S+)\s+(?P<level>TRACE|DEBUG|INFO|WARN|ERROR)\s+(?P<message>.*)$")
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
+_EXCEPTION_LINE = re.compile(r"^[\w.]+(?:Error|Exception|Interrupt|Exit|Warning):")
 _RECENT_FILE_BYTES = 256 * 1024
 _COMPONENT_LOGS = ("motion_guard", "nav_stack", "geometry", "person_follow", "gateway", "video")
 
@@ -71,14 +72,16 @@ def _reverse_lines(path: Path, skipped_prefixes=None) -> Iterator[tuple[int, str
         return
 
 
-def _parse_entry(raw: str, *, identity: str, fallback_time: str) -> Optional[dict]:
-    text = _ANSI_ESCAPE.sub("", raw).replace("\x00", "").strip()
+def _parse_entry(raw: str, *, identity: str, fallback_time: Optional[str]) -> Optional[dict]:
+    text = (_ANSI_ESCAPE.sub("", raw) if "\x1b" in raw else raw).replace("\x00", "").strip()
     if not text:
         return None
-    try:
-        data = json.loads(text)
-    except ValueError:
-        data = None
+    data = None
+    if text.startswith("{"):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            pass
     if isinstance(data, dict) and any(key in data for key in ("message", "fields")):
         fields = data.get("details") or data.get("fields") or {}
         fields = dict(fields) if isinstance(fields, dict) else {}
@@ -103,8 +106,9 @@ def _parse_entry(raw: str, *, identity: str, fallback_time: str) -> Optional[dic
             "details": fields,
         }
         return entry
-    match = _TEXT_LINE.match(text)
-    rust_match = _RUST_LINE.match(text)
+    starts_with_date = text[0].isdecimal()
+    match = _TEXT_LINE.match(text) if starts_with_date else None
+    rust_match = _RUST_LINE.match(text) if starts_with_date and match is None else None
     if match:
         entry = match.groupdict()
         entry["timestamp"] = datetime.fromisoformat(entry["timestamp"].replace(",", ".")).astimezone(timezone.utc).isoformat()
@@ -115,7 +119,7 @@ def _parse_entry(raw: str, *, identity: str, fallback_time: str) -> Optional[dic
         entry["component"] = "rust"
         entry["level"] = "warning" if entry["level"] == "WARN" else entry["level"].lower()
         source = "rust"
-    elif raw[:1].isspace() or text.startswith(("Traceback (", "During handling of", "The above exception")) or re.match(r"^[\w.]+(?:Error|Exception|Interrupt|Exit|Warning):", text):
+    elif raw[:1].isspace() or text.startswith(("Traceback (", "During handling of", "The above exception")) or _EXCEPTION_LINE.match(text):
         return None
     else:
         entry = {"timestamp": fallback_time, "level": "info", "component": "process", "message": text}
@@ -251,15 +255,15 @@ def _scan_logs(log_file: str, *, log_dir: str = "", limit: int = 200, before: st
         seen_files = set()
         for paths in _log_paths(log_file, log_dir):
             for entry in _component_entries(paths, seen_files, skipped_prefixes):
-                key = _entry_key(entry)
-                if not matcher.before_key(key):
+                key = _entry_key(entry) if matcher.cursor or matcher.timestamp_before else None
+                if key is not None and not matcher.before_key(key):
                     continue
                 sources.add(str(entry["source"]))
                 if matcher.matches(entry):
-                    yield entry
+                    yield key or _entry_key(entry), entry
 
     # 不假定多线程写入的单个文件严格有序，选择最近一页而不把全量日志载入内存。
-    entries = heapq.nlargest(limit + 1, candidates(), key=_entry_key)
+    entries = [entry for _, entry in heapq.nlargest(limit + 1, candidates(), key=lambda item: item[0])]
     result = _page_result(entries, sources, limit)
     if skipped_prefixes and result["next_before"]:
         result["has_more"] = True
@@ -313,13 +317,16 @@ class _FileLogIndex:
         self.tail_start = 0
         self.mutable = []
         self.heap = []
+        self.untimed_heap = []
         self.sources = set()
         self.mutable_sources = set()
         self.ordered = ()
+        self.untimed_ordered = ()
         self.heap_bytes = 0
         self.source_bytes = 0
         self.cache_bytes = 0
-        self.dynamic_time = False
+        self.requires_full_refresh = False
+        self.fallback_time = ""
         self.anchors = (b"", b"")
 
     def refresh(self, handle, stat, path, matcher, capacity, budget=None):
@@ -328,7 +335,7 @@ class _FileLogIndex:
             self.path = path
             return False
         unchanged_content = bool(old and old.st_size == stat.st_size and old.st_mtime_ns == stat.st_mtime_ns and self.path != path)
-        append = bool(old and stat.st_size > old.st_size and not self.dynamic_time)
+        append = bool(old and stat.st_size > old.st_size and not self.requires_full_refresh)
         if (append or unchanged_content) and _file_anchors(handle, old.st_size) != self.anchors:
             append = unchanged_content = False
         if unchanged_content:
@@ -341,31 +348,40 @@ class _FileLogIndex:
         anchors = _file_anchors(handle, stat.st_size)
         start = self.tail_start if append else 0
         heap = list(self.heap) if append else []
+        untimed_heap = list(self.untimed_heap) if append else []
         heap_bytes = self.heap_bytes if append else 0
         sources = set(self.sources) if append else set()
         budget.retain(sys.getsizeof(sources))
         source_bytes = self.source_bytes if append else 0
-        dynamic_time = self.dynamic_time if append else False
+        requires_full_refresh = False
         mutable = []
         mutable_sources = set()
         mutable_bytes = 0
         mutable_source_bytes = 0
         fallback_time = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
+        fallback_key = _time_key(fallback_time)
         continuation = []
         complete_header_seen = False
         next_tail_start = 0
         identity_prefix = f"{stat.st_dev:020}:{stat.st_ino:020}:"
         restrict_time = matcher.cursor or matcher.timestamp_before
+        timestamp_affects_match = restrict_time or matcher.search
         for offset, raw, complete in _reverse_open_lines(handle, start, stat.st_size):
             identity = f"{identity_prefix}{offset:020}"
-            entry = _parse_entry(raw, identity=identity, fallback_time=fallback_time)
+            entry = _parse_entry(raw, identity=identity, fallback_time=None)
             if entry is None:
                 continuation.append(raw)
                 continue
             if continuation:
                 entry["exception"] = "\n".join(reversed(continuation))
                 continuation.clear()
-            key = _entry_key(entry) if restrict_time else None
+            untimed = entry["timestamp"] is None
+            moves_with_file = untimed and not timestamp_affects_match and complete_header_seen
+            if untimed:
+                entry["timestamp"] = fallback_time
+                key = ("" if moves_with_file else fallback_key, str(entry["id"]))
+            else:
+                key = _entry_key(entry) if restrict_time else None
             before = key is None or matcher.before_key(key)
             if not complete_header_seen:
                 # 无换行末行以后可能变成异常续行，连同前一个完整头一起回读。
@@ -386,7 +402,8 @@ class _FileLogIndex:
                     complete_header_seen = True
                     next_tail_start = offset
                 continue
-            dynamic_time = dynamic_time or entry["timestamp"] == fallback_time
+            # 时间参加筛选时，修改时间变化可以改变哪些旧条目匹配。
+            requires_full_refresh = requires_full_refresh or bool(untimed and timestamp_affects_match)
             if before:
                 source = str(entry["source"])
                 if source not in sources:
@@ -395,24 +412,26 @@ class _FileLogIndex:
                     size = sys.getsizeof(source)
                     budget.retain(size + sys.getsizeof(sources) - previous_container_size)
                     source_bytes += size
-                if len(heap) >= capacity:
+                # 未记录时间的条目一起随文件修改时间移动，单独保留其最新候选。
+                targets = untimed_heap if moves_with_file else heap
+                if len(targets) >= capacity:
                     key = key or _entry_key(entry)
-                    if (key, offset) <= heap[0][:2]:
+                    if (key, offset) <= targets[0][:2]:
                         continue
-                item = _matched_cached_item(entry, key, offset, matcher)
+                item = _matched_cached_item(entry, key, offset, matcher, omit_timestamp=moves_with_file)
                 if item is not None:
                     size = item[3]
-                    if len(heap) < capacity:
+                    if len(targets) < capacity:
                         budget.retain(size)
                         retained_sizes[offset] = size
-                        heapq.heappush(heap, item)
+                        heapq.heappush(targets, item)
                         heap_bytes += size
                     else:
                         # 本轮新候选被淘汰即退回预算；旧快照对象仍保守计入。
-                        budget.release(retained_sizes.pop(heap[0][1], 0))
+                        budget.release(retained_sizes.pop(targets[0][1], 0))
                         budget.retain(size)
                         retained_sizes[offset] = size
-                        replaced = heapq.heapreplace(heap, item)
+                        replaced = heapq.heapreplace(targets, item)
                         heap_bytes += size - replaced[3]
         finished = os.fstat(handle.fileno())
         if finished.st_size < stat.st_size:
@@ -425,11 +444,14 @@ class _FileLogIndex:
         cache_bytes = (16 * 1024 + heap_bytes + source_bytes + mutable_bytes + mutable_source_bytes
                        + sys.getsizeof(sources) + sys.getsizeof(mutable_sources))
         self.heap, self.sources, self.mutable = heap, sources, mutable
+        self.untimed_heap = untimed_heap
+        self.untimed_ordered = tuple(sorted(untimed_heap, key=lambda item: item[:2], reverse=True))
+        self.fallback_time = fallback_time
         self.mutable_sources = mutable_sources
         self.ordered = ordered
         self.heap_bytes, self.source_bytes = heap_bytes, source_bytes
         self.cache_bytes = cache_bytes
-        self.dynamic_time = dynamic_time
+        self.requires_full_refresh = requires_full_refresh
         self.tail_start = next_tail_start
         self.anchors = anchors
         self.stat, self.path = stat, path
@@ -441,7 +463,13 @@ class _FileLogIndex:
             sources.update(contribution)
             if budget is not None:
                 budget.retain(sys.getsizeof(sources) - previous_size)
-        return self.ordered
+        if not self.untimed_ordered:
+            return self.ordered
+        fallback_key = _time_key(self.fallback_time)
+        prefix = b'{"timestamp":' + json.dumps(self.fallback_time).encode("ascii") + b","
+        untimed = (((fallback_key, key[1]), offset, prefix + encoded[1:], size)
+                   for key, offset, encoded, size in self.untimed_ordered)
+        return heapq.merge(self.ordered, untimed, key=lambda item: item[:2], reverse=True)
 
 
 def _cache_size(value):
@@ -463,7 +491,7 @@ def _cache_size(value):
     return size
 
 
-def _matched_cached_item(entry, key, offset, matcher):
+def _matched_cached_item(entry, key, offset, matcher, *, omit_timestamp=False):
     """只缓存脱敏后的紧凑字节，避免各查询重复保留大量字典与字符串对象。"""
     # 脱敏用星号替换敏感内容，无法产生新的字母数字子串。
     if matcher.search_token and matcher.search_token not in json.dumps(entry, ensure_ascii=False).casefold():
@@ -473,6 +501,8 @@ def _matched_cached_item(entry, key, offset, matcher):
         return None
     if redacted is None:
         redacted = _redact_entry(entry)
+    if omit_timestamp:
+        del redacted["timestamp"]
     encoded = json.dumps(redacted, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
     key = key or _entry_key(entry)
     size = _cache_size((key, offset, encoded)) + 64

@@ -210,8 +210,9 @@ class SceneMappingService:
             unchanged = old is not None and getattr(region, "_geometry_unchanged", False)
             metadata = {**(old.metadata if old else {}), **region.metadata,
                         MANAGED_KEY: True, "map_binding": capture["binding"],
-                        "scene_revision": int(old.metadata.get("scene_revision", 0)) if old else 0,
-                        "navigable": False, "non_navigable_reason": "semantic_region_requires_navigation_validation"}
+                        "scene_revision": int(old.metadata.get("scene_revision", 0)) if old else 0}
+            metadata.pop("navigable", None)
+            metadata.pop("non_navigable_reason", None)
             metadata.pop("geometry_digest", None)
             metadata.pop("decision_evidence_key", None)
             if not unchanged:
@@ -584,7 +585,10 @@ def _distance_to_boundary(point, polygon) -> float:
 
 def _public_space(space):
     """界面只序列化所需轮廓，不先展开再丢弃内部栅格索引。"""
-    return space.model_dump(mode="json", exclude={"boundary": {"metadata": {"room_geometry"}}})
+    return space.model_dump(mode="json", exclude={
+        "boundary": {"metadata": {"room_geometry"}},
+        "metadata": {"navigable", "non_navigable_reason"},
+    })
 
 
 def _consistent_visual_votes(result, images, winner):

@@ -259,7 +259,8 @@ class GeometryClient:
             routes=[pb.RouteEndpoints(start=_pose_message(start), goal=_pose_message(goal)) for start, goal in pairs])
         reply = self._call("PlanRoutes", request, None)
         return {"planner": reply.planner, "map_revision": str(reply.map_timestamp_ns),
-                "routes": [{"path": [(p.x, p.y, p.z) for p in route.path], "reason": route.reason}
+                "routes": [{"path": [(p.x, p.y, p.z) for p in route.path], "reason": route.reason,
+                            "goal_position_reached": route.goal_position_reached}
                            for route in reply.routes]}
 
     def set_goal(self, goal: NavigationGoal, *, timeout_sec: Optional[float] = None) -> str:

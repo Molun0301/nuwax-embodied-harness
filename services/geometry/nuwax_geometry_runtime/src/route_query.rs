@@ -7,7 +7,7 @@ use crate::{
 use nuwax_nav_simple_planner::SimplePlanner;
 use nuwax_nav_stack::{
     place_surface_start, simple_occupancy_cell, simple_planner_config,
-    surface_config::SurfaceNavigationConfig, surface_oriented::RouteKind,
+    surface_config::SurfaceNavigationConfig, surface_oriented::{position_within_tolerance, RouteKind},
 };
 use nuwax_nav_types_messages::{GoalOptions, OccupancyGrid2D, Point2, PoseStamped};
 use tonic::Status;
@@ -58,14 +58,22 @@ pub(crate) fn plan_routes(
                 let q = p.pose.orientation;
                 ([v.x, v.y, v.z], [q.x, q.y, q.z, q.w])
             };
-            let route = config.planner.route_progressive(&map, body(start), body(goal), options, &[],
-                config.follower.body_to_support_z_m, None).and_then(|route| {
-                    if route.kind != RouteKind::Complete {
-                        return Err("全局规划仅能逼近，未得到抵达目标的完整路线".into());
+            let target = body(goal);
+            let route = config.planner.route_progressive(&map, body(start), target, options, &[],
+                config.follower.body_to_support_z_m, None).map(|route| {
+                    let end = route.poses.last().expect("原生路线含末端").0;
+                    let reached = position_within_tolerance(end, target.0, options.position_tolerance_m, &map);
+                    let reason = if reached { "" } else if route.kind == RouteKind::Approach {
+                        "全局规划仅能逼近巡检点"
+                    } else {
+                        "规划绑定的末端在巡检点位置容差以外"
+                    };
+                    PlannedRoute {
+                        path: route.poses.into_iter().map(|([x, y, z], _)| Vec3 { x, y, z }).collect(),
+                        goal_position_reached: reached, reason: reason.into(),
                     }
-                    Ok(route.poses.into_iter().map(|([x, y, z], _)| Vec3 { x, y, z }).collect())
                 });
-            result.routes.push(planned(route));
+            result.routes.push(route.unwrap_or_else(failed));
         }
     } else {
         let config = simple_planner_config().map_err(|e| Status::failed_precondition(e.to_string()))?;
@@ -77,17 +85,17 @@ pub(crate) fn plan_routes(
         for (start, goal) in pairs {
             let z = start.pose.position.z;
             let route = planner.clone().query_route(start.pose, goal.pose, options)
-                .map(|path| path.into_iter().map(|p| Vec3 { x: p.x, y: p.y, z }).collect())
+                .map(|path| PlannedRoute {
+                    path: path.into_iter().map(|p| Vec3 { x: p.x, y: p.y, z }).collect(),
+                    goal_position_reached: true, reason: String::new(),
+                })
                 .map_err(|e| e.to_string());
-            result.routes.push(planned(route));
+            result.routes.push(route.unwrap_or_else(failed));
         }
     }
     Ok(result)
 }
 
-fn planned(route: Result<Vec<Vec3>, String>) -> PlannedRoute {
-    match route {
-        Ok(path) => PlannedRoute { path, reason: String::new() },
-        Err(reason) => PlannedRoute { reason, path: Vec::new() },
-    }
+fn failed(reason: String) -> PlannedRoute {
+    PlannedRoute { reason, ..Default::default() }
 }

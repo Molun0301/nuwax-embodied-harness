@@ -39,7 +39,11 @@ export function createGraph({ api, stream, svg, binding, mode, requestDraw, onSe
         if (scopeKey(binding()) !== scope) return;
         const b = binding();
         if (!b?.available || scopeKey(b) !== scopeKey(graph.map_binding)) throw new Error('地图已更新，等待对应关系图。');
-        if (state.graph?.graph_revision !== graph.graph_revision) state.route = null;
+        if (state.route) {
+          const matches = r => r.from_region_id === state.route.from_region_id && r.to_region_id === state.route.to_region_id;
+          state.route = state.graph?.graph_revision === graph.graph_revision
+            ? graph.edges.find(e => e.kind === 'planned_route' && matches(e.evidence))?.evidence || null : null;
+        }
         state.graph = graph;
         state.error = '';
         if (!graph.nodes.some(n => n.node_id === state.selected)) state.selected = null;
@@ -138,11 +142,19 @@ export function createGraph({ api, stream, svg, binding, mode, requestDraw, onSe
     // 搜索：名称、别名或编号不匹配的节点变淡（与原关系图面板相同）。
     const query = state.query.trim().toLowerCase();
     const matched = new Set(graph.nodes.filter(n => !query || (n.name + ' ' + (n.aliases || []).join(' ') + ' ' + (n.properties.display_code || '')).toLowerCase().includes(query)).map(n => n.node_id));
-    const routeNodes = new Set([...(state.route?.region_ids || []), ...(state.route?.passages || []).map(p => p.node_id)]);
+
     for (const e of graph.edges) {
+      if (e.kind === 'boundary_contact') continue;
       const a = state.positions.get(e.source), b = state.positions.get(e.target);
       if (!a || !b) continue;
-      fragment.append(el('line', { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: 'c-gedge', 'data-route': routeNodes.has(e.source) && routeNodes.has(e.target) }));
+      const selected = e.kind === 'planned_route' && state.route?.from_region_id === e.source && state.route?.to_region_id === e.target;
+      const line = el('line', { x1: a.x, y1: a.y, x2: b.x, y2: b.y, class: 'c-gedge', 'data-route': selected });
+      if (e.kind === 'planned_route') {
+        const title = el('title');
+        title.textContent = `全局路线 ${e.evidence.path_length_m.toFixed(2)} 米`;
+        line.append(title);
+      }
+      fragment.append(line);
     }
     for (const n of graph.nodes) {
       const p = state.positions.get(n.node_id);
@@ -180,21 +192,24 @@ export function createGraph({ api, stream, svg, binding, mode, requestDraw, onSe
   function draw2d(ctx, project) {
     if (!state.layer || !current()) return;
     const ratio = ctx.canvas.width / Math.max(ctx.canvas.getBoundingClientRect().width, 1), nodes = new Map(state.graph.nodes.map(n => [n.node_id, n]));
-    const selected = new Set([...(state.route?.region_ids || []), ...(state.route?.passages || []).map(p => p.node_id)]);
     ctx.save();
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.lineWidth = 1.1 * ratio;
     ctx.setLineDash([4 * ratio, 4 * ratio]);
+    const drawPath = (path, color) => {
+      ctx.strokeStyle = color;
+      ctx.beginPath();
+      path.forEach(([x, y, z], i) => {
+        const point = project({ x, y, z });
+        if (i === 0) ctx.moveTo(point.x, point.y); else ctx.lineTo(point.x, point.y);
+      });
+      ctx.stroke();
+    };
     for (const edge of state.graph.edges) {
-      if (edge.kind !== 'access') continue;
-      const a = nodes.get(edge.source)?.position, b = nodes.get(edge.target)?.position;
-      if (!a || !b) continue;
-      const p = project(a), q = project(b);
-      ctx.strokeStyle = selected.has(edge.source) && selected.has(edge.target) ? '#4f8ccc' : '#707d87';
-      ctx.globalAlpha = 0.7;
-      ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(q.x, q.y); ctx.stroke();
+      if (edge.kind === 'planned_route') drawPath(edge.evidence.path, '#707d87');
     }
     ctx.setLineDash([]);
+    if (state.route?.reachable) drawPath(state.route.path, '#4f8ccc');
     ctx.globalAlpha = 1;
     for (const n of nodes.values()) {
       if (n.kind !== 'passage' || !n.position) continue;
@@ -260,7 +275,24 @@ export function createGraph({ api, stream, svg, binding, mode, requestDraw, onSe
     setLayer(value) { state.layer = value; this.sync(); },
     setLayout(value) { state.layout = value; render(); changed(); },
     setQuery(value) { state.query = value; render(); },
-    setRoute(route) { state.route = route; render(); notifyLayer(); },
+    setRoute(route) {
+      state.route = route;
+      if (route && state.graph) {
+        const matches = r => r.from_region_id === route.from_region_id && r.to_region_id === route.to_region_id;
+        const edges = state.graph.edges.filter(e => e.kind !== 'planned_route' || !matches(e.evidence));
+        const unavailable = state.graph.unavailable_routes.filter(r => !matches(r));
+        if (route.reachable) {
+          edges.push({ kind: 'planned_route', source: route.from_region_id, target: route.to_region_id,
+            directed: true, evidence: route });
+        } else {
+          unavailable.push(route);
+        }
+        state.graph = { ...state.graph, edges, unavailable_routes: unavailable };
+      }
+      render();
+      notifyLayer();
+      changed();
+    },
     onChange(fn) { listeners.add(fn); return () => listeners.delete(fn); },
     get layer() { return state.layer; },
     get layout() { return state.layout; },

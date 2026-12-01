@@ -1,13 +1,14 @@
 """按当前地图的真实记忆记录解析命名目标与区域。"""
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional, Union
 
 from contracts.geometry import Pose as MemoryPose, Quaternion, Vector3
 from contracts.memory import SemanticMemoryEntry, TaggedLocation
-from contracts.spatial_memory import NavigationCandidate, SceneSpace
+from contracts.spatial_memory import NavigationCandidate, SceneSpace, SceneSpaceReviewStatus
 from core.errors import GatewayError
 from services.geometry.state import Pose
 from services.memory.semantic_map.room_segmentation import pose_in_scene_space
@@ -25,6 +26,19 @@ def _new_pose(pose: MemoryPose) -> Pose:
     return Pose(pose.position.x, pose.position.y, pose.position.z,
                 pose.orientation.x, pose.orientation.y, pose.orientation.z, pose.orientation.w,
                 pose.frame_id, round(pose.timestamp.timestamp() * 1e9))
+
+
+REGION_POSITION_TOLERANCE_M = 0.35
+REGION_YAW_TOLERANCE_RAD = 0.3
+
+
+def region_navigation_pose(memory, space):
+    """查询和按名导航都以同一巡检或入口位姿为目标，只要求地图平面朝向。"""
+    target = memory._scene_space_navigation_pose(space)
+    if target is None:
+        return None
+    pose = _new_pose(target)
+    return replace(pose, qx=0.0, qy=0.0, qz=math.sin(pose.yaw / 2), qw=math.cos(pose.yaw / 2))
 
 
 def _memory_pose(pose: Pose) -> MemoryPose:
@@ -57,15 +71,18 @@ class NavigationMemory:
             region = next((space for space in spaces if space.scene_space_id == location.scene_space_id), None)
             record = next((memory for memory in memories if memory.memory_id == location.memory_id), location)
             return MemoryTarget(_new_pose(location.pose), location.name, region, record)
-        for space in spaces:
+        active_spaces = [s for s in spaces if s.review_status not in (SceneSpaceReviewStatus.STALE, SceneSpaceReviewStatus.REJECTED)]
+        # 优先采用图上正式名称与人工别名，避免其它区域的候选标签先命中。
+        for space in sorted(active_spaces, key=lambda s: normalized not in {
+                self._memory._normalize_text(v) for v in (s.scene_space_id, s.primary_label, *s.human_aliases)}):
             names = self._memory._scene_space_label_texts(space)
             if normalized not in {self._memory._normalize_text(name) for name in names}:
                 continue
-            pose = next(iter([*space.inspection_poses, *space.entry_poses]), None)
+            pose = region_navigation_pose(self._memory, space)
             if pose is None:
                 raise GatewayError(f"场景空间 {target_name} 没有可导航位姿",
                                    error_code="memory_target_pose_missing", http_status=409)
-            return MemoryTarget(_new_pose(pose), space.primary_label or target_name, space, space)
+            return MemoryTarget(pose, space.primary_label or target_name, space, space)
         for memory in reversed(memories):
             if memory.map_name != map_name:
                 continue

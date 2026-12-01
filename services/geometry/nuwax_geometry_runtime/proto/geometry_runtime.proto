@@ -318,7 +318,8 @@ message PlanRoutesRequest {
 
 message PlannedRoute {
   repeated Vec3 path = 1;
-  string reason = 2;  // 没有完整路线时保留规划器原因
+  string reason = 2;  // 无路、只能逼近或端点绑定后的说明
+  bool goal_position_reached = 3;  // 折线末端是否满足请求的位置容差
 }
 
 message PlanRoutesResponse {

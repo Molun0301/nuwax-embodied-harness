@@ -21,6 +21,7 @@ from gateways.capabilities.maps import load_map, save_map, start_mapping
 from gateways.capabilities.memory import remember_sample, save_sample_photo
 from services.geometry.client import GeometryError, NavigationGoal
 from services.geometry.state import GoalStatus, Pose
+from services.navigation.memory_targets import REGION_POSITION_TOLERANCE_M, REGION_YAW_TOLERANCE_RAD
 from services.navigation.places import map_coordinates
 
 LOGGER = logging.getLogger(__name__)
@@ -651,7 +652,7 @@ def navigate_to_named_location(platform, ctx, args):
     target = platform.navigation_memory.resolve(args["target_name"], camera_id=args.get("camera_id"))
     pose = target.pose
     navigation = navigate_to_pose(platform, ctx, {"x": pose.x, "y": pose.y, "z": pose.z,
-        "tolerance_position_m": 0.35,
+        "tolerance_position_m": REGION_POSITION_TOLERANCE_M, "tolerance_yaw_rad": REGION_YAW_TOLERANCE_RAD,
         "yaw_rad": pose.yaw, "frame_id": pose.frame_id, "motion_generation": args["motion_generation"]},
         region=target.region)
     if not args.get("verify_on_arrival", True):

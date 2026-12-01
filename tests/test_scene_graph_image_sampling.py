@@ -60,7 +60,8 @@ def _scene(height, width, packed=True):
         wx, wy = _world(x, y, origin, 0.2)
         nodes[node_id] = SimpleNamespace(node_id=node_id, kind=kind, name=node_id,
                                         position=SimpleNamespace(x=wx, y=wy), properties=properties)
-    edges = [SimpleNamespace(kind='access', source='region-1', target='passage-1')]
+    points = [nodes[key].position for key in ("region-1", "object-1", "passage-1")]
+    edges = [SimpleNamespace(kind='planned_route', evidence={'path': [(p.x, p.y, 0) for p in points]})]
     index = SimpleNamespace(geometry=geometry, nodes=nodes,
                             snapshot=SimpleNamespace(graph_revision='1234567890abcdef', edges=edges))
     return index, grid

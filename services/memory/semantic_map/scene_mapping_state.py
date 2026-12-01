@@ -4,7 +4,7 @@ from __future__ import annotations
 import copy
 import heapq
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timezone
 
 from contracts.base import utc_now
@@ -37,7 +37,8 @@ class SemanticMapState:
         snapshot = self.core.snapshot()
         if state is None or update is None:
             raise GatewayError("当前没有可分割的规范占据地图。", error_code="scene_map_not_ready", http_status=409)
-        value = update.grid
+        # 分区描述建筑空间，虚拟禁行覆盖只进入导航规划。
+        value = replace(update.grid, data=update.raw_data)
         if snapshot.name != state.map_name or value.map_name != state.map_name:
             raise GatewayError("当前地图与记忆库名称不一致。", error_code="scene_map_library_mismatch", http_status=409)
         capture = {"grid": algorithm_grid(value), "binding": map_binding(value), "library_name": snapshot.name,

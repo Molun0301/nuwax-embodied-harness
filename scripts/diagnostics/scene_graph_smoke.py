@@ -33,7 +33,8 @@ def run(base_url: str, output_dir: Path):
     detail = request('/api/memory/scene_graph/' + quote(regions[0]['node_id']) + '?expected_graph_revision=' + quote(revision))
     assert detail['node']['properties']['boundary']['polygon_points']
     route = capability('plan_scene_graph_route', {'from_node_id': regions[0]['node_id'], 'to_node_id': regions[-1]['node_id'], 'expected_graph_revision': revision})
-    assert route['graph_revision'] == revision and not route['executable'] and not route['navigation_checked']
+    assert route['graph_revision'] == revision and route['navigation_checked']
+    assert (route['reachable'] and route['path_length_m'] >= 0) or (route['reachable'] is False and route['reason'])
     invalid_status = None
     try:
         capability('plan_scene_graph_route', {'from_node_id': regions[0]['node_id'], 'to_node_id': regions[-1]['node_id'], 'expected_graph_revision': 'old'})

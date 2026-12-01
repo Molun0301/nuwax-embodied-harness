@@ -22,7 +22,7 @@ class SceneGraphNode(ContractModel):
 
 class SceneGraphEdge(ContractModel):
     edge_id: str
-    kind: Literal["access", "contains", "observed_from"]
+    kind: Literal["boundary_contact", "planned_route", "contains", "observed_from"]
     source: str
     target: str
     directed: bool = False
@@ -30,8 +30,7 @@ class SceneGraphEdge(ContractModel):
 
 
 class SceneGraphSnapshot(ContractModel):
-    # Old archived payloads retain their legacy interpretation when read.
-    schema_version: Literal[1, 2] = 1
+    schema_version: Literal[3] = 3
     graph_epoch: Optional[str] = None
     map_binding: Dict[str, Any]
     graph_revision: str

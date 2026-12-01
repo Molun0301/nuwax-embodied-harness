@@ -442,13 +442,22 @@ export function mountSemantic(root, ctx) {
       const result = await api.invoke('plan_scene_graph_route', { from_node_id: from, to_node_id: to, expected_graph_revision: version });
       if (version !== graph.graph?.graph_revision || from !== state.from) return;
       graph.setRoute(result);
-      say(result.status === 'candidate_route' ? `候选路径：${result.region_names.join(' → ')}，经过 ${result.passage_count} 个连接口，待导航检查。` : '当前关系图没有已知连接路径。');
+      say(result.reachable ? `${result.region_names.join(' → ')}，全局规划路长 ${result.path_length_m.toFixed(2)} 米。`
+        : (result.navigation_checked ? '不可达：' : '未能规划：') + result.reason);
     } catch (error) { say(error.message, 'error'); if (error.status === 409) graph.reload(); }
   }
   function renderNode() {
     const detail = state.nodeDetail;
     if (state.from && !graph.graph?.nodes.some(n => n.node_id === state.from)) state.from = null;
-    const key = JSON.stringify([state.nodeId, detail?.graph_revision, detail?.node?.node_id, state.from]);
+    const routes = graph.graph?.nodes.some(n => n.node_id === state.nodeId) ? graph.graph : detail;
+    const destinations = [
+      ...(routes?.edges || []).filter(e => e.kind === 'planned_route' && e.source === state.nodeId).map(e => e.evidence),
+      ...(routes?.unavailable_routes || []).filter(r => r.from_region_id === state.nodeId),
+    ].map(r => {
+      const name = (graph.graph?.nodes || []).find(n => n.node_id === r.to_region_id)?.name || r.to_region_id;
+      return `至 ${name}　${r.reachable ? r.path_length_m.toFixed(2) + ' 米' : r.reason}`;
+    });
+    const key = JSON.stringify([state.nodeId, detail?.graph_revision, detail?.node?.node_id, state.from, destinations]);
     if (key === state.detailKey) return;
     state.detailKey = key;
     const head = back('全部区域', () => toList('regions'));
@@ -464,7 +473,7 @@ export function mountSemantic(root, ctx) {
     if (n.kind === 'region' || p.region_id) {
       actions.push(btn(state.from === n.node_id ? '已设为起点' : '设为起点', () => {
         state.from = n.node_id; graph.setRoute(null);
-        say('起点：' + n.name + '。选择终点后查询候选路径。');
+        say('起点：' + n.name + '。选择终点后查询全局路线。');
         state.detailKey = ''; render();
       }));
       actions.push(btn('查询到此的路径', () => route(n.node_id), { disabled: !state.from }));
@@ -488,6 +497,7 @@ export function mountSemantic(root, ctx) {
       n.kind === 'passage' ? h('p', { class: 'n-muted c-gap-b' }, '当前地图的自由区域在此相接；门类型与实际通行尚未确认。') : null,
       p.summary ? h('p', { class: 'c-gap-b' }, p.summary) : null,
       h('div', { class: 'c-card-actions c-gap-b' }, actions), status,
+      ...destinations.map(text => h('p', { class: 'n-meta' }, text)),
       h('div', { class: 'n-group-title' }, '关联节点'),
       detail.neighbors.length ? h('div', { class: 'n-list' }, detail.neighbors.map(neighbor => h('button', { class: 'n-row n-row--hover', type: 'button', onclick: () => {
         if (graph.graph?.nodes.some(x => x.node_id === neighbor.node_id)) graph.select(neighbor.node_id);

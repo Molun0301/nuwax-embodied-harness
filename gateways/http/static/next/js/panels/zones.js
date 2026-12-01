@@ -418,14 +418,11 @@ export function mountZones(root, ctx) {
     window.__nuwaxBoundaryActive = next;
     window.pointcloud3d?.setBoundaryEditing(next && !is2dMapVisible());
     window.dispatchEvent(new CustomEvent('map:editing-changed'));
-    if (next && is2dMapVisible()) {
-      const point = window.__nuwaxCameraAnchor?.()?.point || { x: 0, y: 0 };
-      window.__nuwaxMapFreezeCenter = { x: Number(point.x) || 0, y: Number(point.y) || 0 };
-      window.__nuwaxMapFreeze = true;
-    } else {
+    // 二维绘制期间地图核心冻结当前画面（跟随机器人时也不再随机器人转动平移），结束后恢复。
+    if (next && is2dMapVisible()) window.__nuwaxMapFreeze = true;
+    else {
       state.activePointerId = null; state.dragStart = null; state.dragCurrent = null;
       window.__nuwaxMapFreeze = false;
-      delete window.__nuwaxMapFreezeCenter;
     }
     stage.map.requestDraw();
     redrawOverlay();

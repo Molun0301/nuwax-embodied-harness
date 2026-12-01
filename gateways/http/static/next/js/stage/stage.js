@@ -1,4 +1,4 @@
-/* 舞台：地图占满主区域，控件贴边。左上视图切换；右上“图层与图例”与画中画视频；左下状态条（详情）；右下相机组；
+/* 舞台：地图占满主区域，控件贴边。左上视图切换；右上“图层与图例”与画中画视频；左下状态条（详情）；右下视角模式（跟随机器人 / 自由视角）与相机组；
    正上方操作提示；业务未运行时整块遮罩。地图核心、视频、语义区域、关系图、记忆物品分别在同目录模块里。 */
 import { icon, h, popover, closePopovers, toast } from '/static/shared/neh-ui.js';
 import { createMetrics, fmtRate, fmtDelay } from './metrics.js';
@@ -26,7 +26,7 @@ export function createStage(root, ctx, { onPick }) {
   const visible = () => ui.shown && !document.hidden;
 
   /* ---------- 结构 ---------- */
-  const canvas = h('canvas', { class: 'c-map2d', 'aria-label': '二维地图：滚轮缩放；自由视角下左键拖动旋转，中键或右键拖动平移' });
+  const canvas = h('canvas', { class: 'c-map2d', 'aria-label': '二维地图：跟随机器人时机器人固定在中心朝上；左键拖动旋转，右键或中键拖动平移，滚轮缩放' });
   const container3d = h('div', { class: 'c-map3d', hidden: true });
   const graphSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   graphSvg.setAttribute('class', 'c-graph');
@@ -50,6 +50,9 @@ export function createStage(root, ctx, { onPick }) {
   const denseBar = h('span', { class: 'c-dense-bar' }, denseFill);
   const denseBox = h('div', { class: 'n-float c-dense', role: 'status', hidden: true }, h('b', {}, '完整点云'), denseText, denseBar);
   const camera = h('div', { class: 'n-float c-camera' });
+  // 视角模式直接写在画面上：跟随机器人 / 自由视角（二维与三维共用）。
+  const modeSeg = h('div', { class: 'n-seg', role: 'group', 'aria-label': '视角' });
+  const modeBox = h('div', { class: 'n-float c-camera-mode' }, modeSeg);
   const halt = h('div', { class: 'c-halt', hidden: true });
   const hudBox = h('div', { class: 'c-bc', hidden: true });
   root.append(mapLayer, stageVideo, emptyCard,
@@ -57,7 +60,7 @@ export function createStage(root, ctx, { onPick }) {
     hintBox,
     h('div', { class: 'c-tr' }, layersBtn, layersPanel, pip),
     h('div', { class: 'c-bl' }, denseBox, statusDetail, statusBar),
-    h('div', { class: 'c-br' }, camera),
+    h('div', { class: 'c-br' }, modeBox, camera),
     hudBox,
     halt);
 
@@ -297,8 +300,11 @@ export function createStage(root, ctx, { onPick }) {
 
   /* ---------- 相机组（按钮常驻，刷新时只改状态） ---------- */
   const camBtn = (ic, title, onclick) => h('button', { class: 'n-float-btn', type: 'button', title, 'aria-label': title, html: icon(ic), onclick });
-  const followBtn = camBtn('locate-fixed', '', () => map.setCameraMode(map.cameraMode() === 'follow' ? 'free' : 'follow'));
-  const centerBtn = camBtn('crosshair', '把机器人移到画面中心', () => map.centerRobot());
+  const modeBtn = (id, ic, label) => h('button', { type: 'button', dataset: { mode: id }, html: icon(ic, 'n-icon--sm'), onclick: () => map.setCameraMode(id) }, label);
+  const followBtn = modeBtn('follow', 'locate-fixed', '跟随机器人');
+  const freeBtn = modeBtn('free', 'hand-grab', '自由视角');
+  modeSeg.append(followBtn, freeBtn);
+  const centerBtn = camBtn('crosshair', '', () => map.centerRobot());
   const zoomValue = h('div', { class: 'c-zoom n-num' });
   const resetBtn = camBtn('scan', '', () => map.reset());
   const fitBtn = camBtn('scan', '适配全图', () => graph.fit());
@@ -311,18 +317,24 @@ export function createStage(root, ctx, { onPick }) {
     } catch (error) { toast('生成关系图图像失败：' + error.message, { tone: 'bad' }); }
     finally { imageBtn.disabled = false; }
   });
-  const mapCamera = [followBtn, centerBtn, h('div', { class: 'n-float-sep c-camera-sep' }), camBtn('plus', '放大', () => map.zoom(1.25)), zoomValue,
+  const mapCamera = [centerBtn, h('div', { class: 'n-float-sep c-camera-sep' }), camBtn('plus', '放大', () => map.zoom(1.25)), zoomValue,
     camBtn('minus', '缩小', () => map.zoom(0.8)), resetBtn];
   camera.append(...mapCamera, imageBtn, fitBtn);
   function renderCamera(info) {
     const graphMode = mode() === 'graph';
     for (const node of mapCamera) node.hidden = graphMode;
+    modeBox.hidden = graphMode;
     fitBtn.hidden = imageBtn.hidden = !graphMode;
     if (graphMode) return;
-    const follow = info.cameraMode === 'follow';
+    const follow = info.cameraMode === 'follow', planar = mode() !== '3d';
     followBtn.setAttribute('aria-pressed', String(follow));
-    followBtn.title = follow ? '正在跟随机器人（以机器人为中心、车头朝上），点一下改为自由视角' : '跟随机器人：以机器人为中心、车头朝上';
+    freeBtn.setAttribute('aria-pressed', String(!follow));
     followBtn.disabled = !follow && !info.robotAvailable;
+    followBtn.title = !follow && !info.robotAvailable ? '还没有机器人位置，不能跟随'
+      : planar ? '机器人固定在画面中心、车头朝上，地图随它转动和移动；拖动地图会切到自由视角' : '视角跟着机器人移动';
+    freeBtn.title = planar ? '左键拖动旋转，右键或中键拖动平移，滚轮在光标处缩放' : '视角不跟机器人，自由旋转、平移、缩放';
+    const centerTitle = planar ? '回到机器人：切回跟随机器人' : '把机器人移到画面中心';
+    if (centerBtn.title !== centerTitle) { centerBtn.title = centerTitle; centerBtn.setAttribute('aria-label', centerTitle); }
     centerBtn.disabled = follow || !info.robotAvailable;
     zoomValue.textContent = map.zoomPercent() + '%';
     resetBtn.title = follow ? '复位缩放' : '复位视角：适配完整地图';

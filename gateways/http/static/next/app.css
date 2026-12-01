@@ -131,6 +131,10 @@
 .c-camera { display: grid; padding: 3px; gap: 2px; }
 .c-camera .n-float-btn { width: 34px; height: 34px; padding: 0; }
 .c-zoom { font-size: 11px; text-align: center; color: var(--glass-muted); padding: 2px 0; }
+.c-camera-mode { padding: 3px; }
+.c-camera-mode .n-seg { padding: 0; background: transparent; }
+.c-camera-mode .n-seg > button { height: 30px; padding: 0 10px; display: inline-flex; gap: 6px; align-items: center; }
+.c-camera-mode .n-seg > button:disabled { opacity: .45; cursor: not-allowed; }
 
 /* 舞台提示（选点、绘制） */
 .c-hint { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 12px; font-size: var(--fs-13); }

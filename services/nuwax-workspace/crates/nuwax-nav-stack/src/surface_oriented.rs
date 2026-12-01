@@ -125,10 +125,12 @@ impl PctPlanner {
             start
         };
         let needs_support = progressive && needs_start_support(map, start.0, offset);
+        let can_connect = |anchor| supports_start_connection(map, start.0, start_pose.yaw, anchor, offset);
         let route = if progressive {
             cached
                 .planner()
-                .plan_progressive_avoiding(planned_start, goal, cancelled, rejected)
+                .plan_progressive_avoiding(planned_start, goal, cancelled, rejected,
+                    needs_support.then_some(&can_connect))
                 .map_err(|error| if needs_support && !error.contains("取消") { UNOBSERVED_EXIT.into() } else { error })?
         } else {
             match cancelled {

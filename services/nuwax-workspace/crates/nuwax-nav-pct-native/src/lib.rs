@@ -154,6 +154,14 @@ struct ResultRaw {
     expanded: usize,
     kind: i32,
 }
+type StartAllowed = extern "C" fn(*const c_void, f64, f64, f64) -> bool;
+
+extern "C" fn start_allowed(context: *const c_void, x: f64, y: f64, body_z: f64) -> bool {
+    // 原生同步搜索期间，调用栈持有完整的闭包引用。
+    let check = unsafe { *context.cast::<&dyn Fn([f64; 3]) -> bool>() };
+    check([x, y, body_z])
+}
+
 unsafe extern "C" {
     fn pct_create(
         config: *const ConfigRaw,
@@ -207,6 +215,8 @@ unsafe extern "C" {
         err: *mut c_char,
         cap: usize,
         evidence: *mut CollisionEvidence,
+        accept_start: Option<StartAllowed>,
+        start_context: *const c_void,
     ) -> i32;
     #[cfg(test)]
     fn pct_retry_regression() -> bool;
@@ -421,7 +431,7 @@ impl Planner {
         (cells, bands)
     }
     pub fn plan(&mut self, start: impl Into<CollisionLogPose>, goal: impl Into<CollisionLogPose>) -> Result<Route, String> {
-        self.plan_inner(start.into(), goal.into(), std::ptr::null(), false, None)
+        self.plan_inner(start.into(), goal.into(), std::ptr::null(), false, None, None)
     }
     pub fn plan_cancellable(
         &mut self,
@@ -429,23 +439,24 @@ impl Planner {
         goal: impl Into<CollisionLogPose>,
         cancel: &AtomicBool,
     ) -> Result<Route, String> {
-        self.plan_inner(start.into(), goal.into(), (cancel as *const AtomicBool).cast(), false, None)
+        self.plan_inner(start.into(), goal.into(), (cancel as *const AtomicBool).cast(), false, None, None)
     }
     /// 完整路线优先；失败时返回本次搜索已展开区域内三维距离最近的可达格。
     pub fn plan_progressive(&mut self, start: impl Into<CollisionLogPose>, goal: impl Into<CollisionLogPose>,
         cancel: Option<&AtomicBool>) -> Result<Route, String> {
-        self.plan_progressive_avoiding(start, goal, cancel, None)
+        self.plan_progressive_avoiding(start, goal, cancel, None, None)
     }
-    /// 本次导航搜索避开局部已证实走不通的有向转接。
+    /// 受阻边约束本次搜索；起点缺测时只从可接入的已测地面绑定起点。
     pub fn plan_progressive_avoiding(
         &mut self,
         start: impl Into<CollisionLogPose>,
         goal: impl Into<CollisionLogPose>,
         cancel: Option<&AtomicBool>,
         rejected: Option<&[[f64; 3]; 2]>,
+        accept_start: Option<&dyn Fn([f64; 3]) -> bool>,
     ) -> Result<Route, String> {
         self.plan_inner(start.into(), goal.into(),
-            cancel.map_or(std::ptr::null(), |flag| (flag as *const AtomicBool).cast()), true, rejected)
+            cancel.map_or(std::ptr::null(), |flag| (flag as *const AtomicBool).cast()), true, rejected, accept_start)
     }
     fn plan_inner(
         &mut self,
@@ -454,6 +465,7 @@ impl Planner {
         cancel: *const c_void,
         progressive: bool,
         rejected: Option<&[[f64; 3]; 2]>,
+        accept_start: Option<&dyn Fn([f64; 3]) -> bool>,
     ) -> Result<Route, String> {
         let mut result = ResultRaw::default();
         let mut error = [0; 512];
@@ -474,6 +486,8 @@ impl Planner {
                 error.as_mut_ptr(),
                 error.len(),
                 output,
+                accept_start.map(|_| start_allowed as StartAllowed),
+                accept_start.as_ref().map_or(std::ptr::null(), |check| std::ptr::from_ref(check).cast()),
             )
         };
         let route = if status == 0 && result.length > 0 {
@@ -532,6 +546,24 @@ mod tests {
         })).collect()
     }
     #[test]
+    fn missing_start_binds_a_supported_exit_on_the_way_to_the_goal() {
+        let mut config = config();
+        config.resolution = 0.05;
+        let mut cells = flat_cells(6..21, -2..3);
+        // 最近的一格在脚印侧边外，前方实测地面可以接入。
+        cells.push(Cell { x: 0, y: -4, ground: 0., ceiling: f64::INFINITY });
+        let mut planner = Planner::from_cells(config, &cells, &[]).unwrap();
+        let start = [0.025, 0.025, 0.4];
+        let goal = [0.975, 0.025, 0.4];
+        let footprint = |p: [f64; 3]| (p[0]-start[0]).abs() <= 0.34 && (p[1]-start[1]).abs() <= 0.164;
+        let route = planner.plan_progressive_avoiding(start, goal, None, None, Some(&footprint)).unwrap();
+        assert_eq!(route.kind, RouteKind::Complete);
+        assert!((route.path[0][0] - 0.325).abs() < 1e-8);
+        assert!((route.path[0][1] - start[1]).abs() < 1e-8);
+        assert!(planner.plan_progressive_avoiding(start, goal, None, None, Some(&|_| false)).is_err());
+    }
+
+    #[test]
     fn progressive_gap_returns_nearest_reachable_cell_without_unknown_ground() {
         let cells: Vec<_> = flat_cells(0..40,-4..5).into_iter()
             .filter(|c|c.x<15 || c.x>=25).collect();
@@ -555,10 +587,10 @@ mod tests {
         let goal = [3.65, 0.05, 0.4];
         let original = planner.plan_progressive(start, goal, None).unwrap();
         let edge = [original.path[5], original.path[6]];
-        let avoids = planner.plan_progressive_avoiding(start, goal, None, Some(&edge)).unwrap();
+        let avoids = planner.plan_progressive_avoiding(start, goal, None, Some(&edge), None).unwrap();
         assert_eq!(avoids.kind, RouteKind::Complete);
         assert!(!avoids.path.windows(2).any(|pair| pair == edge));
-        let back = planner.plan_progressive_avoiding(edge[1], edge[0], None, Some(&edge)).unwrap();
+        let back = planner.plan_progressive_avoiding(edge[1], edge[0], None, Some(&edge), None).unwrap();
         assert_eq!(back.path, vec![edge[1], edge[0]]);
         assert_eq!(planner.plan_progressive(start, goal, None).unwrap().path, original.path);
     }

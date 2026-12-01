@@ -33,6 +33,7 @@ struct PctSearchStats {
   size_t source_expanded, exact_queries, exact_searches, exact_expanded;
   double source_elapsed_ms, exact_elapsed_ms;
 };
+using StartAllowed = bool (*)(const void*, double, double, double);
 using CancelFn = bool (*)(const void*);
 }
 
@@ -403,7 +404,7 @@ struct Planner {
   }
   bool plan_region(const double* start,const double* goal,double margin,PctResult& result,
                    CancelFn cancel,const void* user,bool progressive=false,bool allow_partial=false,
-                   const double* rejected=nullptr) {
+                   const double* rejected=nullptr, StartAllowed accept_start=nullptr, const void* start_context=nullptr) {
     astar.Reset();
     const double q=cfg.resolution,sg=start[2]-cfg.body_to_ground,gg=goal[2]-cfg.body_to_ground;
     int minx=static_cast<int>(std::floor((std::min(start[0],goal[0])-margin)/q));
@@ -475,7 +476,7 @@ struct Planner {
     add_clearance_cost(cost,measured,layers,nx,ny,q,clearance_radius+std::max(.05,q)+q);
     // 原planner_node的snap_search_radius_cells=10；用三维距离绑定附近有效实测层。
     // 搜索半径只用于端点选择，不会在两个已知岛之间补地面。
-    auto snap_endpoint=[&](int& x,int& y,double z,const double* requested) {
+    auto snap_endpoint=[&](int& x,int& y,double z,const double* requested, bool supported_start) {
       int layer=-1;
       const int cx=x,cy=y;double best=INFINITY;
       for(int yy=std::max(0,cy-10);yy<=std::min(ny-1,cy+10);++yy)
@@ -483,14 +484,23 @@ struct Planner {
           for(int l=0;l<layers;++l) {
             if(!measured[key_index(l,yy,xx)]||cost(l*ny+yy,xx)>20)continue;
             const double wx=(xx+minx+0.5)*q,wy=(yy+miny+0.5)*q;
-            const double score=std::hypot(std::hypot(wx-requested[0],wy-requested[1]),heights(l*ny+yy,xx)-z);
+            const double height=heights(l*ny+yy,xx);
+            double score=std::hypot(std::hypot(wx-requested[0],wy-requested[1]),height-z);
+            if (supported_start) {
+              // 选脚印内可接入且朝向目标的已测地面，按两段总长计入格内偏移。
+              const bool same=xx==cx && yy==cy;
+              const double ax=same?start[0]:wx, ay=same?start[1]:wy;
+              score=std::hypot(std::hypot(ax-start[0],ay-start[1]),height-sg)
+                  +std::hypot(std::hypot(ax-goal[0],ay-goal[1]),height-gg);
+              if(score>=best || !accept_start(start_context,ax,ay,height+cfg.body_to_ground))continue;
+            }
             if(score<best){best=score;x=xx;y=yy;layer=l;}
           }
       return layer;
     };
     const int original_sx=sx,original_sy=sy,original_gx=gx,original_gy=gy;
-    const int sl=snap_endpoint(sx,sy,sg,start);
-    int gl=snap_endpoint(gx,gy,gg,goal);
+    const int sl=snap_endpoint(sx,sy,sg,start,accept_start!=nullptr);
+    int gl=snap_endpoint(gx,gy,gg,goal,false);
     if(sl<0 || (gl<0 && !progressive))return false;
     // 完整路线必须绑定原目标所在地面格，端点搜索半径不能把远处缺测目标当成已到达。
     if(progressive && (gl<0 || goal[0]<(gx+minx)*q || goal[0]>(gx+minx+1)*q ||
@@ -610,7 +620,7 @@ extern "C" void pct_destroy(void* planner){delete static_cast<Planner*>(planner)
 extern "C" void pct_result_free(PctResult* result){delete[] result->points;result->points=nullptr;}
 extern "C" int pct_plan(void* planner,const double* start,const double* goal,PctResult* result,
                          CancelFn cancel,const void* user,bool progressive,const double* rejected,char* err,size_t cap,
-                         CollisionEvidence* evidence){
+                         CollisionEvidence* evidence, StartAllowed accept_start=nullptr,const void* start_context=nullptr){
   const CollisionEvidenceScope capture(evidence);
   const auto begin=std::chrono::steady_clock::now();
   try {
@@ -628,7 +638,7 @@ extern "C" int pct_plan(void* planner,const double* start,const double* goal,Pct
     }
     for(;;){
       if(cancel&&cancel(user)){error(err,cap,"PCT规划已取消");return 2;}
-      if(p.plan_region(start,goal,margin,*result,cancel,user,progressive,progressive && margin>=full,rejected)){
+      if(p.plan_region(start,goal,margin,*result,cancel,user,progressive,progressive && margin>=full,rejected,accept_start,start_context)){
         result->elapsed_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();return 0;
       }
       if(p.astar.Cancelled()||(cancel&&cancel(user))){error(err,cap,"PCT规划已取消");return 2;}

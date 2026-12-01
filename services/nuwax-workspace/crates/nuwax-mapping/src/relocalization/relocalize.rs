@@ -213,8 +213,9 @@ pub const WALL_NORMAL_Z_MAX: f64 = 0.7;
 
 // Go2 办公室录制针对零错误接受选出的冲突比例。
 const CONFLICT_RATIO_MAX: f64 = 15.0 / 323.0;
+const GLOBAL_CONFLICT_MAX: f64 = 0.002;
 const SEED_CONFLICT_MAX: f64 = 0.0025;
-const SEED_WALL_RANGE_M: f64 = 2.0;
+const NEAR_WALL_RANGE_M: f64 = 2.0;
 const GLOBAL_VOXEL_M: f64 = 0.2;
 
 /// 计算变换相对 world z-up 的倾斜角（度）。
@@ -379,7 +380,7 @@ impl SourceCloud {
 pub struct RelocalizationScore {
     /// 墙面源点中0.15米内有目标点的比例。
     pub wall_fitness: f64,
-    /// 射线中段穿过地图竖向结构体素且终点无对应的比例，人工近域以近距失配加权。
+    /// 射线中段穿过地图竖向结构体素且终点无对应的比例。搜索后的候选以近距失配加权。
     pub penetration: f64,
     /// 墙面内点均方根误差。
     pub rmse: f64,
@@ -453,7 +454,7 @@ fn score_alignment(
     source: &SourceCloud,
     transform: Isometry3<f64>,
     target: &TargetCache,
-    caller_seed: bool,
+    weight_by_near_walls: bool,
 ) -> RelocalizationScore {
     let mut near_walls = 0_usize;
     let mut near_misses = 0_usize;
@@ -490,7 +491,7 @@ fn score_alignment(
         let origin = transform * origin;
         let direction = point - origin;
         let length = direction.norm();
-        if caller_seed && length < SEED_WALL_RANGE_M {
+        if weight_by_near_walls && length < NEAR_WALL_RANGE_M {
             near_walls += 1;
             near_misses += usize::from(matched.is_none());
         }
@@ -520,7 +521,7 @@ fn score_alignment(
     // 2×2 对称矩阵的较小特征值。
     let smaller = (xx + yy) / 2.0 - (((xx - yy) / 2.0).powi(2) + xy * xy).sqrt();
     let penetration = penetrated as f64 / rays.max(1) as f64;
-    let penetration = if caller_seed {
+    let penetration = if weight_by_near_walls {
         // 同时看全窗的射线冲突与短射线的墙面失配。补计一次失配，防止少量近点
         // 偶然对上时把远处的冲突清零；没有近墙时失配比例为 1。
         let near_miss = (near_misses + 1) as f64 / (near_walls + 1) as f64;
@@ -754,7 +755,7 @@ fn finish_global_candidates(
             } else {
                 refine_seed_alignment(source, target, registration.transformation, odom)
             };
-            let score = score_alignment(source, transform, target, !automatic);
+            let score = score_alignment(source, transform, target, true);
             Ok::<_, String>((transform, score, registration.iterations + iterations))
         })
         .collect();
@@ -796,7 +797,7 @@ fn finish_global_candidates(
     let agrees_with_local = confirmed_local
         .is_some_and(|pose| !different_positions(&(transformation * odom), &(pose * odom)));
     let conflict_limit = if automatic {
-        CONFLICT_RATIO_MAX
+        GLOBAL_CONFLICT_MAX
     } else {
         SEED_CONFLICT_MAX
     };

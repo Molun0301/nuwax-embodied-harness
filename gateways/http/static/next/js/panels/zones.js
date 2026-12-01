@@ -534,6 +534,8 @@ export function mountZones(root, ctx) {
     }
   });
   window.addEventListener('map:view-changed', () => { if (state.overlaySvg) redrawOverlay(); });
+  // 三维模块按需加载，第一次打开三维视图时才就绪；就绪时补发当前禁行区，之前发出的它没收到。
+  window.addEventListener('pointcloud3d:ready', emitZonesUpdated);
   // 二维地图每画一帧同步覆盖层视口（地图核心在绘制末尾调用这个钩子）。
   const previousTick = window.__nuwaxMapDrawTick;
   window.__nuwaxMapDrawTick = () => { if (typeof previousTick === 'function') previousTick(); if (state.overlaySvg) redrawOverlay(); };

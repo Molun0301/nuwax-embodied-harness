@@ -277,34 +277,12 @@ function normalizeForbiddenZone(value) {
   };
 }
 
-function forbiddenZoneEntry(value, preferredMapName = null) {
-  let root = value;
-  for (let index = 0; index < 3; index += 1) {
-    if (!root || typeof root !== 'object' || root.maps || root.zones || root.map_name) break;
-    const next = root.data || root.result || root.payload;
-    if (!next || next === root) break;
-    root = next;
-  }
-  if (!root || typeof root !== 'object') return null;
-  let entry = root;
-  let mapName = String(root.map_name || '').trim() || null;
-  if (root.maps && typeof root.maps === 'object') {
-    const keys = Object.keys(root.maps);
-    const preferred = String(preferredMapName || '').trim();
-    const key = preferred
-      ? Object.prototype.hasOwnProperty.call(root.maps, preferred)
-        ? preferred
-        : keys.find((candidate) => String(root.maps[candidate] && root.maps[candidate].map_name || '').trim() === preferred) || null
-      : keys.length === 1 ? keys[0] : null;
-    if (!key) return null;
-    entry = root.maps[key] || {};
-    mapName = String(entry.map_name || key).trim() || null;
-  }
-  if (!Array.isArray(entry.zones)) return null;
+// 禁行区面板读写接口后发出的整张地图禁行区 {map_name, zones}；每次都是该地图的完整列表，后到的直接替换先到的。
+function forbiddenZoneEntry(value) {
+  if (!value || typeof value !== 'object' || !Array.isArray(value.zones)) return null;
   return {
-    mapName,
-    generation: Math.max(0, Number(entry.generation) || 0),
-    zones: entry.zones.map(normalizeForbiddenZone).filter(Boolean),
+    mapName: String(value.map_name || '').trim() || null,
+    zones: value.zones.map(normalizeForbiddenZone).filter(Boolean),
   };
 }
 
@@ -452,7 +430,6 @@ class PointCloud3DViewer extends PointCloudProcessor {
     this._forbiddenZoneResources = [];
     this._forbiddenZoneRenderState = null;
     this._forbiddenZoneMapName = null;
-    this._forbiddenZoneGeneration = 0;
     this._trajectory = [];
     this._navigationPath = [];
     this._navigationLocalPath = [];
@@ -625,7 +602,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
   }
 
   _applyCloudPageState(state = null) {
-    this._syncDenseHeightBand();
+    this._syncHeightFloor();
     if (!this._incrementalActive || !this._incrementalCloud || this._pointStyle === 'full') return;
     const layer = this._incrementalCloud;
     this._displayedPointCount = layer.displayedPointCount;
@@ -1390,6 +1367,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
     if (job.positions === this._allPositions) {
       this._floorLevelSource = floor ? job.positions : null;
       this._floorLevelCache = floor?.levels ?? null;
+      this._syncHeightFloor();
     }
     this._renderedCloudMapRevision = job.revision;
     this._renderedCloudSourceKey = this._cloudSourceKey;
@@ -1405,12 +1383,17 @@ class PointCloud3DViewer extends PointCloudProcessor {
     }));
   }
 
-  // 完整点云与“高度”样式用同一条色带：当前楼层地面向上 HEIGHT_BAND_M 米。地面取分页点云层的检测结果，
-  // 旧全量点云取预处理缓存的楼层；还没有地面结果时保留原色带。
-  _syncDenseHeightBand() {
-    if (!this._denseCloud) return;
+  // 完整点云与“高度”样式用同一条色带：当前楼层地面向上 HEIGHT_BAND_M 米；禁行区也画在这个地面上（地图零高度不一定是地面，
+  // Go2 地图的地面约在 −0.4 米，画在零高度会浮在半空）。地面取分页点云层的检测结果，旧全量点云取预处理缓存的楼层；
+  // 还没有地面结果时保持原样。
+  _syncHeightFloor() {
     const floorZ = this._incrementalActive ? this._incrementalCloud.heightFloorZ : this._selectFloorLevel(this._floorLevelCache || []);
     if (floorZ === null) return;
+    if (this._forbiddenZoneGroup && this._forbiddenZoneGroup.position.z !== floorZ) {
+      this._forbiddenZoneGroup.position.z = floorZ;
+      this._requestRender();
+    }
+    if (!this._denseCloud) return;
     this._denseCloud.setHeightFloor(floorZ);
     if (!this._incrementalActive) this._activeFloorZ = floorZ;
   }
@@ -1440,7 +1423,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
         this._denseCloud.setHeightStops(HEIGHT_COLOR_STOPS);
         this._scene.add(this._denseCloud.group);
       }
-      this._syncDenseHeightBand();
+      this._syncHeightFloor();
       this._denseCloud.setDisplaySource(this._denseSourceSuspended ? null : this._pointCloudMapWatermark?.header || null);
       if (this._visible) this._denseCloud.start();
       return;
@@ -2556,8 +2539,7 @@ class PointCloud3DViewer extends PointCloudProcessor {
     const previous = this._forbiddenZoneRenderState;
     const sameOwner = previous?.mapName === this._forbiddenZoneMapName;
     const sameBounds = previous && ['minX', 'maxX', 'minY', 'maxY'].every(key => previous.bounds?.[key] === bounds?.[key]);
-    if (sameOwner && previous.generation === this._forbiddenZoneGeneration
-        && previous.zones === zones && sameBounds) return;
+    if (sameOwner && previous.zones === zones && sameBounds) return;
 
     // IDs are explicit ownership, not content hashes. Duplicate/empty IDs retain
     // occurrence order so legacy accepted envelopes cannot lose any zones.
@@ -2622,27 +2604,16 @@ class PointCloud3DViewer extends PointCloudProcessor {
     }
     this._forbiddenZoneGroup.children.sort((left, right) => order.get(left) - order.get(right));
     this._forbiddenZoneResources = next;
-    this._forbiddenZoneRenderState = { mapName: this._forbiddenZoneMapName,
-      generation: this._forbiddenZoneGeneration, zones, bounds };
+    this._forbiddenZoneRenderState = { mapName: this._forbiddenZoneMapName, zones, bounds };
     this._requestRender();
   }
 
-  updateForbiddenZones(envelope, allowMapSwitch = false) {
-    const preferredMapName = allowMapSwitch ? null : this._forbiddenZoneMapName;
-    const entry = forbiddenZoneEntry(envelope, preferredMapName);
+  // 原来按载荷里的 generation 丢弃“不新于”已收到的更新；接口从不给 generation（恒为 0），同一地图只有第一次能进来，
+  // 而面板切到地图时先发空列表、读到后才发真实列表，结果三维一直是空的，修改后也不更新。
+  updateForbiddenZones(envelope) {
+    const entry = forbiddenZoneEntry(envelope);
     if (!entry) return false;
-    if (
-      this._forbiddenZoneMapName
-      && entry.mapName
-      && entry.mapName !== this._forbiddenZoneMapName
-      && !allowMapSwitch
-    ) return false;
-    if (
-      entry.mapName === this._forbiddenZoneMapName
-      && entry.generation <= this._forbiddenZoneGeneration
-    ) return false;
-    this._forbiddenZoneMapName = entry.mapName || this._forbiddenZoneMapName;
-    this._forbiddenZoneGeneration = entry.generation;
+    this._forbiddenZoneMapName = entry.mapName;
     this._forbiddenZones = entry.zones.slice();
     this._rebuildForbiddenZones();
     return true;
@@ -2853,7 +2824,6 @@ class PointCloud3DViewer extends PointCloudProcessor {
     this._forbiddenZoneGroup = null;
     this._forbiddenZones = [];
     this._forbiddenZoneMapName = null;
-    this._forbiddenZoneGeneration = 0;
     this._semanticGroup = null;
     this._trajectoryLine = null;
     this._navPathLine = null;
@@ -3138,11 +3108,7 @@ window.addEventListener('pointcloud3d:semantic-visibility', (e) => {
 });
 
 window.addEventListener('forbidden-zones:updated', (e) => {
-  window.pointcloud3d.updateForbiddenZones(e.detail || {}, true);
-});
-
-window.addEventListener('stream:navigation.forbidden_zones', (e) => {
-  window.pointcloud3d.updateForbiddenZones(e.detail || {});
+  window.pointcloud3d.updateForbiddenZones(e.detail);
 });
 
 window.addEventListener('stream:pointcloud_map.meta', (e) => {

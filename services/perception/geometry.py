@@ -57,8 +57,9 @@ class DetectionGeometryAugmentor:
         frame_tree: Optional[FrameTree] = None,
         current_pose: Optional[Pose] = None,
         self_region: Optional[SelfBodyRegion] = None,
+        visibility_probes=(),
     ) -> Tuple[Tuple[Detection2D, ...], Dict[str, object]]:
-        if not detections_2d:
+        if not detections_2d and not visibility_probes:
             return detections_2d, {}
 
         detections_2d, segmentation_enriched_count = self._augment_segmentation_attributes(
@@ -99,6 +100,31 @@ class DetectionGeometryAugmentor:
             return _projection_degraded(detections_2d, metadata, "no_projectable_points")
 
         projected_pixels, camera_points, map_points, map_frame_id = prepared
+        if visibility_probes:
+            visible = []
+            for probe in visibility_probes:
+                left, top, right, bottom = probe.bounds
+                u, v = (left + right) / 2, (top + bottom) / 2
+                if self._self_region_applies(self_region, image_frame) and self_region.contains_pixels(
+                        np.array([[u, v]]))[0]:
+                    continue
+                # 四个象限均有射线抵达旧物体前表面，且框内没有更近的遮挡。
+                x, y = projected_pixels.T
+                inside = (x >= left) & (x <= right) & (y >= top) & (y <= bottom)
+                if np.count_nonzero(inside) < self._min_support_points:
+                    continue
+                if camera_points[inside, 2].min() < probe.front_depth:
+                    continue
+                quadrants = (x[inside] >= u).astype(np.int8) + 2 * (y[inside] >= v)
+                if np.all(np.bincount(quadrants, minlength=4)):
+                    visible.append((probe.instance_id, probe.last_event))
+            if visible:
+                metadata["visible_memory_instances"] = {
+                    "instances": visible, "session_id": current_pose.session_id,
+                    "correction_seq": current_pose.correction_seq,
+                    "source_timestamp_ns": image_frame.metadata.get("source_timestamp_ns",
+                        int(image_frame.timestamp.timestamp() * 1e9)),
+                }
         if self._self_region_applies(self_region, image_frame):
             # 机器人自身占据的像素上的点不是任何环境物体的几何支持。
             keep = ~self_region.contains_pixels(projected_pixels)

@@ -3,10 +3,12 @@ import math
 
 from contracts.geometry import Pose
 from contracts.memory import MemoryPayloadFilter, MemoryRecordKind
+from contracts.spatial_memory import InstanceConfirmationState
 from core.capability import Capability
 from core.errors import GatewayError
 from gateways.capabilities.common import schema
 from services.memory.semantic_map.scene_graph_geometry import target_in_scene_spaces
+from services.memory.presence import item_presence
 
 
 KINDS = {
@@ -27,7 +29,20 @@ def waypoint(pose):
     return {**pose.position.model_dump(), "frame_id": pose.frame_id, "yaw_rad": yaw}
 
 
-def present_match(memory, match, rooms, navigation_frame):
+def object_evidence(snapshot, record, kind):
+    if kind == "instance":
+        instance = record
+    elif kind == "observation":
+        iid = next(iter(record.linked_instance_ids), record.metadata.get("short_term_instance_id"))
+        instance = snapshot.model_map("instance").get(iid)
+        if instance is None or instance.confirmation_state == InstanceConfirmationState.TENTATIVE:
+            return {"presence": {"status": "historical_observation"}}
+    else:
+        return {}
+    return {"instance_id": instance.instance_id, "presence": item_presence(instance)}
+
+
+def present_match(memory, match, rooms, navigation_frame, snapshot):
     kind = match.record_kind
     if match.semantic_instance is not None:
         record = match.semantic_instance
@@ -72,7 +87,8 @@ def present_match(memory, match, rooms, navigation_frame):
             "name": name, "room": (room.primary_label or room.scene_space_id) if room else None,
             "position_kind": position_kind, "position": {**pose.position.model_dump(), "frame_id": pose.frame_id} if pose else None,
             "last_seen": seen.isoformat(), "can_navigate": approach is not None, "approach_pose": approach,
-            "score": match.score, "photo_id": next(iter(images), None)}
+            "score": match.score, "photo_id": next(iter(images), None),
+            **object_evidence(snapshot, record, RECORD_TYPES.get(match.record_id.split("_", 1)[0]))}
 
 
 def first_photo(memory, library, photo_ids):
@@ -111,7 +127,8 @@ def search_memory(platform, args):
     result = memory.search_records(args["query"].strip(), kinds=kinds, limit=args.get("limit", 5),
         payload_filter=MemoryPayloadFilter(map_name=library), position_filter=contains if near or args.get("room") else None)
     navigation_frame = frame if state and state.map_name == library and state.can_navigate else None
-    items = [present_match(memory, match, rooms, navigation_frame) for match in result.matches]
+    snapshot = memory.library_snapshot(library)
+    items = [present_match(memory, match, rooms, navigation_frame, snapshot) for match in result.matches]
     images = first_photo(memory, library, (item["photo_id"] for item in items if item["photo_id"]))
     return {"map_name": library, "items": items, "images": images}
 
@@ -130,7 +147,7 @@ def get_memory_item(platform, args):
         photos = source.artifact_ids if source else []
     else:
         photos = getattr(record, "artifact_ids", record.metadata.get("artifact_ids", []))
-    return {"map_name": snapshot.name, "id": identity, "record": record,
+    return {"map_name": snapshot.name, "id": identity, "record": record, **object_evidence(snapshot, record, kind),
             "images": first_photo(platform.memory, snapshot.name, photos)}
 
 

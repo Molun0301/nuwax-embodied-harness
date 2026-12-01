@@ -17,6 +17,7 @@ from services.memory.inspection_pose_planner import InspectionPosePlanner
 from services.memory.instance_consolidation import InstanceConsolidator, InstanceMerge
 from services.memory.instance_evidence import ADMISSION_AUTOMATIC, ADMISSION_EXPLICIT, measurement_sigma_m, observation_support_points, accumulate_support_voxels, support_extent, fuse_position, update_label_votes, primary_label, cross_label_geometry_compatible, record_support_evidence, cooccurrence_evidence, cooccurrence_sources, observation_source_key, observation_window_sources, remember_coobserved_instances, instance_identity_ids, observation_source_index, historical_coobserved_ids, geometry_overlap_diagnostics, measurement_geometry_fit
 from services.memory.object_extent import merge_object_extent, resolve_object_extent
+from services.memory.presence import MOVED_AFTER_MISSES
 from services.memory.correction_buckets import add_observation
 from services.memory.map_correction import SAMPLE_SOURCE, SESSION_KEY
 from services.memory.spatial_candidate_index import SpatialCandidateIndex, overlaps
@@ -601,6 +602,10 @@ class InstanceAssociationService:
             metadata['object_extent'] = extent
         metadata.pop('lifecycle_aged', None)
         metadata.pop('pending_localization', None)
+        miss = metadata.get('visible_miss')
+        if miss and not repeated and (observation.pose.session_id != miss['session_id']
+                or (observation.pose.source_timestamp_ns or 0) > miss['source_timestamp_ns']):
+            metadata.pop('visible_miss')
         metadata.update(dynamic_metadata)
         updates = {'label': label, 'display_name': self._label_display(current, observation, label), 'support_evidence': evidence, 'pose': blended_pose, 'map_name': map_name or current.map_name, 'topo_node_id': observation.topo_node_id or current.topo_node_id, 'semantic_region_id': observation.semantic_region_id or current.semantic_region_id, 'confidence': max(float(current.confidence), float(observation.score)), 'observation_count': updated_count, 'last_seen_ts': current.last_seen_ts if repeated else now, 'artifact_ids': artifact_ids, 'semantic_labels': semantic_labels, 'visual_labels': visual_labels, 'vision_tags': self._merge_strings(current.vision_tags, observation.semantic_labels), 'movability': movability, 'dynamic_state': dynamic_state, 'observation_window': observation_window, 'lifecycle_state': InstanceLifecycleState.ACTIVE, 'metadata': metadata, 'attributes': self._observer_attributes(observation, previous=current.attributes), 'supporting_observation_event_ids': supporting_event_ids}
         isolated_updates = {key: copy.deepcopy(value) for key, value in updates.items()}
@@ -897,6 +902,7 @@ class InstanceAssociationService:
             lifecycle_state = InstanceLifecycleState.UNCERTAIN
         if lifecycle_state == InstanceLifecycleState.ACTIVE and (
             instance.metadata.get('pending_localization') is True
+            or instance.metadata.get('visible_miss', {}).get('count', 0) >= MOVED_AFTER_MISSES
             or (instance.confirmation_state == InstanceConfirmationState.CONFIRMED
                 and instance.metadata.get('dynamic_window_displacement_m', 0.0) >= self._QUASI_STATIC_DISPLACEMENT_M)
         ):

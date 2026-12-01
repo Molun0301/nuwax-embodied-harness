@@ -278,6 +278,10 @@ class ScenesMixin:
             store.delete("instance", identifier)
         # 观察关系和区域聚合也会追加实例字段，一并留到本批次末尾写入。
         instance_view = ChainMap(changes, store.model_map("instance"))
+        if admission == ADMISSION_AUTOMATIC and context.metadata.get("visible_memory_instances"):
+            from services.memory.presence import record_visible_misses
+            observed = {outcome.instance.instance_id for outcome in outcomes if outcome.instance is not None}
+            record_visible_misses(context, observed, changes, instance_view)
         events = tuple(events)
         self._record_observation_graph_relations(
             observation_events=events, association_outcomes=outcomes, instance_view=instance_view)

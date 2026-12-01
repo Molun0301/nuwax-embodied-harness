@@ -15,6 +15,10 @@ from services.memory.instance_classification import classify_instance_category
 from services.memory.semantic_map.semantic_map_builder import SemanticMapBuildResult
 
 class InstancesMixin:
+    def expected_views(self, sample):
+        from services.memory.presence import expected_views
+        return expected_views(self.snapshot(), sample.context, sample.inputs, sample.map_name)
+
     @staticmethod
     def _instance_view_order(item):
         timestamp = item.last_seen_ts
@@ -209,7 +213,7 @@ class InstancesMixin:
             _, prepared = self._prepare_map_sample(store, pose, projected)
             photos = self._copy_photos(store, perception_context, image_bytes) if projected else ()
             values = tuple(replace(item, source_artifact_ids=tuple(photos)) for item in prepared)
-            if not values:
+            if not values and not perception_context.metadata.get("visible_memory_instances"):
                 return (), (), []
             _, outcomes = self._write_perception_observations(
                 store, values, admission=admission, context=perception_context,

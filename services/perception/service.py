@@ -881,15 +881,15 @@ class PerceptionService:
         return None
 
     def complete_observation_geometry(self, context, inputs, *, store_artifact=False,
-                                      stop_event=None):
+                                      stop_event=None, visibility_probes=()):
         """完成同帧几何与关键帧抓图，返回结果后结束感知操作。"""
         with self._operation():
             return self._complete_observation_geometry(
                 context, inputs, store_artifact=store_artifact,
-                stop_event=stop_event)
+                stop_event=stop_event, visibility_probes=visibility_probes)
 
     def _complete_observation_geometry(self, context, inputs, *, store_artifact=False,
-                                      stop_event=None):
+                                      stop_event=None, visibility_probes=()):
         """后台补几何与关键帧照片，复用本次检测结果，不再次抓拍或推理。"""
         if inputs is None:
             return context, None, None
@@ -899,6 +899,7 @@ class PerceptionService:
         detections, metadata = self._augment_detection_geometry(
             tuple(context.observation.detections_2d), image_frame=image_frame, camera_info=camera_info,
             reference=reference, self_region=region_from_detection_metadata(context.metadata.get("detection_metadata")),
+            visibility_probes=visibility_probes,
         )
         artifact = context.image_artifact
         if store_artifact and artifact is None:
@@ -1593,9 +1594,9 @@ class PerceptionService:
         )
 
     def _augment_detection_geometry(
-        self, detections, *, image_frame, camera_info, reference, self_region,
+        self, detections, *, image_frame, camera_info, reference, self_region, visibility_probes=(),
     ):
-        if camera_info is None or not detections:
+        if camera_info is None or not (detections or visibility_probes):
             reason = "camera_info_missing" if detections else "no_detections"
             return detections, {"geometry_stage_status": "completed", "geometry_degraded_reason": reason,
                                 "geometry_projection_degradation_reason": reason}
@@ -1607,6 +1608,7 @@ class PerceptionService:
         detections, metadata = self._geometry_augmentor.augment_detections(
             detections, image_frame=image_frame, camera_info=camera_info,
             point_cloud=cloud, frame_tree=geometry.frame_tree, current_pose=geometry.pose, self_region=self_region,
+            visibility_probes=visibility_probes,
         )
         reason = metadata.get("geometry_projection_degradation_reason", "")
         if reason == "point_cloud_unavailable" and geometry.reason:

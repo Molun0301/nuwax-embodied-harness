@@ -174,8 +174,13 @@ class PerceptionVideoRuntime:
         if sample.complete:
             return sample
         inputs = sample.inputs
+        visibility = {}
+        if (inputs is not None and self._remember_keyframes and self._memory_service is not None
+                and sample.context.metadata.get("stage_status", {}).get("detector") == "completed"
+                and sample.context.metadata.get("detection_metadata", {}).get("open_vocabulary_classes")):
+            visibility["visibility_probes"] = self._memory_service.expected_views(sample)
         context, pose, tree = self._perception_service.complete_observation_geometry(
-            sample.context, inputs, store_artifact=True, stop_event=self._stop)
+            sample.context, inputs, store_artifact=True, stop_event=self._stop, **visibility)
         return self.publish_sample(context, map_name=sample.map_name,
             pose=pose if inputs is not None else sample.pose,
             frame_tree=tree if inputs is not None else sample.frame_tree, image_bytes=sample.image_bytes,

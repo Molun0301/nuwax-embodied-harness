@@ -38,6 +38,7 @@ pub(crate) fn test_free_cells(
         evidence_from_map: map_from_evidence.inverse(),
         free: cells.into_iter().map(|cell| (cell, ())).collect(),
         dynamic_points: AHashSet::new(),
+        associated: AHashSet::new(),
     })
 }
 
@@ -92,6 +93,7 @@ impl OnlineDufo {
                 evidence_from_map: map_from_evidence.inverse(),
                 free: free.into_iter().map(|c| ((c.key, c.depth), ())).collect(),
                 dynamic_points,
+                associated: AHashSet::new(),
             }),
             indices,
         ))
@@ -108,11 +110,12 @@ pub(crate) struct DufoFrame {
     evidence_from_map: Isometry3<f64>,
     free: AHashMap<([i32; 3], u32), ()>,
     dynamic_points: AHashSet<[u64; 3]>,
+    associated: AHashSet<[i32; 3]>,
 }
 impl MappedFrame {
     pub(crate) fn clear_bounds(&self) -> Option<([f64; 3], [f64; 3])> {
         let Self::Dufo(frame) = self;
-        if frame.free.is_empty() {
+        if !self.has_clears() {
             return None;
         }
         let mut low = [f64::INFINITY; 3];
@@ -130,6 +133,13 @@ impl MappedFrame {
                     low[axis] = low[axis].min(p[axis] - 1e-6);
                     high[axis] = high[axis].max(p[axis] + 1e-6);
                 }
+            }
+        }
+        let size = f64::from(crate::pointcloud::VOXEL_SIZE);
+        for &key in &frame.associated {
+            for axis in 0..3 {
+                low[axis] = low[axis].min(f64::from(key[axis]) * size);
+                high[axis] = high[axis].max((f64::from(key[axis]) + 1.) * size);
             }
         }
         Some((low, high))
@@ -165,7 +175,10 @@ impl MappedFrame {
                 }
             }
             (low, high)
-        }))
+        }).chain(frame.associated.iter().map(|key| {
+            let size = f64::from(crate::pointcloud::VOXEL_SIZE);
+            (key.map(|v| f64::from(v) * size), key.map(|v| (f64::from(v) + 1.) * size))
+        })))
     }
 
     /// 有规则格键的表示可直接枚举相交键，查询次数只取决于新增空单元。
@@ -213,6 +226,7 @@ impl MappedFrame {
             evidence_from_map: Isometry3::identity(),
             free: AHashMap::new(),
             dynamic_points: AHashSet::new(),
+            associated: AHashSet::new(),
         })
     }
     pub(crate) fn bind_points(&mut self, points: &[Point3<f64>], static_indices: &[u32]) {
@@ -236,14 +250,30 @@ impl MappedFrame {
             Self::Dufo(f) => f.dynamic_points.contains(&p.map(f64::to_bits)),
         }
     }
+    pub(crate) fn associate_points(&mut self, points: impl IntoIterator<Item = [f64; 3]>) {
+        let Self::Dufo(frame) = self;
+        frame.dynamic_points.extend(points.into_iter().map(|p| p.map(f64::to_bits)));
+    }
+
+    pub(crate) fn associate_voxels(&mut self, keys: impl IntoIterator<Item = [i32; 3]>) {
+        let Self::Dufo(frame) = self;
+        frame.associated.extend(keys);
+    }
+
     pub(crate) fn has_clears(&self) -> bool {
         match self {
-            Self::Dufo(f) => !f.free.is_empty(),
+            Self::Dufo(f) => !f.free.is_empty() || !f.associated.is_empty(),
         }
     }
     pub(crate) fn clears(&self, p: [f64; 3]) -> bool {
         match self {
             Self::Dufo(f) => {
+                if !f.associated.is_empty()
+                    && crate::pointcloud::voxel_key(p, crate::pointcloud::VOXEL_SIZE)
+                        .is_some_and(|(x, y, z)| f.associated.contains(&[x, y, z]))
+                {
+                    return true;
+                }
                 let p = f.evidence_from_map * Point3::from(p);
                 let key =
                     [p.x, p.y, p.z].map(|v| ((v as f32 as f64) / f.resolution).floor() as i32);

@@ -2118,6 +2118,31 @@ apply = "restart"
 panel = "建图与定位"
 category = "建图"
 
+[geometry.mapping_dynamic_cluster_link_m]
+type = "float"
+min = 0.0
+min_exclusive = true
+default = 0.10
+title = "动态点向下连接距离"
+description = "从已判动态或已撤销的点沿非地面回波向下寻找相连点时，每一步允许的最大距离（米）。"
+unit = "米"
+consumers = ["services/nuwax-workspace/crates/nuwax-config/src/sections.rs:Geometry.mapping_dynamic_cluster_link_m"]
+apply = "restart"
+panel = "建图与定位"
+category = "去动态"
+
+[geometry.mapping_dynamic_ground_margin_m]
+type = "float"
+min = 0.0
+default = 0.04
+title = "动态点与地面分离余量"
+description = "沿动态点簇向下关联时，保留与实测地面相差不超过此距离的点（米）。"
+unit = "米"
+consumers = ["services/nuwax-workspace/crates/nuwax-config/src/sections.rs:Geometry.mapping_dynamic_ground_margin_m"]
+apply = "restart"
+panel = "建图与定位"
+category = "去动态"
+
 [geometry.mapping_dynamic_inflate_hits_dist_m]
 type = "float"
 min = 0.0

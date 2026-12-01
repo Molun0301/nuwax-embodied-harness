@@ -1,5 +1,6 @@
 //! 原点云拥有方维护的固定精度源；完整块提交和展示容量互不影响。
-use super::{dynamic_cloud::DynamicCloudFilter, voxel_key, VoxelIndex};
+use super::{dynamic_cloud::DynamicCloudFilter, dynamic_cluster::Cluster, voxel_key, VoxelIndex};
+use crate::{dense_cloud::DenseCloud, dynamic_backend::MappedFrame};
 #[cfg(test)]
 use super::VOXEL_SIZE;
 use ahash::AHashSet;
@@ -163,7 +164,7 @@ impl FineCloud {
     ) -> Result<Vec<u32>, String> {
         self.accumulate_frame(
             session_id, sensor_id, sequence, points, origin, stamp, shared,
-            None::<fn(&[u32]) -> Vec<u32>>,
+            None::<fn(&[u32], &MappedFrame) -> Vec<u32>>, None,
         ).map(|(ground, _)| ground)
     }
 
@@ -176,12 +177,20 @@ impl FineCloud {
         points: &[Point3<f64>],
         origin: [f64; 3],
         stamp: u64,
-        shared: crate::dynamic_backend::MappedFrame,
-        select: impl FnOnce(&[u32]) -> Vec<u32>,
-    ) -> Result<(Vec<u32>, Vec<u32>), String> {
-        self.accumulate_frame(
+        shared: MappedFrame,
+        dense: &DenseCloud,
+        select: impl FnOnce(&[u32], &MappedFrame) -> Vec<u32>,
+    ) -> Result<(Vec<u32>, Vec<u32>, MappedFrame), String> {
+        let geometry = nuwax_config::geometry().expect("启动已捕获 geometry 配置");
+        let cluster = Cluster {
+            link_m: geometry.mapping_dynamic_cluster_link_m,
+            ground_margin_m: geometry.mapping_dynamic_ground_margin_m,
+        };
+        let (ground, admitted) = self.accumulate_frame(
             session_id, sensor_id, sequence, points, origin, stamp, Some(shared), Some(select),
-        )
+            Some((cluster, dense)),
+        )?;
+        Ok((ground, admitted, self.dynamic.take_shared_frame()))
     }
 
     fn accumulate_frame(
@@ -193,10 +202,11 @@ impl FineCloud {
         origin: [f64; 3],
         stamp: u64,
         shared: Option<crate::dynamic_backend::MappedFrame>,
-        select: Option<impl FnOnce(&[u32]) -> Vec<u32>>,
+        select: Option<impl FnOnce(&[u32], &MappedFrame) -> Vec<u32>>,
+        cluster: Option<(Cluster, &DenseCloud)>,
     ) -> Result<(Vec<u32>, Vec<u32>), String> {
         let result: Result<_, String> = (|| {
-            let keys = self.prepare_frame(points, Some(origin), stamp, shared)?;
+            let keys = self.prepare_frame(points, Some(origin), stamp, shared, cluster)?;
             if select.is_none() {
                 self.write_full_occupancy(points, &keys, stamp)?;
             }
@@ -217,8 +227,14 @@ impl FineCloud {
                 session_generation: session_id,
             });
             let (updates, ground, admitted) = if let Some(select) = select {
+                let dynamic = self.dynamic.shared_frame_mut();
+                let (cluster, _) = cluster.expect("建图已提供向下关联配置");
                 let result = heightfield_capture::classify_building(
-                    &mut self.writer, &returns, &removed, sequence, stamp, source, select,
+                    &mut self.writer, &returns, &removed, sequence, stamp, source,
+                    |ground, old| {
+                        cluster.current(points, &keys, ground, old, size, dynamic);
+                        select(ground, dynamic)
+                    },
                 )?;
                 let occupied = result.2.iter().map(|&i| keys[i as usize]).collect();
                 self.write_occupancy(occupied, stamp)?;
@@ -248,7 +264,7 @@ impl FineCloud {
         stamp: u64,
         shared: Option<crate::dynamic_backend::MappedFrame>,
     ) -> Result<Vec<nuwax_map_chunks::Key>, String> {
-        let keys = self.prepare_frame(points, origin, stamp, shared)?;
+        let keys = self.prepare_frame(points, origin, stamp, shared, None)?;
         self.write_full_occupancy(points, &keys, stamp)?;
         Ok(keys)
     }
@@ -282,7 +298,8 @@ impl FineCloud {
         points: &[Point3<f64>],
         origin: Option<[f64; 3]>,
         timestamp_ns: u64,
-        mut shared: Option<crate::dynamic_backend::MappedFrame>,
+        mut shared: Option<MappedFrame>,
+        cluster: Option<(Cluster, &DenseCloud)>,
     ) -> Result<Vec<nuwax_map_chunks::Key>, String> {
         self.dynamic.clear_frame();
         #[cfg(test)]
@@ -353,12 +370,6 @@ impl FineCloud {
                 // 仍由原过滤器复核并生成撤销增量，后续地面关联与提交语义不变。
                 self.dynamic
                     .adopt(shared.take().unwrap(), &mut voxels, size);
-                self.writer.remove(
-                    self.dynamic
-                        .removed_keys()
-                        .iter()
-                        .map(|key| [key.0, key.1, key.2]),
-                )?;
             } else {
                 let (low, high) = shared.as_ref().and_then(|f| f.clear_bounds()).unwrap_or((
                     origin.map(|v| v - 30.0 - f64::from(size)),
@@ -386,13 +397,27 @@ impl FineCloud {
                         points,
                     );
                 }
-                self.writer.remove(
-                    self.dynamic
-                        .removed_keys()
-                        .iter()
-                        .map(|key| [key.0, key.1, key.2]),
-                )?;
             }
+        }
+        if let Some((cluster, dense)) = cluster {
+            // 稠密层可能独自保留未经结构确认的回波，也用实际判空的格作为种子。
+            let dynamic = self.dynamic.shared_frame_mut();
+            if dynamic.has_clears() {
+                let dense_seeds = dynamic.candidate_grid_keys(f64::from(size), |(x, y, z)| {
+                    dense.contains_voxel([x, y, z])
+                }).expect("去动态后端提供规则格候选");
+                let cleared = self.dynamic.removed_keys().iter().copied()
+                    .chain(dense_seeds.into_iter().filter(|&key| {
+                        self.dynamic.clears(super::voxel_center_f64(key, size))
+                    }))
+                    .map(|(x, y, z)| [x, y, z]).collect::<AHashSet<_>>();
+                let associated = cluster.historical(&mut self.writer, dense, cleared)?;
+                self.dynamic.shared_frame_mut().associate_voxels(associated.iter().copied());
+                self.dynamic.extend_removed(associated);
+            }
+        }
+        if !self.dynamic.removed_keys().is_empty() {
+            self.writer.remove(self.dynamic.removed_keys().iter().map(|&(x, y, z)| [x, y, z]))?;
         }
         #[cfg(test)]
         {

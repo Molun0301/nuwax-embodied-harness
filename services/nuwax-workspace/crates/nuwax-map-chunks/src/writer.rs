@@ -636,6 +636,18 @@ impl Writer {
         }
         Ok(lookups)
     }
+    pub fn contains_voxel(&mut self, key: Key) -> Result<bool, String> {
+        let block = block_key(key);
+        let local = local_key(key);
+        if let Some(dirty) = self.dirty.get(&block) {
+            return Ok(dirty.block.contains_key(&local));
+        }
+        if let Some(reference) = self.blocks.get(&block) {
+            return Ok(self.reader.block(reference)?.contains_key(&local));
+        }
+        Ok(false)
+    }
+
     /// 每个已选块只访问一次，在块内精确筛选实际存在的体素。
     /// 返回命中的全局体素键和实际访问的块数（脏块及读缓存命中也计一次）。
     /// 不设整图点数预算，也不物化未命中的体素；调用方在局部判定后沿原删除入口处理。

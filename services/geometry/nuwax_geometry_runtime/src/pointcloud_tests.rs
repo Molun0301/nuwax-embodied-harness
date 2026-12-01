@@ -23,10 +23,11 @@ fn building_ground_band_writes_only_nearby_ground_on_first_frame() {
     let all: Vec<_> = (0..points.len() as u32).collect();
     let updates = &mut map.structure_updates;
     let body_z = 0.02 - updates.standing_ground_z_m;
-    let (ground, admitted) = map.fine.accumulate_building(
+    let (ground, admitted, _) = map.fine.accumulate_building(
         975, "地面回波", 1, &points, [0., 0., 0.5], 1,
         crate::dynamic_backend::MappedFrame::unfiltered(),
-        |ground| updates.select_building(&points, &all, ground, body_z, 1),
+        &map.dense,
+        |ground, _| updates.select_building(&points, &all, ground, body_z, 1),
     ).unwrap();
     assert_eq!(ground, all);
     assert_eq!(admitted, all[..floor_count]);

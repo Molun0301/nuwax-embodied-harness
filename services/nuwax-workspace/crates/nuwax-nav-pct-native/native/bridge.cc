@@ -743,6 +743,25 @@ struct SourceSearch {
   // 只读取这些列的节点，不展开搜索。
   bool snap(const double* requested,double ground,Key& key,std::array<double,2>& endpoint) {
     const XY origin{static_cast<int>(std::floor(requested[0]/q)),static_cast<int>(std::floor(requested[1]/q))};
+    // 其它列的格心至少相隔下列一个轴向距离。严格更近时，所在列的结果就是原窗口的唯一最近列。
+    const auto [ox,oy] = origin;
+    const double other_lower_bound = std::min({
+        std::abs((ox-0.5)*q-requested[0]), std::abs((ox+1.5)*q-requested[0]),
+        std::abs((oy-0.5)*q-requested[1]), std::abs((oy+1.5)*q-requested[1])});
+    const double planar = std::hypot((ox+0.5)*q-requested[0], (oy+0.5)*q-requested[1]);
+    double local_best = other_lower_bound;
+    for (const auto& layer : column(origin)) {
+      if (!layer.valid) continue;
+      const double score = std::hypot(planar, layer.ground-ground);
+      if (score < local_best) {
+        local_best = score;
+        key = {ox,oy,layer.k};
+      }
+    }
+    if (local_best < other_lower_bound) {
+      endpoint = {requested[0],requested[1]};
+      return true;
+    }
     double best=INFINITY;bool found=false;
     for(int y=origin.second-10;y<=origin.second+10;++y)for(int x=origin.first-10;x<=origin.first+10;++x)
       for(const auto& layer:column({x,y})) {
@@ -800,14 +819,18 @@ struct SourceSearch {
       auto& layers=column({x,y});
       auto visit=[&](Layer& layer) {
         if(!layer.valid||std::abs(layer.ground-state.ground)>height_limit)return;
+        const Key key{x,y,layer.k};
+        const auto existing = states.find(key);
+        const double dz=(layer.ground-state.ground)/q;
+        const double base = state.g + std::sqrt(dz*dz+offset[0]*offset[0]+offset[1]*offset[1]);
+        // 净空与边缘代价非负，单靠几何路程就不能改善的入边也无需再查碰撞。
+        if (existing != states.end() && (existing->second.closed || base >= existing->second.g)) return;
         const double bx=(x+0.5)*q,by=(y+0.5)*q;
         if(!p.transition({ax,ay,state.ground,bx,by,layer.ground}))return;
-        const double dz=(layer.ground-state.ground)/q;
         const double step=soft(x,y,layer)+p.clearance_cost({ax,ay,state.ground,bx,by,layer.ground});
-        const double g=state.g+std::sqrt(dz*dz+offset[0]*offset[0]+offset[1]*offset[1])+step;
-        const Key key{x,y,layer.k};
+        const double g=base+step;
         auto& next=states[key];
-        if(next.closed||g>=next.g)return;
+        if(g>=next.g)return;
         next.g=g;next.ground=layer.ground;
         next.length=state.length+std::hypot(std::hypot(bx-ax,by-ay),layer.ground-state.ground);
         next.from_x=ax;next.from_y=ay;next.from_ground=state.ground;next.from_length=state.length;

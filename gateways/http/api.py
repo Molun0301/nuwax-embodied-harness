@@ -14,6 +14,7 @@ from fastapi.responses import HTMLResponse
 from fastapi.responses import StreamingResponse
 
 from gateways.arguments import strict_json_constant
+from gateways.agent.tools import tool_catalog
 from gateways.auth import GatewayAccessManager
 from core.errors import GatewayError, as_gateway_error
 from gateways.invoke import invoke
@@ -270,9 +271,7 @@ def build_http_router(runtime: Platform, access_manager: GatewayAccessManager) -
 
     @router.get("/api/tools")
     async def api_tools(request: Request) -> Dict[str, Any]:
-        return {"tools": [{"name": cap.name, "description": cap.description,
-                           "inputSchema": cap.input_schema, "kind": cap.kind}
-                          for cap in runtime.capabilities.agent_tools(runtime.robot.manifest.robot_name)]}
+        return {"tools": tool_catalog(runtime)}
 
     @router.get("/api/security/policy")
     async def api_security_policy(request: Request) -> Dict[str, Any]:

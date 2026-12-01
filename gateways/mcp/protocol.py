@@ -11,6 +11,7 @@ from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from core.errors import GatewayError, as_gateway_error
+from gateways.agent.tools import resolve_agent_call, tool_catalog
 from gateways.arguments import strict_json_constant
 from gateways.feedback import build_mcp_tool_result, build_public_error_payload
 from gateways.feedback_stream import feedback_cursor, feedback_events, format_feedback_sse
@@ -40,8 +41,7 @@ def _error_code(error):
 
 
 def _build_tools(platform):
-    return [{"name": cap.name, "description": cap.description, "inputSchema": cap.input_schema}
-            for cap in platform.capabilities.agent_tools(platform.robot.manifest.robot_name)]
+    return [{key: row[key] for key in ("name", "description", "inputSchema")} for row in tool_catalog(platform)]
 
 
 def _build_initialize_result(platform, version):
@@ -140,13 +140,12 @@ def build_mcp_router(platform, access_manager=None) -> APIRouter:
                 name = params.get("name")
                 if not isinstance(name, str):
                     raise GatewayError("tools/call 缺少工具名。", error_code="invalid_params", http_status=400)
-                if name not in {cap.name for cap in platform.capabilities.agent_tools(platform.robot.manifest.robot_name)}:
-                    raise GatewayError("未知 MCP 工具。", error_code="unknown_capability", http_status=404)
                 calling = True
                 def call_tool():
-                    value = invoke(platform, name, params.get("arguments", {}),
+                    target, arguments = resolve_agent_call(platform, name, params.get("arguments", {}))
+                    value = invoke(platform, target, arguments,
                         "mcp:" + (request.headers.get("mcp-session-id") or "client"))
-                    return build_mcp_tool_result(value, platform=platform, tool_name=name)
+                    return build_mcp_tool_result(value, platform=platform, tool_name=target)
 
                 result = await run_in_threadpool(call_tool)
             else:

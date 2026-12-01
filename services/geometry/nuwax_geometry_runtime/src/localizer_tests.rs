@@ -782,12 +782,13 @@ async fn l6_sparse_floor_accumulates_frame_hits_in_coarse_cells() {
     assert!(round.correction.is_some() && !round.limited, "{:?}", round.score);
     round.apply(&session.router, id).await;
 
-    let map_from_odom = mapper.map_from_odom();
+    let odom_from_map = mapper.map_from_odom().inverse();
     let mut before_confirmation = BTreeSet::new();
     let mut expected = BTreeSet::new();
     for (i, elapsed_ms) in [0, 250, 500, 800, 900, 1000, 1250].into_iter().enumerate() {
         let mut frame = l6_frame(id, stamp + elapsed_ms * 1_000_000, 0., 0., 0., None);
-        // 每帧每个 0.20 米粗格有两个回波，七帧落在互不重复的精细体素。
+        // 在地图坐标中布置回波，使每帧的两个点始终落在同一粗格。
+        // 七帧使用互不重复的精细体素，再将各点交给里程计坐标的输入帧。
         for x in 15..19 {
             for y in -3..3 {
                 for slot in [i, i + 8] {
@@ -796,7 +797,7 @@ async fn l6_sparse_floor_accumulates_frame_hits_in_coarse_cells() {
                         f64::from(y * 4 + (slot / 4) as i32) * 0.05 + 0.025,
                         L6_GROUND_Z,
                     );
-                    let (x, y, z) = voxel_key((map_from_odom * p).into(), VOXEL_SIZE).unwrap();
+                    let (x, y, z) = voxel_key(p.into(), VOXEL_SIZE).unwrap();
                     let key = [x, y, z];
                     assert!(!base.contains(&key));
                     if elapsed_ms < 1000 {
@@ -804,7 +805,7 @@ async fn l6_sparse_floor_accumulates_frame_hits_in_coarse_cells() {
                     } else {
                         assert!(expected.insert(key));
                     }
-                    frame.points_body.push(p.into());
+                    frame.points_body.push((odom_from_map * p).into());
                 }
             }
         }

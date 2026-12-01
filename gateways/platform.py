@@ -103,8 +103,9 @@ def build_platform(config) -> Platform:
     from services.navigation.memory_targets import NavigationMemory
     from services.navigation.places import PlaceLookup
     from services.observation_service import ObservationService
-    from services.perception import PerceptionService, PerceptionVideoRuntime, build_platform_perception_components
-    from services.perception.service import VideoFrameSource
+    from services.perception.factory import build_platform_perception_components
+    from services.perception.service import PerceptionService, VideoFrameSource
+    from services.perception.video_runtime import PerceptionVideoRuntime
     from providers import ImageProvider
     from services.robot_state_service import RobotStateService
 

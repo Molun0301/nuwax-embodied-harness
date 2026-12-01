@@ -6,8 +6,10 @@ from dataclasses import dataclass, field
 from contracts.base import MetadataDict
 from contracts.image import CameraInfo, ImageFrame
 from contracts.perception import Detection2D, Detection3D, SegmentationMask2D, SegmentationQuality, Track
-from contracts.runtime_views import SceneSummary
-from typing import Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Tuple
+
+if TYPE_CHECKING:
+    from contracts.runtime_views import SceneSummary
 
 
 @dataclass(frozen=True)

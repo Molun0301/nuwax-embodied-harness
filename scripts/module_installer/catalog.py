@@ -163,5 +163,5 @@ def module_system_packages(modules: Iterable[str], robot: str = "customrobot") -
     if "perception" in selected:
         packages.append("git")
     if robot == "go2":
-        packages.extend(("python3-pyaudio", "portaudio19-dev"))
+        packages.extend(("python3-pyaudio", "portaudio19-dev", "libturbojpeg0"))
     return tuple(dict.fromkeys(packages))

@@ -112,7 +112,6 @@ class LogIndexChecks(unittest.TestCase):
                     reader=self.index.query, recent_page=True)
             actual = json.loads(encoded)
             self.assertEqual(actual, protocol._scan_logs(str(self.log), **options))
-            self.assertEqual(actual['sources'], ['nav-stack', 'old-geometry', 'python'])
             return actual
 
         before = filtered_page(level='WARN')
@@ -180,6 +179,9 @@ class LogIndexChecks(unittest.TestCase):
         result = self.assert_scan(limit=1, request_id=SECRET_A)
         self.assertEqual(len(result['entries']), 1); self.assertTrue(result['has_more'])
         self.assertEqual(self.index.stats['raw_candidates'], 152)
+        second = self.assert_scan(limit=1, before=result['next_before'], request_id=SECRET_A)
+        self.assertEqual(len(second['entries']), 1)
+        self.assertFalse(second['has_more'])
 
     def test_typed_record_ids_are_not_coerced_to_http_filter_strings(self):
         values = [1, True, 1.0, None, ['1'], {'a': 1}, '1', 'true', '{"a":1}']
@@ -217,17 +219,17 @@ class LogIndexChecks(unittest.TestCase):
         second = PersistentLogIndex(str(other), str(self.root)); self.addCleanup(second.close)
         self.assertEqual(second.path, self.index.path)
         self.assertNotEqual(second.scope_id, self.index.scope_id)
-        self.assertEqual(self.query()['sources'], ['first'])
-        self.assertEqual(second.query(str(other), log_dir=str(self.root))['sources'], ['second'])
+        self.assertEqual([item['source'] for item in self.query()['entries']], ['first'])
+        self.assertEqual([item['source'] for item in second.query(str(other), log_dir=str(self.root))['entries']], ['second'])
         self.log.unlink()
         self.assertEqual(self.query()['entries'], [])
-        self.assertEqual(second.query(str(other), log_dir=str(self.root))['sources'], ['second'])
+        self.assertEqual([item['source'] for item in second.query(str(other), log_dir=str(self.root))['entries']], ['second'])
         self.assertEqual(second.stats['parsed_entries'], 0)
 
     def test_scope_keys_handle_unicode_long_main_names_and_relative_cwd_changes(self):
         main = self.root / ('长' * 65 + '.log'); self.write([entry(1)], path=main)
         other = PersistentLogIndex(str(main)); self.addCleanup(other.close)
-        self.assertEqual(other.path.name, 'history-v2.sqlite3')
+        self.assertEqual(other.path.name, 'history-v3.sqlite3')
         self.assertEqual(other.query(str(main))['entries'][0]['id'], 'synthetic-1')
         original = Path.cwd()
         elsewhere = self.root / 'elsewhere'; elsewhere.mkdir()
@@ -313,12 +315,18 @@ class LogIndexChecks(unittest.TestCase):
         self.assert_scan(limit=10)
         self.write([entry(10000)], append=True); self.assert_scan(limit=10)
 
-    def test_mtime_derived_timestamps_require_changed_file_reparse(self):
-        self.log.write_text('plain process message\n' + line(entry(1)))
-        self.assert_scan(limit=10)
-        with self.log.open('a') as stream: stream.write('another plain message\n')
-        self.assert_scan(limit=10)
-        self.assertGreaterEqual(self.index.stats['parsed_entries'], 3)
+    def test_first_time_anchor_updates_untimed_history_and_later_appends_reuse_it(self):
+        self.log.write_text('plain process message\n')
+        first = self.assert_scan(limit=10)['entries'][0]
+        self.assertEqual(first['timestamp'], datetime.fromtimestamp(self.log.stat().st_mtime, timezone.utc).isoformat())
+        self.write([entry(1)], append=True)
+        page = self.assert_scan(limit=10)
+        self.assertEqual([item['timestamp'] for item in page['entries']], [entry(1)['timestamp']] * 2)
+        with self.log.open('a') as stream:
+            stream.write('another plain message\n')
+        page = self.assert_scan(limit=10)
+        self.assertEqual([item['timestamp'] for item in page['entries']], [entry(1)['timestamp']] * 3)
+        self.assertEqual(self.index.stats['parsed_entries'], 2)
 
     def test_raw_verification_uses_identical_fallback_time_at_nanosecond_boundaries(self):
         value = entry(1, request_id=SECRET_A); value.pop('timestamp')
@@ -328,20 +336,18 @@ class LogIndexChecks(unittest.TestCase):
             os.utime(self.log, ns=(stamp, stamp))
             self.assert_scan(limit=10, request_id=SECRET_A)
 
-    def test_cursor_pages_invalid_cursor_and_prefilter_source_list_match_scanner(self):
+    def test_cursor_pages_with_source_filter_and_invalid_cursor_match_scanner(self):
         self.write([entry(n, timestamp='2026-10-02T00:00:00Z', source='first' if n % 2 else 'second') for n in range(12)])
         first = self.assert_scan(limit=4, source='first')
-        self.assertEqual(first['sources'], ['first', 'second'])
         self.assert_scan(limit=4, before=first['next_before'], source='first')
         self.assert_scan(limit=4, before='not a cursor')
 
-    def test_source_seeks_preserve_unicode_ties_timestamp_and_filtered_empty_pages(self):
+    def test_unicode_sources_equal_timestamps_and_filtered_empty_pages(self):
         sources = ['Alpha', 'alpha', 'ß', 'SS', '中', '😀', 'a\x00b']
         self.write([entry(n, source=sources[n % len(sources)],
                           timestamp=entry(n // 3)['timestamp']) for n in range(42)])
         first = self.assert_scan(limit=1, level='error')
         self.assertEqual(first['entries'], [])
-        self.assertEqual(first['sources'], sorted(sources))
         page = self.assert_scan(limit=4)
         while page['next_before']:
             before = page['next_before']
@@ -354,61 +360,6 @@ class LogIndexChecks(unittest.TestCase):
         self.assert_scan(limit=1, before=entry(50)['timestamp'])
         (self.root / 'main.log.1').unlink()
         self.assert_scan(limit=1, before=entry(50)['timestamp'])
-
-    def test_source_seeks_match_distinct_sql_with_randomized_scopes_and_cursors(self):
-        import random
-        rng = random.Random(1741)
-        sources = ['', 'a', 'A', 'a\x00b', 'ß', 'SS', 'é', 'é', '中', '😀']
-        db = sqlite3.connect(':memory:')
-        self.addCleanup(db.close)
-        db.executescript('CREATE TABLE entries(scope_id INTEGER,source TEXT,time_key TEXT,identity TEXT);'
-                         'CREATE INDEX entry_source ON entries(scope_id,source,time_key,identity);')
-        db.executemany('INSERT INTO entries VALUES(?,?,?,?)',
-                       [(rng.randrange(3), rng.choice(sources), str(rng.randrange(40)),
-                         rng.choice(sources)) for _ in range(2000)])
-        # A many-source scope exercises batches crossing source boundaries.
-        db.executemany('INSERT INTO entries VALUES(?,?,?,?)',
-                       [(3, 'source-' + str(n), str(n % 40), str(n)) for n in range(1000)])
-        db.executemany('INSERT INTO entries VALUES(?,?,?,?)',
-                       [(4, '' if n < 100 else 'source-' + str(n), str(n % 40), str(n))
-                        for n in range(1000)])
-        from types import SimpleNamespace
-        owner = SimpleNamespace(connection=db, scope_id=0)
-        budget = index_module._WorkBudget()
-        for scope in range(6):
-            owner.scope_id = scope
-            for _ in range(80):
-                matcher = protocol._LogFilter('', '', '', '', '', '', '')
-                matcher.cursor = (str(rng.randrange(45)), rng.choice(sources)) if rng.randrange(2) else None
-                matcher.timestamp_before = str(rng.randrange(45)) if rng.randrange(2) else ''
-                sql = 'SELECT DISTINCT source FROM entries WHERE scope_id=?'
-                args = [scope]
-                if matcher.cursor:
-                    sql += ' AND (time_key,identity)<(?,?)'; args.extend(matcher.cursor)
-                if matcher.timestamp_before:
-                    sql += ' AND time_key<?'; args.append(matcher.timestamp_before)
-                expected = sorted(row[0] for row in db.execute(sql, args))
-                self.assertEqual(sorted(PersistentLogIndex._sources_before(owner, matcher, budget)), expected)
-
-    def test_dense_sources_use_bounded_sqlite_work(self):
-        from types import SimpleNamespace
-        db = sqlite3.connect(':memory:')
-        self.addCleanup(db.close)
-        db.executescript('CREATE TABLE entries(scope_id INTEGER,source TEXT,time_key TEXT,identity TEXT);'
-                         'CREATE INDEX entry_source ON entries(scope_id,source,time_key,identity);')
-        db.executemany('INSERT INTO entries VALUES(1,?,?,?)',
-                       [('source-' + str(n % 3), str(n), str(n)) for n in range(10000)])
-        operations = [0]
-        def progress():
-            operations[0] += 100
-            return 0
-        db.set_progress_handler(progress, 100)
-        owner = SimpleNamespace(connection=db, scope_id=1)
-        matcher = protocol._LogFilter('', '', '', '', '', '', '')
-        actual = PersistentLogIndex._sources_before(owner, matcher, index_module._WorkBudget())
-        db.set_progress_handler(None, 0)
-        self.assertEqual(actual, ['source-0', 'source-1', 'source-2'])
-        self.assertLess(operations[0], 1000)
 
     def test_missing_or_replaced_source_after_refresh_rejects_stale_offsets(self):
         self.write([entry(1, request_id=SECRET_A)]); self.query()
@@ -454,12 +405,12 @@ class LogIndexChecks(unittest.TestCase):
         self.assertGreater(self.index.stats['raw_candidate_bytes'], 2 * 1024 * 1024)
 
     def test_legacy_cache_is_ignored_without_rehash_or_rewrite(self):
-        old = self.index.path.parent / ('history-v1-' + 'a' * 24 + '.sqlite3')
+        old = self.index.path.with_name('history-v2.sqlite3')
         old.write_bytes(b'synthetic historical cache'); self.write([entry(1)])
         before = old.read_bytes(); self.query()
         self.assertEqual(old.read_bytes(), before)
-        self.assertEqual(self.index.path.name, 'history-v2.sqlite3')
-        self.assertEqual(self.index.connection.execute('PRAGMA user_version').fetchone()[0], 2)
+        self.assertEqual(self.index.path.name, 'history-v3.sqlite3')
+        self.assertEqual(self.index.connection.execute('PRAGMA user_version').fetchone()[0], 3)
 
     def test_private_permissions_and_symlink_cache_file_are_enforced(self):
         self.assertEqual(stat.S_IMODE(self.index.path.stat().st_mode), 0o600)

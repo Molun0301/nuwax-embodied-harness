@@ -23,7 +23,6 @@ _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 _EXCEPTION_LINE = re.compile(r"^[\w.]+(?:Error|Exception|Interrupt|Exit|Warning):")
 _LOG_WRITE_ORDER_TOLERANCE = timedelta(seconds=60)
 _RECENT_FILE_BYTES = 256 * 1024
-_LOG_SOURCES = frozenset({"python", "rust", "native"})
 _COMPONENT_LOGS = ("motion_guard", "nav_stack", "geometry", "person_follow", "gateway", "video")
 
 
@@ -150,16 +149,13 @@ def _entry_key(entry: dict) -> tuple[str, str]:
     return _time_key(entry["timestamp"]), str(entry["id"])
 
 
-def _file_entries(handle, stat, start):
+def _file_entries(handle, stat, start=0):
+    """倒读时等到前一条带时间记录，再按文件偏移依次返回其后的原始行。"""
     continuation = []
+    untimed = []
+    following_time = None
     identity_prefix = f"{stat.st_dev:020}:{stat.st_ino:020}:"
-    starts_at_line = True
-    if start:
-        handle.seek(start - 1)
-        starts_at_line = handle.read(1) == b"\n"
-    for offset, raw, _complete in _reverse_open_lines(handle, start, stat.st_size):
-        if offset == start and not starts_at_line:
-            continue
+    for offset, raw, complete in _reverse_open_lines(handle, start, stat.st_size):
         entry = _parse_entry(raw, identity=f"{identity_prefix}{offset:020}", fallback_time=None)
         if entry is None:
             continuation.append(raw)
@@ -167,22 +163,36 @@ def _file_entries(handle, stat, start):
         if continuation:
             entry["exception"] = "\n".join(reversed(continuation))
             continuation.clear()
-        yield offset, entry
+        timestamp = entry["timestamp"]
+        if timestamp is None:
+            untimed.append((offset, entry))
+            continue
+        for pending_offset, pending_entry in untimed:
+            pending_entry["timestamp"] = timestamp
+            yield pending_offset, pending_entry, False
+        untimed.clear()
+        following_time = timestamp
+        yield offset, entry, complete
+    if untimed:
+        timestamp = following_time or datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
+        for offset, entry in untimed:
+            entry["timestamp"] = timestamp
+            yield offset, entry, False
 
 
-def _encode_cursor(entry: dict) -> str:
-    value = json.dumps(_entry_key(entry), separators=(",", ":")).encode("utf-8")
-    return "v1." + base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
+def _encode_cursor(key) -> str:
+    value = json.dumps(key, separators=(",", ":")).encode("utf-8")
+    return "v2." + base64.urlsafe_b64encode(value).decode("ascii").rstrip("=")
 
 
 def _decode_cursor(before: str):
-    if not before.startswith("v1."):
+    if not before.startswith("v2."):
         return None
     try:
         value = before[3:]
-        timestamp, identity = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
-        return str(timestamp), str(identity)
-    except (ValueError, TypeError):
+        timestamp, file_key, offset = json.loads(base64.urlsafe_b64decode(value + "=" * (-len(value) % 4)))
+        return str(timestamp), str(file_key), int(offset)
+    except (ValueError, TypeError, OverflowError):
         return None
 
 
@@ -211,26 +221,30 @@ class _LogFilter:
         )
 
 
-def _page_result(entries, sources, limit, *, cursor_expired=False, already_redacted=False):
-    has_more = len(entries) > limit
-    entries = entries[:limit] if already_redacted else [_redact_entry(entry) for entry in entries[:limit]]
-    return {"entries": entries, "next_before": _encode_cursor(entries[-1]) if entries else None,
-            "has_more": has_more, "sources": sorted(sources), "cursor_expired": cursor_expired}
+def _page_result(items, limit, *, cursor_expired=False, already_redacted=False):
+    page = items[:limit]
+    entries = [entry if already_redacted else _redact_entry(entry) for _, entry in page]
+    next_before = None
+    if page:
+        _, file_key, offset = page[-1][0]
+        next_before = _encode_cursor((_time_key(entries[-1]["timestamp"]), file_key, offset))
+    return {"entries": entries, "next_before": next_before,
+            "has_more": len(items) > limit, "cursor_expired": cursor_expired}
 
 
 def _log_files(log_file, log_dir, recent):
     files = []
-    for rank, path in enumerate(path for family in _log_paths(log_file, log_dir) for path in family):
+    for path in (path for family in _log_paths(log_file, log_dir) for path in family):
         if not recent:
-            files.append((rank, path, 0))
+            files.append((path, 0))
             continue
         try:
             mtime = path.stat().st_mtime_ns
         except FileNotFoundError:
             continue
-        files.append((rank, path, mtime))
+        files.append((path, mtime))
     if recent:
-        files.sort(key=lambda item: -item[2])
+        files.sort(key=lambda item: -item[1])
     return files
 
 
@@ -240,20 +254,18 @@ def _scan_logs(log_file: str, *, log_dir: str = "", limit: int = 200, before: st
     """普通页按修改时间剪枝，历史查询可沿同一排序规则扫描全量。"""
     matcher = _LogFilter(before, level, source, component, query, request_id, task_id)
     if not matcher.valid:
-        return _page_result([], set(), limit, cursor_expired=True)
+        return _page_result([], limit, cursor_expired=True)
 
-    sources, seen_files = set(), set()
+    seen_files = set()
     selected = []
     omitted_prefix = False
     capacity = limit + 1
     cutoff_time, cutoff_with_tolerance = "", ""
-    for rank, path, mtime in _log_files(log_file, log_dir, recent):
-        below_page = False
+    for path, mtime in _log_files(log_file, log_dir, recent):
         if recent and selected and len(selected) == capacity:
             # 归档复制可能只保留到整秒，向上取下一秒作为单调上界。
             upper = datetime.fromtimestamp(mtime // 1_000_000_000 + 1, timezone.utc).isoformat(timespec="microseconds")
-            below_page = upper < selected[0][0][0]
-            if below_page and _LOG_SOURCES <= sources:
+            if upper < selected[0][0][0]:
                 break
         try:
             handle = path.open("rb")
@@ -266,37 +278,24 @@ def _scan_logs(log_file: str, *, log_dir: str = "", limit: int = 200, before: st
             if identity in seen_files:
                 continue
             seen_files.add(identity)
-            fallback_time = datetime.fromtimestamp(stat.st_mtime, timezone.utc).isoformat()
-            fallback_key = _time_key(fallback_time)
-            fallback_before = matcher.before_key((fallback_key, ""))
-            # 监督者的标准输出日志可以混合原始文本，结构化组件日志写入时带时间。
-            has_untimed = path.name.partition(".log")[0] in _COMPONENT_LOGS
+            file_key = f"{stat.st_dev}:{stat.st_ino}"
             start = max(0, stat.st_size - _RECENT_FILE_BYTES) if tail_only else 0
             omitted_prefix = omitted_prefix or bool(start)
-            for offset, entry in _file_entries(handle, stat, start):
-                stamp = entry["timestamp"]
-                if stamp is None:
-                    has_untimed = True
-                    entry["timestamp"] = fallback_time
-                    timestamp = fallback_key
-                else:
-                    timestamp = _time_key(stamp)
-                key = (timestamp, str(entry["id"]))
-                if matcher.before_key(key):
-                    sources.add(str(entry["source"]))
-                    if (not below_page and (len(selected) < capacity or (selected and key >= selected[0][0]))
-                            and matcher.matches(entry)):
-                        item = (key, -rank, offset, entry)
-                        if len(selected) < capacity:
-                            heapq.heappush(selected, item)
-                        elif selected and item[:3] > selected[0][:3]:
-                            heapq.heapreplace(selected, item)
-                if recent and selected and len(selected) == capacity and _LOG_SOURCES <= sources:
-                    if below_page:
-                        break
+            # 尾段的原始行可能需要向前读一条时间作为上文。
+            for offset, entry, _ in _file_entries(handle, stat):
+                if offset < start:
+                    break
+                timestamp = _time_key(entry["timestamp"])
+                key = (timestamp, file_key, offset)
+                if ((len(selected) < capacity or (selected and key > selected[0][0]))
+                        and matcher.before_key(key) and matcher.matches(entry)):
+                    if len(selected) < capacity:
+                        heapq.heappush(selected, (key, entry))
+                    else:
+                        heapq.heapreplace(selected, (key, entry))
+                if recent and selected and len(selected) == capacity:
                     boundary = selected[0][0][0]
-                    # 未记时间的行使用文件时间，可能夹在更早的结构化记录中。
-                    if timestamp < boundary and (not has_untimed or not fallback_before or fallback_key < boundary):
+                    if timestamp < boundary:
                         if cutoff_time != boundary:
                             cutoff_time = boundary
                             try:
@@ -306,7 +305,7 @@ def _scan_logs(log_file: str, *, log_dir: str = "", limit: int = 200, before: st
                                 cutoff_with_tolerance = ""
                         if timestamp < cutoff_with_tolerance:
                             break
-    result = _page_result([entry for _, _, _, entry in sorted(selected, reverse=True)], sources, limit)
+    result = _page_result(sorted(selected, reverse=True), limit)
     if omitted_prefix and result["next_before"]:
         result["has_more"] = True
     return result

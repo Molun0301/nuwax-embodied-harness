@@ -4,7 +4,7 @@ use crate::{
     explorer::{Explorer, ExplorerTick},
     lio::Lio,
     map_store::MapStore,
-    mapper::{pose_from_isometry, pose_isometry, Mapper, MapperConfig, MappingFrame},
+    mapper::{pose_from_isometry, pose_isometry, GridSnapshot, Mapper, MapperConfig, MappingFrame},
     nav_bridge::NavBridge,
     proto::*,
 };
@@ -183,7 +183,7 @@ pub struct SessionHandle {
     route: watch::Receiver<Option<Route>>,
     pose: watch::Receiver<Option<Pose>>,
     pose_update: watch::Receiver<Option<PoseUpdate>>,
-    maps: watch::Receiver<Option<MapUpdate>>,
+    maps: watch::Receiver<Option<Arc<GridSnapshot>>>,
     map_replays: watch::Receiver<()>,
     lio: watch::Receiver<Option<Arc<Lio>>>,
     faults: mpsc::UnboundedSender<(u64, SessionIssue)>,
@@ -388,7 +388,7 @@ impl SessionHandle {
             .and_then(|route| route.mapper.map_correction(request.seq))
             .ok_or_else(|| Status::not_found("当前会话没有该回环校正事件"))
     }
-    pub fn map_rx(&self) -> watch::Receiver<Option<MapUpdate>> {
+    pub(crate) fn map_rx(&self) -> watch::Receiver<Option<Arc<GridSnapshot>>> {
         self.maps.clone()
     }
     pub(crate) fn map_replay_rx(&self) -> watch::Receiver<()> {
@@ -1321,7 +1321,7 @@ fn transform(
 }
 async fn forward_maps(
     mut routes: watch::Receiver<Option<Route>>,
-    maps: watch::Sender<Option<MapUpdate>>,
+    maps: watch::Sender<Option<Arc<GridSnapshot>>>,
     faults: mpsc::UnboundedSender<(u64, SessionIssue)>,
     router: FrameRouter,
 ) {
@@ -1421,7 +1421,7 @@ pub(crate) fn test_block_session(mapper: Arc<Mapper>) -> SessionHandle {
 
 #[cfg(test)]
 pub(crate) fn test_output_session(mapper: Arc<Mapper>) -> (SessionHandle,
-    watch::Sender<Option<Pose>>, watch::Sender<Option<MapUpdate>>, watch::Sender<()>) {
+    watch::Sender<Option<Pose>>, watch::Sender<Option<Arc<GridSnapshot>>>, watch::Sender<()>) {
     let mut session = test_block_session(mapper);
     let (_, state) = watch::channel(GeometryState { info: Some(RuntimeInfo {
         map_frame_id: "map".into(), odom_frame_id: "odom".into(),

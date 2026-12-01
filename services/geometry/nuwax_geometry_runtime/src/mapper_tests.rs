@@ -918,7 +918,7 @@ async fn forbidden_zone_refresh_changes_effective_map_but_preserves_raw_checkpoi
         .unwrap()
         .unwrap();
     let update = maps.borrow().clone().unwrap();
-    assert_ne!(update.data, update.raw_data);
+    assert_ne!(update.effective(), update.raw_data);
     assert_eq!(update.raw_data, raw.data);
     assert_eq!(mapper.snapshot().await.unwrap().occupancy.unwrap(), raw);
     assert_eq!(mapper.occupancy(false).unwrap(), raw);
@@ -932,7 +932,7 @@ async fn forbidden_zone_refresh_changes_effective_map_but_preserves_raw_checkpoi
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(maps.borrow().as_ref().unwrap().data, raw.data);
+    assert_eq!(maps.borrow().as_ref().unwrap().effective(), raw.data);
     mapper.shutdown().await.unwrap();
 }
 #[tokio::test]
@@ -1047,7 +1047,7 @@ fn forbidden_mask_is_rasterized_again_only_when_zones_or_grid_layout_change() {
         watch::channel(None).0, watch::channel(Ok(())).0, false,
     ).unwrap();
     let mut mask = worker.forbidden.subscribe();
-    let effective = |worker: &Worker| worker.maps.borrow().as_ref().unwrap().data.clone();
+    let effective = |worker: &Worker| worker.maps.borrow().as_ref().unwrap().effective().to_vec();
     let overlay = |raw: &[u8], mask: &[u8]| -> Vec<u8> {
         raw.iter().zip(mask).map(|(raw, mask)| if *mask == 100 { 100 } else { *raw }).collect()
     };
@@ -1287,7 +1287,7 @@ async fn forbidden_zone_poll_detects_two_writes_with_the_same_mtime() {
             .unwrap()
             .unwrap();
         assert_eq!(std::fs::metadata(&path).unwrap().modified().unwrap(), modified);
-        assert_eq!(maps.borrow_and_update().as_ref().unwrap().data, expected);
+        assert_eq!(maps.borrow_and_update().as_ref().unwrap().effective(), expected);
     }
     mapper.shutdown().await.unwrap();
 }

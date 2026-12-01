@@ -155,11 +155,54 @@ pub struct MapSnapshot {
     pub(crate) scans: Vec<(PathBuf, u64)>,
     pub(crate) final_poses: Vec<(u64, [f64; 16])>,
 }
+/// 建图与会话间共享物理栅格，第一次需要有效栅格时才叠加禁行格。
+#[derive(Debug)]
+pub(crate) struct GridSnapshot {
+    pub(crate) map_name: String,
+    pub(crate) meta: Option<proto::OccupancyGridMeta>,
+    pub(crate) raw_data: Vec<u8>,
+    blocked: Arc<[usize]>,
+    effective: std::sync::OnceLock<Vec<u8>>,
+}
+
+impl GridSnapshot {
+    pub(crate) fn new(raw: proto::OccupancyGrid, blocked: Arc<[usize]>) -> Self {
+        Self {
+            map_name: raw.map_name,
+            meta: raw.meta,
+            raw_data: raw.data,
+            blocked,
+            effective: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn effective(&self) -> &[u8] {
+        if self.blocked.is_empty() {
+            return &self.raw_data;
+        }
+        self.effective.get_or_init(|| {
+            let mut cells = self.raw_data.clone();
+            for &index in self.blocked.iter() {
+                cells[index] = 100;
+            }
+            cells
+        })
+    }
+
+    pub(crate) fn wire(&self) -> proto::MapUpdate {
+        proto::MapUpdate {
+            map_name: self.map_name.clone(),
+            meta: self.meta.clone(),
+            data: self.effective().to_vec(),
+            raw_data: self.raw_data.clone(),
+        }
+    }
+}
 #[derive(Clone)]
 pub struct MapPublication {
-    pub map: Option<proto::MapUpdate>,
+    pub(crate) map: Option<Arc<GridSnapshot>>,
     pub fine: Option<Arc<nuwax_map_chunks::SealedMap>>,
-    pub forbidden: Option<proto::OccupancyGrid>,
+    pub forbidden: Option<Arc<proto::OccupancyGrid>>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct CorrectedKeyframe {
@@ -188,7 +231,7 @@ pub struct Mapper {
     sender: mpsc::Sender<Command>,
     latest_input: Arc<parking_lot::Mutex<Option<Input>>>,
     poses: watch::Receiver<Option<proto::Pose>>,
-    maps: watch::Receiver<Option<proto::MapUpdate>>,
+    maps: watch::Receiver<Option<Arc<GridSnapshot>>>,
     region_queries: Arc<tokio::sync::Semaphore>,
     fine_root: watch::Receiver<Option<Arc<nuwax_map_chunks::SealedMap>>>,
     errors: watch::Receiver<Option<String>>,
@@ -197,7 +240,7 @@ pub struct Mapper {
     transform: watch::Receiver<(Isometry3<f64>, u64)>,
     corrections: Arc<parking_lot::RwLock<Vec<proto::MapCorrection>>>,
     config: MapperConfig,
-    forbidden: watch::Receiver<Option<proto::OccupancyGrid>>,
+    forbidden: watch::Receiver<Option<Arc<proto::OccupancyGrid>>>,
     forbidden_status: watch::Receiver<Result<(), String>>,
     recent_cloud: watch::Receiver<Option<RecentPublication>>,
     worker: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -380,7 +423,7 @@ impl Mapper {
     pub fn pose_rx(&self) -> watch::Receiver<Option<proto::Pose>> {
         self.poses.clone()
     }
-    pub fn map_rx(&self) -> watch::Receiver<Option<proto::MapUpdate>> {
+    pub(crate) fn map_rx(&self) -> watch::Receiver<Option<Arc<GridSnapshot>>> {
         self.maps.clone()
     }
     pub fn error_rx(&self) -> watch::Receiver<Option<String>> {
@@ -404,7 +447,7 @@ impl Mapper {
             map_name: map.map_name.clone(),
             meta: map.meta.clone(),
             data: if include_forbidden {
-                map.data.clone()
+                map.effective().to_vec()
             } else {
                 map.raw_data.clone()
             },
@@ -446,7 +489,7 @@ impl Mapper {
         self.recent_cloud.clone()
     }
     pub fn forbidden_mask(&self) -> Option<proto::OccupancyGrid> {
-        self.forbidden.borrow().clone()
+        self.forbidden.borrow().as_deref().cloned()
     }
     pub async fn set_map_from_odom(&self, transform: Isometry3<f64>) -> Result<(), String> {
         self.update_transform(Some(transform), None).await
@@ -573,7 +616,7 @@ struct Worker {
     /// 在线去动态证据坐标 ← 里程计：会话开始为单位变换，每次采用重放地图后取这次校正的最新值。
     evidence_from_odom: Isometry3<f64>,
     poses: watch::Sender<Option<proto::Pose>>,
-    maps: watch::Sender<Option<proto::MapUpdate>>,
+    maps: watch::Sender<Option<Arc<GridSnapshot>>>,
     fine_root: watch::Sender<Option<Arc<nuwax_map_chunks::SealedMap>>>,
     transform: watch::Sender<(Isometry3<f64>, u64)>,
     corrections: Arc<parking_lot::RwLock<Vec<proto::MapCorrection>>>,
@@ -583,7 +626,7 @@ struct Worker {
     correction_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<CorrectionEvent>>,
     sequence: u64,
     forbidden_path: Option<PathBuf>,
-    forbidden: watch::Sender<Option<proto::OccupancyGrid>>,
+    forbidden: watch::Sender<Option<Arc<proto::OccupancyGrid>>>,
     failure: Option<String>,
     anchored: bool,
     base_anchor: Isometry3<f64>,
@@ -608,10 +651,10 @@ impl Worker {
         snapshot: Option<MapSnapshot>,
         read_only: bool,
         poses: watch::Sender<Option<proto::Pose>>,
-        maps: watch::Sender<Option<proto::MapUpdate>>,
+        maps: watch::Sender<Option<Arc<GridSnapshot>>>,
         fine_root: watch::Sender<Option<Arc<nuwax_map_chunks::SealedMap>>>,
         transform: watch::Sender<(Isometry3<f64>, u64)>,
-        forbidden: watch::Sender<Option<proto::OccupancyGrid>>,
+        forbidden: watch::Sender<Option<Arc<proto::OccupancyGrid>>>,
         recent_cloud: watch::Sender<Option<RecentPublication>>,
         forbidden_status: watch::Sender<Result<(), String>>,
         attach_shared: bool,
@@ -1181,32 +1224,23 @@ impl Worker {
                 crate::forbidden_zones::overlay_zones(&self.forbidden_zones, &grid.grid, &mut mask)?;
             }
             let blocked = mask.iter().enumerate().filter(|(_, value)| **value == 100)
-                .map(|(index, _)| index).collect();
-            self.forbidden.send_replace(Some(proto::OccupancyGrid {
+                .map(|(index, _)| index).collect::<Arc<[usize]>>();
+            self.forbidden.send_replace(Some(Arc::new(proto::OccupancyGrid {
                 map_name: raw.map_name.clone(),
                 meta: raw.meta.clone(),
                 data: mask,
-            }));
+            })));
             self.forbidden_cells = Some(ForbiddenCells { layout, blocked });
         }
-        // 有效栅格 = 物理栅格的一份拷贝再叠加禁行格；没有禁行格时只有这一次拷贝。
-        let mut data = raw.data.clone();
-        for &index in &self.forbidden_cells.as_ref().unwrap().blocked {
-            data[index] = 100;
-        }
-        self.maps.send_replace(Some(proto::MapUpdate {
-            map_name: raw.map_name,
-            meta: raw.meta,
-            data,
-            raw_data: raw.data,
-        }));
+        let blocked = Arc::clone(&self.forbidden_cells.as_ref().unwrap().blocked);
+        self.maps.send_replace(Some(Arc::new(GridSnapshot::new(raw, blocked))));
         Ok(())
     }
 }
 /// 上次栅格化禁行掩码时的栅格原点与尺寸，以及掩码里的禁行格下标。
 struct ForbiddenCells {
     layout: (f64, f64, u32, u32),
-    blocked: Vec<usize>,
+    blocked: Arc<[usize]>,
 }
 impl Drop for Worker {
     fn drop(&mut self) { self.corrector.take(); }

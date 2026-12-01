@@ -202,9 +202,8 @@ impl GeometryRuntime for GeometryApi {
         &self,
         _: Request<Empty>,
     ) -> Result<Response<Self::SubscribeMapStream>, Status> {
-        Ok(Response::new(
-            self.until_closed(present(self.session.map_rx())),
-        ))
+        let stream = present(self.session.map_rx()).map(|item| item.map(|grid| grid.wire()));
+        Ok(Response::new(self.until_closed(Box::pin(stream))))
     }
     async fn get_occupancy_grid(
         &self,

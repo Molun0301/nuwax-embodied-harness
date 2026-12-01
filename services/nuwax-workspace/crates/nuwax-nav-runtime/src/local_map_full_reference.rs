@@ -74,8 +74,11 @@ pub(super) fn baseline_worker(initializer: Option<MapInitializer>) -> Result<Map
                         input.pose,
                     )?;
                 } else {
-                    map.update_surface(
-                        &obstacles,
+                    map.update_surface_bands(
+                        if input.source.ground_evidence() == nuwax_nav_mls_planner::surface::GroundEvidence::MeasuredSurface {
+                                &obstacles[native.obstacles.len()..]
+                            } else { &obstacles },
+                            &native.measured_obstacles,
                         &ground,
                         &input.boundary,
                         &native.forbidden_columns,

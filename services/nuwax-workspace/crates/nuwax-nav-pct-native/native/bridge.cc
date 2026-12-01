@@ -1,6 +1,7 @@
 // PCT上游搜索的无ROS数据适配；只由有效地面层构建可搜索节点。
 #include "a_star/a_star_search.h"
 #include <collision_evidence.h>
+#include <surface_collision.h>
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -147,6 +148,8 @@ struct Planner {
   PctConfig cfg;
   std::vector<Point> footprint,boundary;
   double clearance_radius=0.;
+  bool rectangular=false;
+  Point center{}, half{};
   std::vector<XY> slope_pairs;
   std::unordered_map<XY,Column,XYHash> columns;
   std::unordered_set<XY,XYHash> overlay_columns;
@@ -167,6 +170,12 @@ struct Planner {
         const double a=i*2*3.14159265358979323846/16;
         footprint.push_back({c.footprint_radius*std::cos(a),c.footprint_radius*std::sin(a)});
       }
+    }
+    if (footprint.size()==4) {
+      const auto a=footprint[0], b=footprint[2];
+      rectangular=a[0]<b[0] && a[1]<b[1] && footprint[1]==Point{b[0],a[1]} && footprint[3]==Point{a[0],b[1]};
+      center={(a[0]+b[0])/2.,(a[1]+b[1])/2.};
+      half={(b[0]-a[0])/2.,(b[1]-a[1])/2.};
     }
     for(auto p:footprint)clearance_radius=std::max(clearance_radius,std::hypot(p[0],p[1]));
     const auto by_width=[](Point a,Point b){return a[1]<b[1];};
@@ -214,7 +223,11 @@ struct Planner {
     }
     std::vector<Point> shape;shape.reserve(footprint.size());
     double minx=INFINITY,miny=INFINITY,maxx=-INFINITY,maxy=-INFINITY;
-    for (auto p:footprint) {
+    const surface_collision::Rectangle body(x,y,heading,center[0],center[1],half[0],half[1]);
+    if (rectangular && boundary.empty()) {
+      minx=body.x-body.ex; maxx=body.x+body.ex;
+      miny=body.y-body.ey; maxy=body.y+body.ey;
+    } else for (auto p:footprint) {
       Point v{x+co*p[0]-si*p[1],y+si*p[0]+co*p[1]};
       if(!inside(boundary,v[0],v[1])) {
         recordForbiddenPoint(v[0],v[1],q);
@@ -224,7 +237,7 @@ struct Planner {
       miny=std::min(miny,v[1]);maxy=std::max(maxy,v[1]);shape.push_back(v);
     }
     // 踏面以下为支撑/可跨台阶；机身垂向界来自同一真实外形。
-    const double bottom=std::max(ground+cfg.max_step,ground+cfg.body_to_ground+cfg.body_z_min);
+    const double bottom=ground+cfg.body_to_ground+surface_collision::lowerOffset(cfg.max_step,cfg.body_to_ground,cfg.body_z_min);
     const double top=ground+cfg.body_to_ground+cfg.body_z_max;
     const int ix0=static_cast<int>(std::floor(minx/q)),ix1=static_cast<int>(std::floor(maxx/q));
     const int iy0=static_cast<int>(std::floor(miny/q)),iy1=static_cast<int>(std::floor(maxy/q));
@@ -234,7 +247,7 @@ struct Planner {
           [](double low,const PctBand& band){return low<band.high;});
       for(;candidate!=block->second.end();++candidate) {
         const auto& b=*candidate;
-        if(b.x<ix0||b.x>ix1||b.y<iy0||b.y>iy1||b.low>=top-1e-8)continue;
+        if(b.x<ix0||b.x>ix1||b.y<iy0||b.y>iy1||!surface_collision::overlaps(b.low,b.high,bottom,top))continue;
         bool support=false;
         if(b.high-b.low<=cfg.point_resolution*1.5) {
           const auto& col=columns.at({b.x,b.y});
@@ -244,7 +257,7 @@ struct Planner {
           }
         }
         // 真实薄地面带允许足端接触，较高实体和其它层仍检查原细列。
-        if(!support&&((maxx==minx&&maxy==miny)||intersects(shape,b.x*q,b.y*q,q))) {
+        if(!support && (rectangular ? body.covers(b.x,b.y,q) : ((maxx==minx&&maxy==miny)||intersects(shape,b.x*q,b.y*q,q)))) {
           // PCT 原生层用无界高度带表达禁止通过的整列。
           const bool forbidden=std::isinf(b.low)&&std::isinf(b.high);
           recordCollision((b.x+.5)*q,(b.y+.5)*q,b.low,b.high,
@@ -270,7 +283,7 @@ struct Planner {
     for(int i=0;i<=2;++i) {
       const double t=i*.5,ground=edge[2]+t*(edge[5]-edge[2]);
       const double x=edge[0]+t*(edge[3]-edge[0]),y=edge[1]+t*(edge[4]-edge[1]);
-      const double bottom=std::max(ground+cfg.max_step,ground+cfg.body_to_ground+cfg.body_z_min);
+      const double bottom=ground+cfg.body_to_ground+surface_collision::lowerOffset(cfg.max_step,cfg.body_to_ground,cfg.body_z_min);
       const double top=ground+cfg.body_to_ground+cfg.body_z_max;
       for(int bx=bucket(int(std::floor((x-reach)/q)));bx<=bucket(int(std::floor((x+reach)/q)));++bx)
         for(int by=bucket(int(std::floor((y-reach)/q)));by<=bucket(int(std::floor((y+reach)/q)));++by) {
@@ -278,7 +291,7 @@ struct Planner {
           auto band=std::upper_bound(block->second.begin(),block->second.end(),bottom+1e-8,
               [](double low,const PctBand& b){return low<b.high;});
           for(;band!=block->second.end();++band) {
-            if(band->low>=top-1e-8)continue;
+            if(!surface_collision::overlaps(band->low,band->high,bottom,top))continue;
             bool support=false;
             if(band->high-band->low<=cfg.point_resolution*1.5) {
               for(auto surface:columns.at({band->x,band->y}).surfaces)

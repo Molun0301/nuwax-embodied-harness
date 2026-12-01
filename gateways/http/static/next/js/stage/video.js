@@ -5,7 +5,8 @@
    - 按传输头 Content-Length 切帧（内嵌缩略图的结束标记不能截断主图），读帧头的相机、时间、序号；
    - 视频状态只看浏览器 3 秒内是否收到新帧，不拿设备帧时间与浏览器时钟比；
    - 检测框按帧头与 video.detections 的相机、帧号、像素尺寸对齐，同相机乱序旧结果不覆盖新结果；
-   - 识别开关调用 /api/perception/runtime/start|stop，按是否有手动原因显示；detection_enabled 为假时不可开启并说明去设置开启。 */
+   - 识别开关调用 /api/perception/runtime/start|stop：任一使用原因在用即显示开，并写明谁在用（手动、探索、跟随、找东西等）；
+     关掉释放全部原因（任务照常继续，只是不再识别），打开加手动原因；detection_enabled 为假时不可开启并说明去设置开启。 */
 
 const DEFAULT_VIDEO_STREAM_URL = '/streams/video.mjpeg';
 const VIDEO_STREAM_INITIAL_RECONNECT_MS = 500;
@@ -13,6 +14,10 @@ const VIDEO_STREAM_MAX_RECONNECT_MS = 5000;
 const VIDEO_JPEG_DECODE_TIMEOUT_MS = 3000;
 const MJPEG_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
 const VIDEO_DISPLAY_FRESH_MS = 3000;
+// 连续识别的使用原因按前缀写成中文（任务的原因是“能力名:任务号”）。
+const PERCEPTION_USERS = [['manual', '手动'], ['exploration:', '探索'], ['follow:', '跟随'], ['find_target:', '找东西'],
+  ['explore_and_find_target:', '找东西'], ['inspect_target:', '核对目标'], ['navigate_to_named_location:', '到达核对'], ['manipulation_place:', '放置物品']];
+const perceptionUser = reason => PERCEPTION_USERS.find(([prefix]) => reason === prefix || (prefix.endsWith(':') && reason.startsWith(prefix)))?.[1] || reason.split(':')[0];
 
 export function videoSourceTime(value) {
   if (typeof value !== 'string' || !value.trim()) return null;
@@ -352,7 +357,8 @@ export function createVideo({ stream, api, metrics, media, visible, onChange }) 
       .finally(() => { state.perceptionLoad = null; onChange(); });
     return state.perceptionLoad;
   }
-  async function setManualPerception(enabled) {
+  /* 打开加手动原因；关掉释放全部原因，连续识别立即停止。 */
+  async function setPerception(enabled) {
     state.perceptionBusy = true;
     onChange();
     try {
@@ -369,10 +375,11 @@ export function createVideo({ stream, api, metrics, media, visible, onChange }) 
       onChange();
     }
   }
-  /* 识别开关的显示：on 为当前有手动使用原因；available 为假时没有检测后端（本次启动未开启视觉识别）。 */
+  /* 识别开关的显示：on 为任一使用原因在用，users 为在用的一方（手动、探索等，去重）；available 为假时没有检测后端（本次启动未开启视觉识别）。 */
   function perception() {
-    const manual = Boolean(state.perception?.reasons?.includes('manual'));
-    return { known: Boolean(state.perception), on: manual, busy: state.perceptionBusy, available: state.detectionEnabled !== false, error: state.perceptionError };
+    const reasons = state.perception?.reasons || [];
+    return { known: Boolean(state.perception), on: reasons.length > 0, users: [...new Set(reasons.map(perceptionUser))], busy: state.perceptionBusy,
+      available: state.detectionEnabled !== false, error: state.perceptionError };
   }
 
   stream.on('video.detections', updateDetections);
@@ -386,7 +393,7 @@ export function createVideo({ stream, api, metrics, media, visible, onChange }) 
   return {
     summary,
     perception,
-    togglePerception() { void setManualPerception(!perception().on); },
+    togglePerception() { void setPerception(!perception().on); },
     setShowDetections(value) { state.showDetections = value; scheduleDetectionDraw(); },
     get showDetections() { return state.showDetections; },
     refresh() { state.layoutRevision += 1; void loadPerception(); scheduleDetectionDraw(); },

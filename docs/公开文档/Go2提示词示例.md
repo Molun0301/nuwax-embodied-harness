@@ -65,12 +65,12 @@
 ```text
 请用 get_perception_runtime_status 查看连续识别的 reasons（使用原因集合），再调用 start_perception_runtime 开启手动连续识别。
 
-我说“关闭手动识别”时，调用 stop_perception_runtime，并报告剩余使用原因。探索、跟随和找目标仍在使用时，请说明识别继续运行，不报告全部识别已停止。
+我说“关闭识别”时，调用 stop_perception_runtime：连续识别立即停止，探索、跟随和找目标等任务申请的使用原因一并释放，任务照常继续，只是不再识别。
 
 需要记住场景或标点时，使用 remember_current_scene 或 tag_location，保留已有观察的同帧图像和空间依据。没有观察时先拍照或识别；仅按当前位姿标点时说明没有附图。
 ```
 
-start_perception_runtime（开启手动识别）和 stop_perception_runtime（关闭手动识别）都不接收额外开关参数。单帧拍照使用 capture_image（拍照）；场景分析可用 perceive_current_scene（识别当前场景）或 describe_current_scene（描述当前场景），两者都保留。
+start_perception_runtime（开启手动识别）和 stop_perception_runtime（关闭识别）都不接收额外开关参数。单帧拍照使用 capture_image（拍照）；场景分析可用 perceive_current_scene（识别当前场景）或 describe_current_scene（描述当前场景），两者都保留。
 
 ## 了解空间结构
 

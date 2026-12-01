@@ -167,7 +167,8 @@ export function createStage(root, ctx, { onPick }) {
   const pipHead = h('div', { class: 'c-pip-head' }, h('div', { class: 'c-pip-title' }, pipDot, pipTitle), swapBtn, sizeBtn, hideBtn);
   const rateChip = h('span', { class: 'c-chip n-num', title: '实际显示帧率' });
   const delayChip = h('span', { class: 'c-chip n-num' });
-  const recognize = h('button', { class: 'c-chip c-chip-toggle', type: 'button', onclick: () => video.togglePerception() }, h('i', { class: 'c-mini-switch' }), '识别');
+  const recognizeText = h('span', {}, '识别');
+  const recognize = h('button', { class: 'c-chip c-chip-toggle', type: 'button', onclick: () => video.togglePerception() }, h('i', { class: 'c-mini-switch' }), recognizeText);
   const pipFoot = h('div', { class: 'c-pip-foot' }, rateChip, delayChip, recognize);
   const pipMedia = h('div', { class: 'c-pip-media' }, videoMedia, pipFoot);
   const pipOpen = h('button', { class: 'n-float-btn', type: 'button', title: '展开摄像头画面', onclick: () => { ui.pipHidden = false; renderPip(); rise(pip, -1); video.refresh(); } });
@@ -200,8 +201,10 @@ export function createStage(root, ctx, { onPick }) {
     recognize.setAttribute('aria-pressed', String(perception.on));
     recognize.disabled = perception.busy || !perception.known || (!perception.available && !perception.on);
     recognize.dataset.tone = perception.error ? 'bad' : '';
+    // 开着时直接写明谁在用（手动、探索、跟随、找东西等）。
+    recognizeText.textContent = perception.on ? '识别中：' + perception.users.join('、') : '识别';
     recognize.title = !perception.available && !perception.on ? '视觉识别未开启：在设置的“视频与视觉识别”板块中开启，重启后可用'
-      : perception.error || (perception.on ? '关闭持续识别（探索、跟随、找目标用到时仍会识别）' : '开启持续识别画面中的物体');
+      : perception.error || (perception.on ? '关闭连续识别：正在用它的任务照常继续，只是不再识别' : '开启连续识别画面中的物体');
     videoEmpty.textContent = v.mode === 'stale' ? '画面已中断，保留上次画面' : v.message || '没有收到画面，正在等待视频连接';
     videoEmpty.title = v.detail;
     videoEmpty.hidden = v.mode === 'live';

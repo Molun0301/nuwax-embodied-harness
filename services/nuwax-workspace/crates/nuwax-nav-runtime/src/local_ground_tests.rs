@@ -593,3 +593,31 @@ fn n6_ground_filter_keeps_other_surface_above_current_floor() {
     assert_eq!(stopped.velocity, [0.; 3]);
     assert_eq!(stopped.yaw_rate, 0.);
 }
+
+#[test]
+fn go2_saved_low_return_uses_the_same_height_as_pct() {
+    // 1201 实机日志第 3513 行。概率图仅接收初始化夹具的远处回波。
+    let ground = [[3.625, 1.375, -0.384375]];
+    let worker = MapWorker::new(None).unwrap();
+    for (z, expected_contact) in [(-5, 0), (-4, 1)] {
+        let mut input = input(source(&ground, &[[72, 27, z]]));
+        input.config.body_center_x = 0.00050250822;
+        input.config.body_to_ground = 0.3622421636189938;
+        input.config.body_z_min = -input.config.body_to_ground;
+        input.config.body_z_max = 0.057;
+        input.config.max_step_up = 0.15;
+        input.pose = [3.4985867847046936, 1.4192222027794206, -0.002868789206826051];
+        input.yaw = 2. * 0.0057968523985995534_f64.asin();
+
+        let native = crate::native_map::from_surface(&input.source).unwrap();
+        let (_, _, global) = crate::native_map::pct_input_from_tomogram(
+            &input.source, input.config.body_to_ground, &[],
+        ).unwrap();
+        let [_, _, low, high] = native.measured_obstacles[0];
+        assert!(global.iter().any(|band| {
+            [band.x, band.y] == [72, 27] && band.low == low && band.high == high
+        }));
+        let snapshot = prepare(&worker, &input).snapshot;
+        assert_eq!(snapshot.pose_clearance(input.pose, input.yaw).occupied, expected_contact);
+    }
+}

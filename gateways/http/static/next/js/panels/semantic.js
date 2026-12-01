@@ -2,7 +2,8 @@
    区域从 semantic-map.js 迁出：识别启停（start/stop_scene_mapping）、识别当前地图（refresh_semantic_map，可选采用达标名称，
    每 3 秒查询任务结果）、按修订命名（update_scene_space_label，409 重读）、识别候选与观察证据；数据与图层在舞台 regions。
    物品从 console.js 迁出：按空间证据筛选与搜索、记忆摘要、详情字段、在地图中查看（二维自由视角居中并高亮）、
-   走到它附近（resolve_navigation_candidates 取本物品的观察位置后导航）；数据与标记在舞台 items。
+   走到它附近（物品列表给出的 approach_pose：看到它时机器人所在、面朝它的位置，navigate_to_pose 直接去）；数据与标记在舞台 items。
+   区域“导航到这里”：去区域的第一个巡检位置（没有就入口位置），不要求区域有名字。
    节点详情从 scene-graph.js 迁出：get_scene_graph_node、关联节点、设为起点与查询路径（plan_scene_graph_route）、局部图像。
    舞台点选物品、聚合、区域与节点时由监控页调用 show({pick}) 打开对应详情。 */
 import { h, icon, toast } from '/static/shared/neh-ui.js';
@@ -300,12 +301,14 @@ export function mountSemantic(root, ctx) {
         }
       });
     });
-    const goBtn = h('button', { class: 'n-btn n-btn--sm n-btn--primary', type: 'button', html: icon('navigation', 'n-icon--sm'), disabled: !r.primary_label,
-      title: r.primary_label ? '按名称导航到这个区域，到达后连拍核对' : '未命名的区域不能按名称导航，先在下面命名',
+    // 区域有巡检或入口位置就能去：取第一个巡检位置（没有就入口位置），朝向取位置四元数的平面偏航。
+    const target = r.inspection_poses?.[0] || r.entry_poses?.[0] || null;
+    const goBtn = h('button', { class: 'n-btn n-btn--sm n-btn--primary', type: 'button', html: icon('navigation', 'n-icon--sm'), disabled: !target,
+      title: target ? '导航到这个区域的巡检位置' : '这个区域没有巡检或入口位置，不能导航过去',
       onclick: async () => {
         try {
-          await api.invoke('navigate_to_named_location', { target_name: r.primary_label, verify_on_arrival: true });
-          toast('已开始导航到「' + r.primary_label + '」');
+          await api.invoke('navigate_to_pose', { frame_id: target.frame_id, x: target.position.x, y: target.position.y, yaw_rad: planarYawFromPose(target) });
+          toast('已开始导航到「' + regionName(r) + '」');
           go('monitor', 'activity', { open: true });
         } catch (error) { say('导航失败：' + error.message, 'error'); }
       } }, '导航到这里');
@@ -324,6 +327,7 @@ export function mountSemantic(root, ctx) {
     fill(view, back('全部区域', () => toList('regions')),
       h('div', { class: 'c-pane-head' }, chip(r), h('h2', {}, regionName(r)), h('span', { class: 'n-badge ' + regionBadge(r) }, regionStatus(r))),
       h('div', { class: 'c-card-actions c-gap-b' }, goBtn, focusBtn, relBtn),
+      target ? null : h('p', { class: 'n-meta c-gap-b' }, '这个区域没有巡检或入口位置，不能导航过去。'),
       status,
       h('dl', { class: 'n-kv c-gap-b' }, h('dt', {}, '面积'), h('dd', { class: 'n-num' }, r.boundary?.area_m2 == null ? '未知' : r.boundary.area_m2.toFixed(2) + ' 平方米'),
         h('dt', {}, '中心'), h('dd', { class: 'n-num' }, center ? center.x.toFixed(2) + ', ' + center.y.toFixed(2) : '未知'),
@@ -360,7 +364,7 @@ export function mountSemantic(root, ctx) {
     const pose = finite(inst.pose) ? inst.pose : null;
     const region = regionOf(inst);
     const note = observation ? '仅有观察证据：机器人曾在观察位置见过该物品，尚不能确定物品坐标。'
-      : quality.key === 'located' ? '已保存物体位置估计。历史位置不保证物品仍在原处，导航前会重新解析可用候选。'
+      : quality.key === 'located' ? '已保存物体位置估计。历史位置不保证物品仍在原处。'
       : '空间证据不足或坐标系不匹配，暂不作为地图物品位置显示。';
     const rows = [
       ['标签', inst.label || '未分类'],
@@ -380,50 +384,38 @@ export function mountSemantic(root, ctx) {
       ['实例标识', inst.instance_id || '未记录'],
     ];
     const locateOff = quality.key !== 'located' || !scopeMatches(inst) || Boolean(items.error) || !map.info().grid;
-    const itemSay = h('p', { class: 'c-status-line', role: 'status' }, items.error ? '当前为上次缓存，请刷新后再操作。'
-      : !scopeMatches(inst) ? '此记录与当前地图不匹配。'
-      : inst.navigable !== true ? '此记录尚不满足导航条件，需要补充空间观察。' : '导航受理与到点后的物品复核分别确认。');
+    // 物品列表给出 approach_pose（看到它时机器人所在、面朝它的位置）且物品属于当前地图就能走过去。
+    const walkOff = !scopeMatches(inst) ? '此记录与当前地图不匹配，不能走过去。'
+      : !inst.approach_pose ? '还算不出能走过去的位置：记忆里缺少看到它时机器人所在的位置。' : '';
+    const itemSay = h('p', { class: 'c-status-line', role: 'status', 'data-level': walkOff ? 'warn' : '' },
+      walkOff || (items.error ? '当前为上次缓存，请刷新后再操作。' : '“走到它附近”会去看到它时所在的位置，并面朝它。'));
     const locate = h('button', { class: 'n-btn', type: 'button', html: icon('locate-fixed', 'n-icon--sm'), disabled: locateOff, onclick: () => {
       if (window.__nuwaxMapToolV2?.active()) { itemSay.textContent = '请先结束地图选点或区域绘制，再定位查看物品。'; itemSay.dataset.level = 'error'; return; }
       stage.setView('2d');
       map.focusPoint(inst.pose.x, inst.pose.y, { record_id: inst.instance_id, target_name: instanceName(inst) });
     } }, '在地图中查看');
-    const walk = h('button', { class: 'n-btn n-btn--primary', type: 'button', html: icon('navigation', 'n-icon--sm'), disabled: locateOff || inst.navigable !== true,
+    const walk = h('button', { class: 'n-btn n-btn--primary', type: 'button', html: icon('navigation', 'n-icon--sm'), disabled: Boolean(walkOff),
       onclick: () => walkTo(inst, walk, itemSay) }, '走到它附近');
     view.replaceChildren(back(state.cluster ? '此处的物品' : '全部物品', () => (state.cluster ? open('cluster', { itemId: null }) : toList('items'))),
       h('div', { class: 'c-pane-head' }, h('h2', {}, instanceName(inst)), h('span', { class: 'n-badge' + (quality.key === 'uncertain' ? ' n-badge--warn' : quality.key === 'located' ? ' n-badge--ok' : '') }, quality.label)),
       h('p', { class: 'n-muted c-gap-b' }, note),
-      quality.key === 'located' ? h('div', { class: 'c-row-actions c-gap-b' }, walk, locate)
-        : h('div', { class: 'n-callout c-gap-b', html: icon('info') }, h('div', { class: 'n-callout-body' }, observation
-          ? '这条记录没有物体位置，不能直接导航。可以让机器人到观察位置附近转一圈补充观察。' : '位置还没确认，不能直接导航。补充观察后会更新。')),
+      h('div', { class: 'c-row-actions c-gap-b' }, walk, locate),
       itemSay,
       h('dl', { class: 'n-kv' }, rows.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)])));
   }
-  /* 走到它附近：查本物品的导航候选，取候选的观察位置（平面）与朝向导航；机体高度由导航入口核对，不用物品中心高度。 */
+  /* 走到它附近：navigate_to_pose 直接去 approach_pose。 */
   async function walkTo(inst, button, line) {
-    const sayLine = (text, level = '') => { line.textContent = text; line.dataset.level = level; };
-    if (items.error || !scopeMatches(inst) || inst.navigable !== true || instanceQuality(inst).key !== 'located') { sayLine('当前记录缺少有效导航证据，请刷新或重新观察。', 'error'); return; }
-    const requestedMap = map.activeMapName(), requestedLibrary = items.meta.library_name;
+    const pose = inst.approach_pose;
     button.disabled = true;
-    sayLine('正在查找此物品的可用导航候选…');
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 10000);
     try {
-      const body = await api.invoke('resolve_navigation_candidates', { query: inst.label || instanceName(inst), map_name: requestedMap, limit: 20 }, { signal: controller.signal });
-      const candidates = (body.result || body).navigation_candidates;
-      const candidate = Array.isArray(candidates) && candidates.find(item => item.record_id === inst.instance_id && item.map_name === requestedMap
-        && item.metadata?.allowed_for_navigation === true && item.metadata?.resolution_decision === 'navigate');
-      if (!candidate) throw new Error('此物品当前没有可用导航候选，请补充观察或在地图中选择可达位置。');
-      const pose = candidate.inspection_pose, point = pose?.position, info = map.info();
-      if (!finite(point) || pose.frame_id !== info.frameId) throw new Error('候选位置或坐标系无效。');
-      if (requestedMap !== map.activeMapName() || requestedLibrary !== items.meta.library_name || items.error) throw new Error('地图或记忆库已变化，请刷新后重试。');
-      const yaw = planarYawFromPose(pose) ?? (info.pose ? Math.atan2(point.y - info.pose.y, point.x - info.pose.x) : 0);
-      map.setHighlight({ record_id: inst.instance_id, target_pose: point, target_name: instanceName(inst) });
-      await api.invoke('navigate_to_pose', { frame_id: pose.frame_id, x: point.x, y: point.y, yaw_rad: yaw });
+      map.setHighlight({ record_id: inst.instance_id, target_pose: { x: pose.x, y: pose.y, z: pose.z }, target_name: instanceName(inst) });
+      await api.invoke('navigate_to_pose', { frame_id: pose.frame_id, x: pose.x, y: pose.y, z: pose.z, yaw_rad: pose.yaw_rad });
       toast('已开始导航到「' + instanceName(inst) + '」附近');
       go('monitor', 'activity', { open: true });
     } catch (error) {
-      sayLine(error.name === 'AbortError' ? '导航候选查询超时，请重试。' : String(error.message || error), 'error');
-    } finally { clearTimeout(timer); button.disabled = false; }
+      line.textContent = '导航失败：' + error.message;
+      line.dataset.level = 'error';
+    } finally { button.disabled = false; }
   }
 
   /* ---------- 关系图节点详情 ---------- */

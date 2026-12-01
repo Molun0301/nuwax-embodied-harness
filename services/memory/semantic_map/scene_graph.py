@@ -84,9 +84,7 @@ class SceneGraphService:
             if self._index is not None and source_key == self._index_key and self._within_deadline(self._index.valid_until):
                 self._assert_capture(capture)
                 return capture, self._index
-            spaces = sorted((space for space in capture["spaces"]
-                if same_scope(space.metadata.get("map_binding", {}), binding)
-                and str(space.review_status.value) not in ("stale", "rejected")), key=lambda value: value.scene_space_id)
+            spaces = self._regions(capture)
             from services.memory.semantic_map.scene_revisions import graph_geometry_value
             geometry_key = (binding_value(binding), tuple(graph_geometry_value(space) for space in spaces))
             geometry = self._geometry
@@ -100,6 +98,18 @@ class SceneGraphService:
             self._index, self._index_key = index, source_key
             self._publication_sequence = sequence
             return capture, index
+
+    @staticmethod
+    def _regions(capture):
+        active = (space for space in capture["spaces"]
+                  if same_scope(space.metadata.get("map_binding", {}), capture["binding"])
+                  and space.review_status.value not in ("stale", "rejected"))
+        return sorted(active, key=lambda space: space.scene_space_id)
+
+    def navigation_regions(self):
+        """按图中编号提供当前分区，按名导航无需构建物品、连接口或查询路线。"""
+        capture = self.memory.capture_scene_partition(segmenter=self._segmenter)
+        return self._regions(capture)
 
     @staticmethod
     def _within_deadline(valid_until):
@@ -310,7 +320,8 @@ class SceneGraphService:
             if route:
                 if route["reachable"]:
                     via = "→".join(nodes[key].properties["display_code"] for key in route["region_ids"])
-                    parts.append(f"{via} {route['path_length_m']:.2f} 米")
+                    arrival = "（可到区内）" if route["arrival"] == "region" else ""
+                    parts.append(f"{via} {route['path_length_m']:.2f} 米{arrival}")
                 else:
                     parts.append(("不可达：" if route["navigation_checked"] else "未能规划：") + route["reason"][:70])
             if connections and node.node_id == origin:

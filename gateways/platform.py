@@ -214,7 +214,8 @@ def build_platform(config) -> Platform:
     platform.buildings = BuildingCatalog(platform.maps, providers=load_facility_providers(
         config.geometry.navigation.facility_providers_json))
     platform.places = PlaceLookup()
-    platform.navigation_memory = NavigationMemory(platform.memory, platform.geometry_state)
+    platform.navigation_memory = NavigationMemory(platform.memory, platform.geometry_state,
+        navigation_regions=platform.scene_mapping.graph.navigation_regions)
     platform.robot_state = RobotStateService(platform.robot, state_store=state_store,
                                             event_bus=platform.events, stream_bus=stream_bus)
     platform.artifacts = artifacts

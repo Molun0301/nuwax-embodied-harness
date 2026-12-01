@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional, Union
@@ -49,9 +50,10 @@ def _memory_pose(pose: Pose) -> MemoryPose:
 
 
 class NavigationMemory:
-    def __init__(self, memory, state):
+    def __init__(self, memory, state, *, navigation_regions=None):
         self._memory = memory
         self._state = state
+        self._navigation_regions = navigation_regions
 
     def resolve(self, target_name, *, camera_id=None) -> MemoryTarget:
         snapshot = self._state.snapshot()
@@ -72,12 +74,22 @@ class NavigationMemory:
             record = next((memory for memory in memories if memory.memory_id == location.memory_id), location)
             return MemoryTarget(_new_pose(location.pose), location.name, region, record)
         active_spaces = [s for s in spaces if s.review_status not in (SceneSpaceReviewStatus.STALE, SceneSpaceReviewStatus.REJECTED)]
-        # 优先采用图上正式名称与人工别名，避免其它区域的候选标签先命中。
-        for space in sorted(active_spaces, key=lambda s: normalized not in {
-                self._memory._normalize_text(v) for v in (s.scene_space_id, s.primary_label, *s.human_aliases)}):
-            names = self._memory._scene_space_label_texts(space)
-            if normalized not in {self._memory._normalize_text(name) for name in names}:
-                continue
+        code = re.fullmatch(r"(?:r|区域\s*)([1-9]\d*)", normalized)
+        numbered = None
+        if self._navigation_regions is not None and self._state.latest_map() is not None and (
+                code or any(s.metadata.get("scene_mapping_managed") for s in active_spaces)):
+            regions = self._navigation_regions()
+            active_spaces = [s for s in active_spaces if not s.metadata.get("scene_mapping_managed")] + regions
+            if code:
+                number = int(code[1])
+                numbered = regions[number - 1] if number <= len(regions) else None
+        # 正式名称、编号与人工别名优先于其它区域尚未采用的标签。
+        normalize = self._memory._normalize_text
+        explicit = next((s for s in active_spaces if normalized in {
+            normalize(v) for v in (s.scene_space_id, s.primary_label, *s.human_aliases)}), None)
+        space = explicit or numbered or next((s for s in active_spaces if normalized in {
+            normalize(v) for v in self._memory._scene_space_label_texts(s)}), None)
+        if space is not None:
             pose = region_navigation_pose(self._memory, space)
             if pose is None:
                 raise GatewayError(f"场景空间 {target_name} 没有可导航位姿",

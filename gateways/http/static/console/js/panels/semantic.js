@@ -442,7 +442,7 @@ export function mountSemantic(root, ctx) {
       const result = await api.invoke('plan_scene_graph_route', { from_node_id: from, to_node_id: to, expected_graph_revision: version });
       if (version !== graph.graph?.graph_revision || from !== state.from) return;
       graph.setRoute(result);
-      say(result.reachable ? `${result.region_names.join(' → ')}，全局规划路长 ${result.path_length_m.toFixed(2)} 米。`
+      say(result.reachable ? `${result.region_names.join(' → ')}，全局规划路长 ${result.path_length_m.toFixed(2)} 米${result.arrival === 'region' ? '，可进入目标区' : ''}。`
         : (result.navigation_checked ? '不可达：' : '未能规划：') + result.reason);
     } catch (error) { say(error.message, 'error'); if (error.status === 409) graph.reload(); }
   }

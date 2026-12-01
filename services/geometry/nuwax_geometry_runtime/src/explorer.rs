@@ -909,7 +909,7 @@ fn from_mission(pose: &MissionPose, frame: &str) -> proto::Pose {
         timestamp_ns: unix_ns(),
     }
 }
-fn to_pose(pose: &proto::Pose) -> Result<PoseStamped, String> {
+pub(crate) fn to_pose(pose: &proto::Pose) -> Result<PoseStamped, String> {
     let p = pose.position.as_ref().ok_or("位姿缺少位置")?;
     let q = pose.orientation.as_ref().ok_or("位姿缺少朝向")?;
     Ok(PoseStamped {

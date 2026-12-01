@@ -12,7 +12,7 @@ use crate::surface_map::{SurfaceMapCache as SurfaceGeometryCache, SurfaceGeometr
 use nuwax_nav_types_messages::Path3D;
 
 use super::*;
-use crate::surface_config::SurfaceNavigationConfig;
+use crate::{surface_config::SurfaceNavigationConfig, surface_oriented::place_surface_start};
 
 /// 保留地图来源和接收时刻用于诊断，地图接纳按会话号与修订排序。
 #[derive(Clone)]
@@ -348,16 +348,6 @@ fn body_path_progressive(surface: &SurfaceSnapshot, start: &PoseStamped, goal: &
         pose: Pose3 { position: Point3::new(point[0], point[1], point[2]),
             orientation: Quaternion {x:orientation[0],y:orientation[1],z:orientation[2],w:orientation[3]} },
     }).collect() } })
-}
-
-/// 全局规划起点按统一外形站立；缺测时保留原始位姿交给端点绑定。
-fn place_surface_start(surface: &SurfaceSnapshot, pose: &PoseStamped, body: &nuwax_nav_mls_planner::SurfaceBodyEnvelope) -> PoseStamped {
-    let mut start = pose.clone();
-    if let Some(ground) = surface.ground_below(&body.footprint_xy_m,
-        [pose.pose.position.x, pose.pose.position.y, pose.pose.position.z], pose.pose.orientation.yaw()) {
-        start.pose.position.z = ground + body.body_to_support_z_m;
-    }
-    start
 }
 
 fn surface_replan_input(surface: &Arc<SurfaceSnapshot>, start: &PoseStamped,

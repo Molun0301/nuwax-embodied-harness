@@ -180,34 +180,7 @@ pub(super) async fn run_simple_planner(
     let mut goal_pose =
         typed_stream(&transport, &node.inputs[2], "nuwax_msgs.NavigationGoal").await?;
     let mut stop = typed_stream(&transport, &node.inputs[3], "std_msgs.Bool").await?;
-    let robot_geometry = Some(
-        nuwax_config::derived()
-            .map_err(NavStackError::InvalidConfig)?
-            .robot_geometry_json
-            .clone(),
-    )
-    .filter(|value| !value.trim().is_empty())
-    .map(|value| nuwax_nav_types_messages::RobotGeometry::from_runtime_json(&value))
-    .transpose()
-    .map_err(NavStackError::InvalidConfig)?;
-    let motion_limits = nuwax_nav_types_messages::NavigationCapabilities::from_runtime()
-        .map_err(NavStackError::InvalidConfig)?
-        .map(|profile| {
-            let mut limits = profile.motion;
-            let navigation = nuwax_nav_runtime::surface_follower::forward_navigation_kinematics(
-                limits.kinematics(),
-            );
-            limits.model = navigation.model;
-            limits.max_reverse_mps = navigation.max_reverse_mps;
-            limits.max_lateral_mps = navigation.max_lateral_mps;
-            limits
-        });
-    let mut module =
-        SimplePlannerModule::with_config(nuwax_nav_simple_planner::SimplePlannerConfig {
-            robot_geometry,
-            motion_limits,
-            ..nuwax_nav_simple_planner::SimplePlannerConfig::default()
-        })
+    let mut module = SimplePlannerModule::with_config(crate::simple_planner_config()?)
         .map_err(|error| module_error("simple_planner.robot_geometry", error))?;
     module.enable_background_planning();
     let planner_runtime_generation = saturating_i64(runtime_generation());

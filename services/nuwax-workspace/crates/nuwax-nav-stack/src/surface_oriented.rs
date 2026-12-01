@@ -4,11 +4,21 @@ use nuwax_nav_runtime::start_connection::{needs_start_support, supports_start_co
 use std::sync::{Arc, Mutex, atomic::{AtomicBool}};
 use nuwax_nav_mls_planner::SurfaceSnapshot;
 use nuwax_nav_runtime::native_map;
-use nuwax_nav_types_messages::GoalOptions;
+use nuwax_nav_types_messages::{GoalOptions, PoseStamped};
 
 pub type BodyPose = ([f64; 3], [f64; 4]);
 pub use nuwax_nav_pct_native::RouteKind;
 pub use nuwax_nav_runtime::surface_follower::position_within_tolerance;
+
+/// 全局规划起点按统一外形站立；缺测时保留原始位姿交给端点绑定。
+pub fn place_surface_start(surface: &SurfaceSnapshot, pose: &PoseStamped, body: &nuwax_nav_mls_planner::SurfaceBodyEnvelope) -> PoseStamped {
+    let mut start = pose.clone();
+    if let Some(ground) = surface.ground_below(&body.footprint_xy_m,
+        [pose.pose.position.x, pose.pose.position.y, pose.pose.position.z], pose.pose.orientation.yaw()) {
+        start.pose.position.z = ground + body.body_to_support_z_m;
+    }
+    start
+}
 
 /// 路线用途随结果传递，探索和返航的完整路线接口不会消费逼近结果。
 pub struct SurfaceRoute {

@@ -249,6 +249,10 @@ class GeometryStateView:
         with self._condition:
             return self._map
 
+    def plan_routes(self, map_name, session_id, pairs, **options):
+        """用当前会话的导航地图查询区域路线。"""
+        return self._client.plan_routes(map_name, session_id, pairs, **options)
+
     def get_map_correction(self, session_id: int, seq: int):
         return self._client.get_map_correction(session_id, seq)
 

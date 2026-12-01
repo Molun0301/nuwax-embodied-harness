@@ -128,6 +128,11 @@ class GeometryRuntimeStub(object):
                 request_serializer=geometry__runtime__pb2.ExplorationProgressRequest.SerializeToString,
                 response_deserializer=geometry__runtime__pb2.ExplorationProgress.FromString,
                 _registered_method=True)
+        self.PlanRoutes = channel.unary_unary(
+                '/nuwax.geometry.v3.GeometryRuntime/PlanRoutes',
+                request_serializer=geometry__runtime__pb2.PlanRoutesRequest.SerializeToString,
+                response_deserializer=geometry__runtime__pb2.PlanRoutesResponse.FromString,
+                _registered_method=True)
         self.GetState = channel.unary_unary(
                 '/nuwax.geometry.v3.GeometryRuntime/GetState',
                 request_serializer=geometry__runtime__pb2.Empty.SerializeToString,
@@ -335,10 +340,17 @@ class GeometryRuntimeServicer(object):
         context.set_details('Method not implemented!')
         raise NotImplementedError('Method not implemented!')
 
-    def GetState(self, request, context):
+    def PlanRoutes(self, request, context):
         """---------------- 读取 ----------------
 
-        读取完整状态快照。任何状态都允许。
+        在同一份导航地图上查询指定方向的完整全局路线，不创建运动目标。
+        """
+        context.set_code(grpc.StatusCode.UNIMPLEMENTED)
+        context.set_details('Method not implemented!')
+        raise NotImplementedError('Method not implemented!')
+
+    def GetState(self, request, context):
+        """读取完整状态快照。任何状态都允许。
         """
         context.set_code(grpc.StatusCode.UNIMPLEMENTED)
         context.set_details('Method not implemented!')
@@ -484,6 +496,11 @@ def add_GeometryRuntimeServicer_to_server(servicer, server):
                     servicer.GetExplorationProgress,
                     request_deserializer=geometry__runtime__pb2.ExplorationProgressRequest.FromString,
                     response_serializer=geometry__runtime__pb2.ExplorationProgress.SerializeToString,
+            ),
+            'PlanRoutes': grpc.unary_unary_rpc_method_handler(
+                    servicer.PlanRoutes,
+                    request_deserializer=geometry__runtime__pb2.PlanRoutesRequest.FromString,
+                    response_serializer=geometry__runtime__pb2.PlanRoutesResponse.SerializeToString,
             ),
             'GetState': grpc.unary_unary_rpc_method_handler(
                     servicer.GetState,
@@ -861,6 +878,33 @@ class GeometryRuntime(object):
             '/nuwax.geometry.v3.GeometryRuntime/GetExplorationProgress',
             geometry__runtime__pb2.ExplorationProgressRequest.SerializeToString,
             geometry__runtime__pb2.ExplorationProgress.FromString,
+            options,
+            channel_credentials,
+            insecure,
+            call_credentials,
+            compression,
+            wait_for_ready,
+            timeout,
+            metadata,
+            _registered_method=True)
+
+    @staticmethod
+    def PlanRoutes(request,
+            target,
+            options=(),
+            channel_credentials=None,
+            call_credentials=None,
+            insecure=False,
+            compression=None,
+            wait_for_ready=None,
+            timeout=None,
+            metadata=None):
+        return grpc.experimental.unary_unary(
+            request,
+            target,
+            '/nuwax.geometry.v3.GeometryRuntime/PlanRoutes',
+            geometry__runtime__pb2.PlanRoutesRequest.SerializeToString,
+            geometry__runtime__pb2.PlanRoutesResponse.FromString,
             options,
             channel_credentials,
             insecure,

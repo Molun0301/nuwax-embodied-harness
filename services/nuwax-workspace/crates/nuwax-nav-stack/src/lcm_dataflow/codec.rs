@@ -321,12 +321,10 @@ pub(super) fn decode_simple_occupancy_with_boundary(
                 grid.info.origin.position[1] + (y as f64 + 0.5) * resolution,
             );
             cells.push(
-                if boundary.is_some_and(|boundary| !boundary.contains(center)) || value >= 50 {
+                if boundary.is_some_and(|boundary| !boundary.contains(center)) {
                     OccupancyCell::Occupied
-                } else if value < 0 {
-                    OccupancyCell::Unknown
                 } else {
-                    OccupancyCell::Free
+                    crate::simple_occupancy_cell(value)
                 },
             );
         }

@@ -24,6 +24,7 @@ mod outputs;
 mod persistent_occupancy;
 mod planar_navigation;
 mod pointcloud;
+mod route_query;
 mod self_cloud;
 pub mod session;
 mod slam2d_owner;

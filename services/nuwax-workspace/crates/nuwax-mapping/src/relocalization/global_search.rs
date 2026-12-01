@@ -11,7 +11,8 @@ use super::voxel_downsample;
 
 const GROUND_CELL_M: f64 = 0.2;
 const LEVELS: usize = 5;
-const WALL_SAMPLE_LIMIT: usize = 1_000;
+const GLOBAL_WALL_SAMPLE_LIMIT: usize = 224;
+const SEED_WALL_SAMPLE_LIMIT: usize = 1_000;
 const YAW_GROUPS: usize = 8;
 const EXCLUSION_YAW: f64 = 20.0_f64.to_radians();
 const SEED_YAW: f64 = 30.0_f64.to_radians();
@@ -19,7 +20,6 @@ type Key = [i32; 3];
 
 pub(super) struct GlobalTarget {
     voxel_size: f64,
-    occupied: VoxelVolume,
     dilated: Vec<DilatedVolume>,
     translations: Vec<Vec<TranslationNode>>,
 }
@@ -68,7 +68,6 @@ impl GlobalTarget {
         let mut dilated = Vec::with_capacity(LEVELS - 1);
         keys.sort_unstable();
         keys.dedup();
-        let occupied = VoxelVolume::new(&keys);
         for level in 1..LEVELS {
             dilated.push(DilatedVolume::new(&keys, if level == 1 { 3 } else { 5 }));
             for key in &mut keys {
@@ -153,7 +152,6 @@ impl GlobalTarget {
         }
         Self {
             voxel_size,
-            occupied,
             dilated,
             translations,
         }
@@ -170,7 +168,12 @@ impl GlobalTarget {
             return Vec::new();
         }
         let walls = voxel_downsample(walls, self.voxel_size);
-        let count = walls.len().min(WALL_SAMPLE_LIMIT);
+        let wall_sample_limit = if region.is_some() {
+            SEED_WALL_SAMPLE_LIMIT
+        } else {
+            GLOBAL_WALL_SAMPLE_LIMIT
+        };
+        let count = walls.len().min(wall_sample_limit);
         let offsets: Vec<_> = (0..count)
             .map(|i| walls[i * walls.len() / count] - reference)
             .collect();
@@ -414,18 +417,19 @@ impl Search<'_> {
 
     fn bound(&self, level: usize, node: &TranslationNode, angles: &[PointBounds]) -> usize {
         let size = self.target.voxel_size;
-        let occupied = &self.target.occupied;
+        let occupied = &self.target.dilated[0];
         let min_z = node.min.z / size;
         if level == 0 {
             let [x, y, _] = node.key;
             return angles
                 .iter()
                 .filter(|p| {
-                    occupied.contains([
+                    let key = [
                         x + p.min_xy[0],
                         y + p.min_xy[1],
                         (min_z + p.z).floor() as i32,
-                    ])
+                    ];
+                    occupied.intersects(key, key)
                 })
                 .count();
         }
@@ -481,79 +485,6 @@ fn angle_center(yaw: usize, count: usize) -> f64 {
     (yaw as f64 + 0.5) * TAU / count as f64
 }
 
-// 小块内直接索引稠密位数组。空块不分配，地图边界跨度不影响缓存容量。
-const TILE: i32 = 8;
-struct VoxelVolume(Vec<VoxelTile>);
-
-struct VoxelTile {
-    key: Key,
-    min_yz: [i32; 2],
-    max_yz: [i32; 2],
-    rows: Vec<u64>,
-}
-
-impl VoxelVolume {
-    fn new(keys: &[Key]) -> Self {
-        let mut cells: Vec<_> = keys
-            .iter()
-            .map(|&[x, y, z]| {
-                (
-                    [x.div_euclid(64), y.div_euclid(TILE), z.div_euclid(TILE)],
-                    y,
-                    z,
-                    1 << x.rem_euclid(64),
-                )
-            })
-            .collect();
-        cells.sort_unstable_by_key(|cell| cell.0);
-        Self(
-            cells
-                .chunk_by(|a, b| a.0 == b.0)
-                .map(|cells| {
-                    let (key, y, z, _) = cells[0];
-                    let (mut min_yz, mut max_yz) = ([y, z], [y, z]);
-                    for &(_, y, z, _) in &cells[1..] {
-                        min_yz = [min_yz[0].min(y), min_yz[1].min(z)];
-                        max_yz = [max_yz[0].max(y), max_yz[1].max(z)];
-                    }
-                    let width = (max_yz[1] - min_yz[1] + 1) as usize;
-                    let mut rows = vec![0; width * (max_yz[0] - min_yz[0] + 1) as usize];
-                    for &(_, y, z, bit) in cells {
-                        rows[(y - min_yz[0]) as usize * width + (z - min_yz[1]) as usize] |= bit;
-                    }
-                    VoxelTile {
-                        key,
-                        min_yz,
-                        max_yz,
-                        rows,
-                    }
-                })
-                .collect(),
-        )
-    }
-
-    fn tile(&self, key: Key) -> Option<&VoxelTile> {
-        self.0
-            .binary_search_by_key(&key, |tile| tile.key)
-            .ok()
-            .map(|index| &self.0[index])
-    }
-
-    fn contains(&self, [x, y, z]: Key) -> bool {
-        self.tile([x.div_euclid(64), y.div_euclid(TILE), z.div_euclid(TILE)])
-            .is_some_and(|tile| {
-                let [min_y, min_z] = tile.min_yz;
-                let [max_y, max_z] = tile.max_yz;
-                if y < min_y || y > max_y || z < min_z || z > max_z {
-                    return false;
-                }
-                let width = (max_z - min_z + 1) as usize;
-                let row = (y - min_y) as usize * width + (z - min_z) as usize;
-                tile.rows[row] & (1 << x.rem_euclid(64)) != 0
-            })
-    }
-}
-
 /// 每个格缓存以它为下界的所有分支盒子的占据最大值。
 /// 同一盒子的平移区间和偏航扩张在构建时一起计入。
 struct DilatedVolume {
@@ -563,8 +494,8 @@ struct DilatedVolume {
 
 struct DilatedTile {
     key: Key,
-    min: [u32; 3],
-    shape: [usize; 2],
+    min: Key,
+    shape: [usize; 3],
     values: Vec<u128>,
 }
 
@@ -594,34 +525,59 @@ impl DilatedVolume {
             }
         }
         let extent = [side as i32 - 1, side as i32 - 1, Self::Z_SPAN as i32 - 1];
-        let mut partitions: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
-        // 每个占据格最多跨八个块，仅登记一次，再写该块覆盖的滑动窗口。
+        if keys.is_empty() {
+            return volume;
+        }
+        let mut min = keys[0];
+        let mut max = keys[0];
         for &point in keys {
-            let begin = std::array::from_fn::<_, 3, _>(|axis| {
-                (point[axis] - extent[axis]) >> Self::TILE_BITS
-            });
-            let end = point.map(|v| v >> Self::TILE_BITS);
-            for x in begin[0]..=end[0] {
-                for y in begin[1]..=end[1] {
-                    for z in begin[2]..=end[2] {
-                        partitions.entry([x, y, z]).or_default().push(point);
+            for axis in 0..3 {
+                min[axis] = min[axis].min(point[axis] - extent[axis]);
+                max[axis] = max[axis].max(point[axis]);
+            }
+        }
+        // 整体体积不超过各占据格的最大展开体积之和时，合并为一块，省去查询时找块。
+        // 跨度大的稀疏地图仍只为包含占据贡献的小块分配空间。
+        let cells = (0..3)
+            .map(|a| i64::from(max[a]) - i64::from(min[a]) + 1)
+            .fold(1i64, i64::saturating_mul);
+        let mut partitions: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+        if cells <= (keys.len() * boxes.len()) as i64 {
+            partitions.insert([0; 3], keys.to_vec());
+        } else {
+            for &point in keys {
+                let begin = std::array::from_fn::<_, 3, _>(|axis| {
+                    (point[axis] - extent[axis]) >> Self::TILE_BITS
+                });
+                let end = point.map(|v| v >> Self::TILE_BITS);
+                for x in begin[0]..=end[0] {
+                    for y in begin[1]..=end[1] {
+                        for z in begin[2]..=end[2] {
+                            partitions.entry([x, y, z]).or_default().push(point);
+                        }
                     }
                 }
             }
         }
+        let single = partitions.len() == 1;
         volume.tiles = partitions
             .into_iter()
             .map(|(key, points)| {
-                let origin = key.map(|v| v << Self::TILE_BITS);
-                let tile_end = origin.map(|v| v | ((1 << Self::TILE_BITS) - 1));
-                let mut min = tile_end;
-                let mut max = origin;
-                for point in &points {
-                    for axis in 0..3 {
-                        min[axis] = min[axis].min((point[axis] - extent[axis]).max(origin[axis]));
-                        max[axis] = max[axis].max(point[axis].min(tile_end[axis]));
+                let (min, max) = if single {
+                    (min, max)
+                } else {
+                    let origin = key.map(|v| v << Self::TILE_BITS);
+                    let tile_end = origin.map(|v| v | ((1 << Self::TILE_BITS) - 1));
+                    let mut lo = tile_end;
+                    let mut hi = origin;
+                    for point in &points {
+                        for axis in 0..3 {
+                            lo[axis] = lo[axis].min((point[axis] - extent[axis]).max(origin[axis]));
+                            hi[axis] = hi[axis].max(point[axis].min(tile_end[axis]));
+                        }
                     }
-                }
+                    (lo, hi)
+                };
                 let shape =
                     std::array::from_fn::<_, 3, _>(|axis| (max[axis] - min[axis] + 1) as usize);
                 let mut values = vec![0; shape[0] * shape[1] * shape[2]];
@@ -648,8 +604,8 @@ impl DilatedVolume {
                 }
                 DilatedTile {
                     key,
-                    min: Self::address(min).1,
-                    shape: [shape[1], shape[2]],
+                    min,
+                    shape,
                     values,
                 }
             })
@@ -657,31 +613,27 @@ impl DilatedVolume {
         volume
     }
 
-    fn address(point: Key) -> (Key, [u32; 3]) {
-        let tile = point.map(|v| v >> Self::TILE_BITS);
-        let local = point.map(|v| v as u32 & ((1 << Self::TILE_BITS) - 1));
-        (tile, local)
-    }
-
     fn box_index(&self, [x, y, z]: [usize; 3]) -> usize {
         (x * self.side + y) * Self::Z_SPAN + z
     }
 
     fn intersects(&self, min: Key, max: Key) -> bool {
-        let (tile, local) = Self::address(min);
-        let Ok(index) = self.tiles.binary_search_by_key(&tile, |tile| tile.key) else {
-            return false;
+        let tile = if let [tile] = self.tiles.as_slice() {
+            tile
+        } else {
+            let key = min.map(|v| v >> Self::TILE_BITS);
+            let Ok(index) = self.tiles.binary_search_by_key(&key, |tile| tile.key) else {
+                return false;
+            };
+            &self.tiles[index]
         };
-        let tile = &self.tiles[index];
-        let [x, y, z] =
-            std::array::from_fn(|axis| local[axis].wrapping_sub(tile.min[axis]) as usize);
-        if x >= 1 << Self::TILE_BITS || y >= tile.shape[0] || z >= tile.shape[1] {
+        let [x, y, z] = std::array::from_fn(|a| min[a].wrapping_sub(tile.min[a]) as usize);
+        let [nx, ny, nz] = tile.shape;
+        if x >= nx || y >= ny || z >= nz {
             return false;
         }
-        let bit = self.box_index(std::array::from_fn(|axis| (max[axis] - min[axis]) as usize));
-        tile.values
-            .get((x * tile.shape[0] + y) * tile.shape[1] + z)
-            .is_some_and(|value| value & (1 << bit) != 0)
+        let bit = self.box_index(std::array::from_fn(|a| (max[a] - min[a]) as usize));
+        tile.values[(x * ny + y) * nz + z] & (1 << bit) != 0
     }
 }
 

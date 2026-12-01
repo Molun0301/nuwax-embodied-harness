@@ -30,6 +30,12 @@ class _Burst:
     frames: set = field(default_factory=set)
 
 
+def _stopped_by_person():
+    # 连拍要靠连续识别出样本；人把识别关掉（release_all）后本任务的原因已不在，继续等只会等到超时。
+    return GatewayError("识别已被关闭，无法拍摄核对画面；需要时重新打开识别。",
+                        error_code="perception_stopped", http_status=409)
+
+
 class PerceptionVideoRuntime:
     def __init__(self, *, perception_service, state_store, geometry_state, memory_service,
                  camera_id, interval_sec, detector_backend_name="", store_artifact=False,
@@ -136,6 +142,12 @@ class PerceptionVideoRuntime:
         self._write_status()
         return self.get_status()
 
+    def release_all(self):
+        """人关掉识别：释放手动与各任务的全部使用原因，连续识别立即停止。任务照常继续，结束时自己的释放是空操作。"""
+        for reason in self.get_status().reasons:
+            self.release(reason)
+        return self.get_status()
+
     def latest(self, *, camera_id=None, detector_backend_name=None):
         with self._condition:
             candidates = [value for (camera, backend), value in self._samples.items()
@@ -172,7 +184,9 @@ class PerceptionVideoRuntime:
     def run_burst(self, ctx, *, reason, frame_count=None, interval_sec=None, source_after_ns=None):
         burst = _Burst(reason, self._burst_frame_count if frame_count is None else frame_count, source_after_ns)
         with self._condition:
-            settings = self._reasons[reason]
+            settings = self._reasons.get(reason)
+            if settings is None:
+                raise _stopped_by_person()
             self._bursts.append(burst)
         self.acquire(reason, interval_sec=self._burst_interval_sec if interval_sec is None else interval_sec,
             camera_id=settings[1], detector_backend_name=settings[2],
@@ -185,6 +199,8 @@ class PerceptionVideoRuntime:
                         raise GatewayError("感知运行时已关闭。", error_code="perception_runtime_closed", http_status=409)
                     if len(burst.samples) >= burst.count:
                         return tuple(burst.samples)
+                    if reason not in self._reasons:
+                        raise _stopped_by_person()
                     self._condition.wait(min(0.05, ctx.remaining()) if ctx.remaining() is not None else 0.05)
         finally:
             with self._condition:

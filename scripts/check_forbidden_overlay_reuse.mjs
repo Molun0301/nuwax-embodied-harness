@@ -13,7 +13,9 @@ class Socket extends EventTarget { static OPEN = 1; constructor() { super(); thi
 globalThis.WebSocket = Socket;
 globalThis.window = new EventTarget();
 Object.assign(window, { location: { href: 'https://generic-platform.example/' }, setTimeout, clearTimeout });
-globalThis.document = { getElementById: () => null };
+globalThis.document = { getElementById: () => null, addEventListener() {}, documentElement: { dataset: {} } };
+// 舞台配色读 CSS 变量；脚本环境没有样式表，按旧控制台（无舞台变量）处理。
+globalThis.getComputedStyle = () => ({ getPropertyValue: () => '' });
 let viewer;
 try {
   const THREE = await import(pathToFileURL(path.join(temp, 'three.module.min.js')));
@@ -55,11 +57,11 @@ try {
       changed_chunk_count: 1, reset: revision === 1 }, chunks: [{ chunk_index: 0, xyz }] });
     watch(); assertTieOrder();
   };
-  const update = (generation, zones, map_name = 'map-a', allow = false) => {
-    const accepted = viewer.updateForbiddenZones({ map_name, generation, zones }, allow); watch(); assertTieOrder(); return accepted;
+  const update = (zones, map_name = 'map-a') => {
+    const accepted = viewer.updateForbiddenZones({ map_name, zones }); watch(); assertTieOrder(); return accepted;
   };
   const inside = rectangle('inside'), outside = rectangle('outside', 'outside'), disabled = rectangle('disabled', 'outside', false);
-  assert.equal(update(1, [inside, outside, disabled]), true);
+  assert.equal(update([inside, outside, disabled]), true);
   batch(1);
   const stable = resources();
   for (let index = 0; index < 20; index++) batch(1);
@@ -72,23 +74,20 @@ try {
   assert.deepEqual(record('outside').walls, outsideWalls);
   assert.equal(counts.get(outsideSurface.geometry), 1); assert.equal(counts.get(outsideSurface.material), 1);
   const afterBounds = resources();
-  assert.equal(update(2, [inside, outside, disabled]), true);
-  assert.deepEqual(resources(), afterBounds, 'new generation with identical visual values reuses objects');
-  assert.equal(update(2, [rectangle('changed')]), false);
-  assert.equal(update(1, [], 'map-b'), false);
-  assert.deepEqual(resources(), afterBounds, 'stale generations and unapproved map switches preserve overlay');
+  assert.equal(update([inside, outside, disabled]), true);
+  assert.deepEqual(resources(), afterBounds, 'a later update with identical visual values reuses objects');
   const edited = { ...inside, stroke_width_m: 0.7 };
   const beforeEditOutside = record('outside');
-  update(3, [edited, outside, disabled]);
+  update([edited, outside, disabled]);
   assert.notEqual(record('inside'), keptInside); assert.equal(record('outside'), beforeEditOutside);
   for (const object of [keptInside.surface, ...keptInside.walls]) assert.equal(counts.get(object.geometry), 1);
   const enabledDisabled = { ...disabled, enabled: true };
-  update(4, [edited, outside, enabledDisabled]);
+  update([edited, outside, enabledDisabled]);
   assert.ok(record('disabled').surface);
-  update(5, [edited, outside]);
+  update([edited, outside]);
   assert.equal(record('disabled'), undefined);
   const beforeSwitch = resources();
-  assert.equal(update(1, [edited, outside], 'map-b', true), true);
+  assert.equal(update([edited, outside], 'map-b'), true);
   for (const resource of new Set(beforeSwitch)) assert.equal(counts.get(resource), 1);
   const visibleResources = resources();
   viewer.setVisible(false); batch(10); viewer.setVisible(true);
@@ -96,34 +95,34 @@ try {
   const circle = { id: 'circle', shape: 'circle', mode: 'outside', center: { x: 0, y: 0 }, radius_m: 2 };
   const polygon = { id: 'polygon', shape: 'polygon', vertices: [{ x: 0, y: 0 }, { x: 2, y: 0 }, { x: 1, y: 2 }] };
   const line = { id: 'line', shape: 'line', vertices: [{ x: 0, y: 0 }, { x: 2, y: 2 }] };
-  update(2, [circle, polygon, line, rectangle(''), rectangle(''), rectangle('duplicate'), rectangle('duplicate')], 'map-b');
+  update([circle, polygon, line, rectangle(''), rectangle(''), rectangle('duplicate'), rectangle('duplicate')], 'map-b');
   assert.equal(viewer._forbiddenZoneResources.length, 7);
   assert.equal(record('line').surface, undefined); assert.equal(record('line').walls.length, 1);
   const shapes = resources(); batch(10); assert.deepEqual(resources(), shapes);
   // Reorder and partial edits preserve renderer tie order, while GPU resources
   // survive the explicitly permitted lightweight Mesh wrapper replacement.
   const first = rectangle('first'), second = rectangle('second');
-  update(3, [first, second], 'map-b');
+  update([first, second], 'map-b');
   const firstGeometry = record('first').walls[0].geometry, secondGeometry = record('second').walls[0].geometry;
-  update(4, [second, first], 'map-b');
+  update([second, first], 'map-b');
   assert.equal(record('first').walls[0].geometry, firstGeometry);
   assert.equal(record('second').walls[0].geometry, secondGeometry);
-  update(5, [{ ...second, enabled: false }, first], 'map-b');
+  update([{ ...second, enabled: false }, first], 'map-b');
   assert.equal(record('first').walls[0].geometry, firstGeometry);
-  update(6, [first], 'map-b');
+  update([first], 'map-b');
   assert.equal(record('first').walls[0].geometry, firstGeometry);
   const onlyInside = resources(); batch(200); batch(1);
   assert.deepEqual(resources(), onlyInside, 'inside-only resources ignore cloud bounds');
   const enclosing = { ...rectangle('enclosing', 'outside'), vertices: [{ x: -1000, y: -1000 }, { x: 1000, y: 1000 }] };
-  update(7, [enclosing], 'map-b');
+  update([enclosing], 'map-b');
   const enclosingResources = resources(); batch(2); batch(3);
   assert.deepEqual(resources(), enclosingResources, 'changed sphere with identical effective mask preserves outside surface');
-  update(8, [rectangle('off', 'outside', false)], 'map-b');
+  update([rectangle('off', 'outside', false)], 'map-b');
   const onlyDisabled = resources(); batch(100);
   assert.deepEqual(resources(), onlyDisabled, 'disabled-only resources ignore cloud bounds');
-  update(9, [rectangle(''), rectangle(''), rectangle('same'), rectangle('same')], 'map-b');
+  update([rectangle(''), rectangle(''), rectangle('same'), rectangle('same')], 'map-b');
   const duplicateKept = viewer._forbiddenZoneResources[2].walls[0].geometry;
-  update(10, [rectangle(''), rectangle('same'), { ...rectangle('same'), enabled: false }], 'map-b');
+  update([rectangle(''), rectangle('same'), { ...rectangle('same'), enabled: false }], 'map-b');
   assert.equal(viewer._forbiddenZoneResources[1].walls[0].geometry, duplicateKept);
   // Degenerate boundaries allocate no attached walls; their unused material
   // still must be disposed immediately, rather than waiting for group cleanup.
@@ -135,10 +134,10 @@ try {
       vertices: [{ x: 0, y: 0 }, { x: 0, y: 0 }] }), []);
     assert.equal(immediateDisposals, 1);
   } finally { THREE.Material.prototype.dispose = originalDispose; }
-  update(11, [], 'map-b'); assert.equal(viewer._forbiddenZoneGroup.children.length, 0);
+  update([], 'map-b'); assert.equal(viewer._forbiddenZoneGroup.children.length, 0);
   for (const count of counts.values()) assert.equal(count, 1, 'every removed resource disposed exactly once');
-  update(12, [circle, polygon, line], 'map-b');
+  update([circle, polygon, line], 'map-b');
   viewer.dispose(); viewer.dispose();
   for (const count of counts.values()) assert.equal(count, 1, 'dispose remains exactly once including shared boundary materials');
-  console.log(`PASS forbidden-zone reuse: repeated real page batches, bounds-only outside surface refresh, generation/map fences, edits/deletes, shapes/duplicate IDs, hidden/reveal, exactly-once disposal (${counts.size} resources; Three ${THREE.REVISION}; CPU only, no WebGL)`);
+  console.log(`PASS forbidden-zone reuse: repeated real page batches, bounds-only outside surface refresh, later updates on the same map, map switches, edits/deletes, shapes/duplicate IDs, hidden/reveal, exactly-once disposal (${counts.size} resources; Three ${THREE.REVISION}; CPU only, no WebGL)`);
 } finally { viewer?.dispose(); fs.rmSync(temp, { recursive: true, force: true }); }

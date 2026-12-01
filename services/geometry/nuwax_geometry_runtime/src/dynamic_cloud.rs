@@ -35,6 +35,18 @@ impl DynamicCloudFilter {
     pub(super) fn shared_frame(&self) -> Option<&crate::dynamic_backend::MappedFrame> {
         self.shared.as_ref()
     }
+    pub(super) fn shared_frame_mut(&mut self) -> &mut crate::dynamic_backend::MappedFrame {
+        self.shared.as_mut().expect("建图帧已完成动态判定")
+    }
+
+    pub(super) fn take_shared_frame(&mut self) -> crate::dynamic_backend::MappedFrame {
+        self.shared.take().expect("建图帧已完成动态判定")
+    }
+
+    pub(super) fn extend_removed(&mut self, keys: impl IntoIterator<Item = [i32; 3]>) {
+        self.removed_keys.extend(keys.into_iter().map(|[x, y, z]| (x, y, z)));
+    }
+
     pub(super) fn removed_keys(&self) -> &[VoxelKey] {
         &self.removed_keys
     }

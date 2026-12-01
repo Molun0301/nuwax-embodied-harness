@@ -423,7 +423,7 @@ category = "点云显示"
 type = "array"
 items = "string"
 length = 5
-default = ["#94a2af", "#a7c3cf", "#bad8db", "#cfe7e3", "#e8f3ee"]
+default = ["#7c8ea5", "#36b8c5", "#88d1a2", "#eed193", "#fedcd3"]
 description = "点云按高度着色的五种颜色，按低到高排列，每个元素格式为 #RRGGBB。"
 title = "高度着色"
 consumers = [
@@ -2118,6 +2118,31 @@ apply = "restart"
 panel = "建图与定位"
 category = "建图"
 
+[geometry.mapping_dynamic_cluster_link_m]
+type = "float"
+min = 0.0
+min_exclusive = true
+default = 0.10
+title = "动态点向下连接距离"
+description = "从已判动态或已撤销的点沿非地面回波向下寻找相连点时，每一步允许的最大距离（米）。"
+unit = "米"
+consumers = ["services/nuwax-workspace/crates/nuwax-config/src/sections.rs:Geometry.mapping_dynamic_cluster_link_m"]
+apply = "restart"
+panel = "建图与定位"
+category = "去动态"
+
+[geometry.mapping_dynamic_ground_margin_m]
+type = "float"
+min = 0.0
+default = 0.04
+title = "动态点与地面分离余量"
+description = "沿动态点簇向下关联时，保留与实测地面相差不超过此距离的点（米）。"
+unit = "米"
+consumers = ["services/nuwax-workspace/crates/nuwax-config/src/sections.rs:Geometry.mapping_dynamic_ground_margin_m"]
+apply = "restart"
+panel = "建图与定位"
+category = "去动态"
+
 [geometry.mapping_dynamic_inflate_hits_dist_m]
 type = "float"
 min = 0.0
@@ -2495,13 +2520,13 @@ advanced = true
 [geometry.raw_scan_directory]
 type = "string"
 default = ""
-description = "保存完成地图清理所需的原始扫描与最终位姿。留空使用运行数据根目录下的 scan_logs。相对路径按项目工作目录解析。已发布地图的完整副本单独保存在地图资产包内。仅在会话已保存完整副本且写入器关闭后，后续会话才回收该暂存。"
+description = "保存建图重放和诊断所需的原始扫描与最终位姿。留空使用运行数据根目录下的 scan_logs。相对路径按项目工作目录解析。已发布地图的完整副本单独保存在地图资产包内。仅在会话已保存完整副本且写入器关闭后，后续会话才回收该暂存。"
 consumers = [
     "services/nuwax-workspace/crates/nuwax-config/src/sections.rs:Geometry.raw_scan_directory",
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 advanced = true
 
 [geometry.raw_scan_interval_s]
@@ -2515,7 +2540,7 @@ consumers = [
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 advanced = true
 
 [geometry.raw_scan_max_mib]
@@ -2531,7 +2556,7 @@ consumers = [
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 
 [geometry.raw_scan_rotation_deg]
 type = "float"
@@ -2544,7 +2569,7 @@ consumers = [
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 advanced = true
 
 [geometry.raw_scan_translation_m]
@@ -2558,7 +2583,7 @@ consumers = [
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 advanced = true
 
 [geometry.runtime_data_dir]

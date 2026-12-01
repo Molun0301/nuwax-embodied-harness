@@ -41,7 +41,7 @@ class Platform:
             self.scene_mapping.start()
 
     def stop(self) -> None:
-        operations = [self.tasks.shutdown, self.map_cleanup.close, self.streams.stop, self.input_bridge.stop,
+        operations = [self.tasks.shutdown, self.streams.stop, self.input_bridge.stop,
                       self.geometry_state.stop, self._recording_unsubscribe, self.mapping_recorder.close,
                       self.perception.video_runtime.close,
                       self.perception.close, self.follow.close, self.scene_mapping.close, self.manipulation.close,
@@ -88,7 +88,7 @@ class Platform:
 def build_platform(config) -> Platform:
     from contracts.artifacts import ArtifactRetentionPolicy
     from gateways.agent.service import AgentToolService
-    from gateways.capabilities import building, cleanup, exploration, follow, maps, memory, manipulation, motion, navigation, perception as perception_caps, skills as skills_caps, system
+    from gateways.capabilities import building, exploration, follow, maps, memory, manipulation, motion, navigation, perception as perception_caps, skills as skills_caps, system
     from gateways.capabilities.exploration import ExplorationControl
     from gateways.person_follow import GatewayPersonFollowBridge
     from gateways.streams import Streams, VideoSource
@@ -102,7 +102,6 @@ def build_platform(config) -> Platform:
     from services.navigation.exploration_checkpoint import ExplorationCheckpoints
     from services.navigation.memory_targets import NavigationMemory
     from services.navigation.places import PlaceLookup
-    from services.geometry.cleanup import MapCleanupService
     from services.observation_service import ObservationService
     from services.perception import PerceptionService, PerceptionVideoRuntime, build_platform_perception_components
     from services.perception.service import VideoFrameSource
@@ -121,7 +120,6 @@ def build_platform(config) -> Platform:
         (navigation, "导航", "navigation"),
         (exploration, "探索", "compass"),
         (building, "跨楼层", "building-2"),
-        (cleanup, "地图清理", "eraser"),
         (memory, "记忆与语义", "brain"),
         (perception_caps, "感知", "scan-eye"),
         (skills_caps, "找目标", "scan-search"),
@@ -149,7 +147,6 @@ def build_platform(config) -> Platform:
         "native_lio_settings": {key: value(key) for key in ('geometry.lio_scan_voxel_size_m', 'geometry.lio_map_voxel_size_m', 'geometry.lio_initial_map_frames', 'geometry.native_lio_pair_max_skew_ms', 'geometry.pointlio_options')},
     }
     platform._recording_unsubscribe = platform.geometry_state.subscribe_pose(platform.mapping_recorder.record_pose)
-    platform.map_cleanup = MapCleanupService(config, platform.maps)
     platform.exploration_control = ExplorationControl()
     platform.exploration_checkpoints = ExplorationCheckpoints(platform.maps.root)
     from providers import StreamingSensorSampleProvider, StreamingLocalizationProvider, StreamingPointCloudProvider

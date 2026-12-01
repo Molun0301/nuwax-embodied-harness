@@ -66,35 +66,28 @@ class InstancesMixin:
             lifecycle_state = max(
                 (inst.lifecycle_state, aged_state), key=lifecycle_order.__getitem__,
             ).value
-            navigable = (
-                self._coerce_optional_bool(metadata.get("navigable")) is True
-                and not is_fallback
-                and lifecycle_state == InstanceLifecycleState.ACTIVE.value
-                and self._is_long_term_static_instance(inst)
-            )
-            non_navigable_reason = str(metadata.get("non_navigable_reason") or "")
-            if not navigable and not non_navigable_reason:
-                if not valid_position:
-                    non_navigable_reason = "invalid_object_position"
-                elif not map_matches_library:
-                    non_navigable_reason = "map_binding_mismatch"
-                elif observation_only:
-                    non_navigable_reason = "observation_only"
-                elif is_fallback:
-                    non_navigable_reason = "object_position_unverified"
-                elif lifecycle_state != InstanceLifecycleState.ACTIVE.value:
-                    non_navigable_reason = "instance_not_active"
-                elif not self._is_long_term_static_instance(inst):
-                    non_navigable_reason = "not_long_term_static_target"
-                else:
-                    non_navigable_reason = "navigation_unverified"
+            extent = object_extent_payload(inst) if valid_position else None
+            approach_pose = None
+            if valid_position and map_matches_library:
+                # 只用这件物品的巡检位姿或观察位姿。
+                inspection = self._resolve_inspection_pose(
+                    anchor_id=None, override_poses=inst.inspection_poses, object_record=inst,
+                )
+                if inspection is not None:
+                    point = inspection.position
+                    center = extent["center"] if extent is not None else {"x": pos.x, "y": pos.y}
+                    approach_pose = {
+                        "frame_id": inspection.frame_id,
+                        "x": point.x, "y": point.y, "z": point.z,
+                        "yaw_rad": math.atan2(center["y"] - point.y, center["x"] - point.x),
+                    }
             result.append(
                 {
                     "instance_id": inst.instance_id,
                     "label": inst.label,
                     "display_name": inst.display_name or inst.label,
                     "pose": {"x": pos.x, "y": pos.y, "z": pos.z} if valid_position else None,
-                    "object_extent": object_extent_payload(inst) if valid_position else None,
+                    "object_extent": extent,
                     "frame_id": frame_id,
                     "confidence": inst.confidence if math.isfinite(inst.confidence) else None,
                     "instance_type": inst.instance_type,
@@ -103,8 +96,7 @@ class InstancesMixin:
                     "map_name": inst.map_name,
                     "library_name": target_library,
                     "observation_only": observation_only,
-                    "navigable": navigable,
-                    "non_navigable_reason": non_navigable_reason if not navigable else "",
+                    "approach_pose": approach_pose,
                     "projection_method": projection_method,
                     "projection_confidence": projection_confidence,
                     "support_point_count": self._coerce_optional_int(metadata.get("support_point_count")) or 0,

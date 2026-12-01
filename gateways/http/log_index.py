@@ -9,10 +9,10 @@ from pathlib import Path
 import sqlite3
 import stat
 import time
-from datetime import datetime, timezone
 
-_INDEX_VERSION = 2
+_INDEX_VERSION = 3
 _ANCHOR_CACHE_FILES = 256
+_ANCHOR_BYTES = 256
 _RAW_READER_FILES = 8
 _INDEX_MAX_BYTES = 2 * 1024 * 1024 * 1024
 _LOGGER = logging.getLogger("nuwax.log_index")
@@ -138,8 +138,8 @@ class _RawCandidateReader:
         self.index.stats["raw_candidate_bytes"] += len(raw)
         current = os.fstat(handle.fileno())
         identity = f"{current.st_dev:020}:{current.st_ino:020}:{offset:020}"
-        fallback = datetime.fromtimestamp(current.st_mtime, timezone.utc).isoformat()
-        entry = protocol._parse_entry(raw.decode("utf-8", errors="replace"), identity=identity, fallback_time=fallback)
+        # 时间缺失时沿用核对过文件版本的派生时间。
+        entry = protocol._parse_entry(raw.decode("utf-8", errors="replace"), identity=identity, fallback_time=row[11])
         if entry is None or protocol._entry_key(entry) != tuple(row[11:13]):
             raise protocol._LogSnapshotChanged("候选偏移的记录身份或排序值已改变")
         return entry
@@ -205,23 +205,21 @@ class PersistentLogIndex:
             db.execute("""CREATE TABLE IF NOT EXISTS files(
                 scope_id INTEGER NOT NULL REFERENCES scopes(scope_id), file_key TEXT NOT NULL,
                 path TEXT NOT NULL, size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL,
-                ctime_ns INTEGER NOT NULL, tail_start INTEGER NOT NULL, dynamic_time INTEGER NOT NULL,
-                file_rank INTEGER NOT NULL, PRIMARY KEY(scope_id,file_key))""")
+                ctime_ns INTEGER NOT NULL, tail_start INTEGER NOT NULL,
+                PRIMARY KEY(scope_id,file_key))""")
             db.execute("""CREATE TABLE IF NOT EXISTS entries(
                 rowid INTEGER PRIMARY KEY, scope_id INTEGER NOT NULL, file_key TEXT NOT NULL,
                 byte_offset INTEGER NOT NULL, time_key TEXT NOT NULL, identity TEXT NOT NULL,
-                level TEXT NOT NULL, source TEXT NOT NULL, source_key TEXT NOT NULL,
+                level TEXT NOT NULL, source_key TEXT NOT NULL,
                 component TEXT NOT NULL, request_key TEXT NOT NULL, task_key TEXT NOT NULL,
                 request_raw_check INTEGER NOT NULL, task_raw_check INTEGER NOT NULL,
                 encoded TEXT NOT NULL, search_text TEXT NOT NULL,
                 FOREIGN KEY(scope_id,file_key) REFERENCES files(scope_id,file_key) ON DELETE CASCADE,
                 UNIQUE(scope_id,file_key,byte_offset))""")
-            for name, columns in (("order", "scope_id,time_key DESC,identity DESC"),
-                                  ("request", "scope_id,request_key,time_key DESC,identity DESC"),
-                                  ("task", "scope_id,task_key,time_key DESC,identity DESC"),
-                                  ("level", "scope_id,level,time_key DESC,identity DESC"),
-                                  ("source", "scope_id,source,time_key,identity")):
-                db.execute(f"CREATE INDEX IF NOT EXISTS entry_{name} ON entries({columns})")
+            for name, prefix in (("order", "scope_id"), ("request", "scope_id,request_key"),
+                                 ("task", "scope_id,task_key"), ("level", "scope_id,level")):
+                db.execute(f"CREATE INDEX IF NOT EXISTS entry_{name} ON entries("
+                           f"{prefix},time_key DESC,file_key DESC,byte_offset DESC)")
             exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='entry_text'").fetchone()
             self.trigram = bool(exists)
             if not exists:
@@ -248,14 +246,14 @@ class PersistentLogIndex:
                 db.execute("ROLLBACK")
             raise
 
-    def _refresh_file(self, handle, current, path, file_key, rank, budget):
+    def _refresh_file(self, handle, current, path, file_key, budget):
         from . import logs as protocol
         db = self.connection
-        old = db.execute("SELECT path,size,mtime_ns,ctime_ns,tail_start,dynamic_time "
+        old = db.execute("SELECT path,size,mtime_ns,ctime_ns,tail_start "
                          "FROM files WHERE scope_id=? AND file_key=?", (self.scope_id, file_key)).fetchone()
         size, mtime, ctime = current.st_size, current.st_mtime_ns, current.st_ctime_ns
         if old and (old[1], old[2], old[3]) == (size, mtime, ctime):
-            db.execute("UPDATE files SET path=?,file_rank=? WHERE scope_id=? AND file_key=?", (path, rank, self.scope_id, file_key))
+            db.execute("UPDATE files SET path=? WHERE scope_id=? AND file_key=?", (path, self.scope_id, file_key))
             if self._cached_anchors(file_key, (size, mtime, ctime)) is None:
                 anchors = self._anchors(handle, size)
                 finished = os.fstat(handle.fileno())
@@ -266,38 +264,28 @@ class PersistentLogIndex:
             self.stats["reused_files"] += 1
             return
         previous_anchors = self._cached_anchors(file_key, tuple(old[1:4])) if old else None
-        append = bool(old and previous_anchors is not None and size > old[1] and not old[5])
+        append = bool(old and previous_anchors is not None and size > old[1])
         rename = bool(old and previous_anchors is not None and old[0] != path and (size, mtime) == (old[1], old[2]))
         if (append or rename) and self._anchors(handle, old[1]) != previous_anchors:
             append = rename = False
         if rename:
-            db.execute("UPDATE files SET path=?,ctime_ns=?,file_rank=? WHERE scope_id=? AND file_key=?",
-                       (path, ctime, rank, self.scope_id, file_key))
+            db.execute("UPDATE files SET path=?,ctime_ns=? WHERE scope_id=? AND file_key=?",
+                       (path, ctime, self.scope_id, file_key))
             self._remember_anchors(file_key, (size, mtime, ctime), previous_anchors)
             self.stats["reused_files"] += 1
             return
         start = old[4] if append else 0
         anchors = self._anchors(handle, size)
-        db.execute("INSERT OR IGNORE INTO files VALUES(?,?,?,?,?,?,?,?,?)",
-                   (self.scope_id, file_key, path, size, mtime, ctime, 0, 0, rank))
+        db.execute("INSERT OR IGNORE INTO files VALUES(?,?,?,?,?,?,?)",
+                   (self.scope_id, file_key, path, size, mtime, ctime, 0))
         # 仅撤销缓存表中该文件的可变末尾；从不修改实际日志文件。
         db.execute("DELETE FROM entries WHERE scope_id=? AND file_key=? AND byte_offset>=?", (self.scope_id, file_key, start))
-        continuation = []
-        tail_start, complete_seen, dynamic_time = 0, False, False
-        fallback = datetime.fromtimestamp(current.st_mtime, timezone.utc).isoformat()
+        tail_start, complete_seen = 0, False
         rows, row_bytes = [], 0
-        for offset, raw, complete in protocol._reverse_open_lines(handle, start, size):
-            identity = f"{current.st_dev:020}:{current.st_ino:020}:{offset:020}"
-            entry = protocol._parse_entry(raw, identity=identity, fallback_time=fallback)
-            if entry is None:
-                continuation.append(raw)
-                continue
-            if continuation:
-                entry["exception"] = "\n".join(reversed(continuation))
-                continuation.clear()
-            if not complete_seen and complete:
+        for offset, entry, complete_timestamp in protocol._file_entries(handle, current, start):
+            # 追加时从最近的完整时间记录重读；没有锚点时从文件开头重算。
+            if not complete_seen and complete_timestamp:
                 tail_start, complete_seen = offset, True
-            dynamic_time = dynamic_time or entry["timestamp"] == fallback
             key = protocol._entry_key(entry)
             redacted = protocol._redact_entry(entry)
             if (protocol._entry_key(redacted) != key or redacted["level"] != entry["level"]
@@ -309,7 +297,7 @@ class PersistentLogIndex:
             request_key, task_key = _equality_key(redacted["request_id"]), _equality_key(redacted["task_id"])
             request_changed = redacted["request_id"] is not entry["request_id"] and request_key != _equality_key(entry["request_id"])
             task_changed = redacted["task_id"] is not entry["task_id"] and task_key != _equality_key(entry["task_id"])
-            rows.append((self.scope_id, file_key, offset, *key, entry["level"], str(entry["source"]),
+            rows.append((self.scope_id, file_key, offset, *key, entry["level"],
                          _equality_key(redacted["source"]), str(entry["component"]).casefold(),
                          request_key, task_key, int(request_changed), int(task_changed), encoded, search_text))
             row_bytes += len(encoded.encode("utf-8")) + len(search_text.encode("utf-8"))
@@ -324,17 +312,19 @@ class PersistentLogIndex:
                 (finished.st_size == size and (finished.st_mtime_ns, finished.st_ctime_ns) != (mtime, ctime)) or
                 self._anchors(handle, size) != anchors):
             raise protocol._LogSnapshotChanged("日志文件在持久索引读取期间改变")
-        db.execute("UPDATE files SET path=?,size=?,mtime_ns=?,ctime_ns=?,tail_start=?,dynamic_time=?,"
-                   "file_rank=? WHERE scope_id=? AND file_key=?",
-                   (path, size, mtime, ctime, tail_start, int(dynamic_time), rank, self.scope_id, file_key))
+        db.execute("UPDATE files SET path=?,size=?,mtime_ns=?,ctime_ns=?,tail_start=? WHERE scope_id=? AND file_key=?",
+                   (path, size, mtime, ctime, tail_start, self.scope_id, file_key))
         self._remember_anchors(file_key, (size, mtime, ctime), anchors)
         self.stats["read_bytes"] += size - start
 
     @staticmethod
     def _anchors(handle, size):
-        from . import logs as protocol
         # 原始边界仅在拥有方私有RAM中保留，绝不写入派生数据库。
-        return protocol._file_anchors(handle, size)
+        length = min(size, _ANCHOR_BYTES)
+        handle.seek(0)
+        prefix = handle.read(length)
+        handle.seek(size - length)
+        return prefix, handle.read(length)
 
     def _cached_anchors(self, file_key, version):
         value = self._anchor_cache.get(file_key)
@@ -351,9 +341,9 @@ class PersistentLogIndex:
 
     def _insert(self, rows):
         self.connection.executemany(
-            "INSERT INTO entries(scope_id,file_key,byte_offset,time_key,identity,level,source,source_key,"
+            "INSERT INTO entries(scope_id,file_key,byte_offset,time_key,identity,level,source_key,"
             "component,request_key,task_key,request_raw_check,task_raw_check,encoded,search_text) "
-            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+            "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
 
     def _refresh(self, budget):
         from . import logs as protocol
@@ -371,9 +361,8 @@ class PersistentLogIndex:
                     key = f"{current.st_dev}:{current.st_ino}"
                     if key in seen:
                         continue
-                    rank = len(seen)
                     seen.add(key)
-                    self._refresh_file(handle, current, str(path), key, rank, budget)
+                    self._refresh_file(handle, current, str(path), key, budget)
                 budget.yield_if_due()
         previous_key = ""
         while True:
@@ -387,34 +376,6 @@ class PersistentLogIndex:
                     self._anchor_cache.pop(key, None)
             previous_key = page[-1][0]
 
-    def _sources_before(self, matcher, budget):
-        db = self.connection
-        rows = db.execute("SELECT source,time_key,identity FROM entries WHERE scope_id=?"
-                          " ORDER BY source,time_key,identity LIMIT 32", (self.scope_id,)).fetchall()
-        sources = []
-        while rows:
-            # 短样本已跨来源时逐来源查询反而更贵；余下来源保留DISTINCT。
-            # 后续也检查相邻记录，避免首个大来源掩盖大量单记录来源。
-            if rows[0][0] != rows[-1][0]:
-                conditions, parameters = ["scope_id=?", "source>=?"], [self.scope_id, rows[0][0]]
-                if matcher.cursor:
-                    conditions.append("(time_key,identity)<(?,?)")
-                    parameters.extend(matcher.cursor)
-                if matcher.timestamp_before:
-                    conditions.append("time_key<?")
-                    parameters.append(matcher.timestamp_before)
-                sources.extend(row[0] for row in db.execute("SELECT DISTINCT source FROM entries WHERE " +
-                                                           " AND ".join(conditions), parameters))
-                return sources
-            # entry_source中每个来源的最早记录即可判断游标前是否存在该来源。
-            row = rows[0]
-            if matcher.before_key(row[1:]):
-                sources.append(row[0])
-            rows = db.execute("SELECT source,time_key,identity FROM entries WHERE scope_id=? AND source>?"
-                              " ORDER BY source,time_key,identity LIMIT 2", (self.scope_id, row[0])).fetchall()
-            budget.yield_if_due()
-        return sources
-
     def query(self, log_file, *, log_dir="", limit=200, before="", level="", source="",
               component="", query="", request_id="", task_id=""):
         from . import logs as protocol
@@ -422,7 +383,7 @@ class PersistentLogIndex:
             raise ValueError("索引不属于当前日志目录")
         matcher = protocol._LogFilter(before, level, source, component, query, request_id, task_id)
         if not matcher.valid:
-            return protocol._page_result([], set(), limit, cursor_expired=True)
+            return protocol._page_result([], limit, cursor_expired=True)
         db = self.connection
         if db is None:
             raise RuntimeError("日志持久索引已经关闭")
@@ -435,13 +396,11 @@ class PersistentLogIndex:
             self._refresh(budget)
             conditions, parameters = ["e.scope_id=?"], [self.scope_id]
             if matcher.cursor:
-                conditions.append("(e.time_key,e.identity)<(?,?)")
+                conditions.append("(e.time_key,e.file_key,e.byte_offset)<(?,?,?)")
                 parameters.extend(matcher.cursor)
             if matcher.timestamp_before:
                 conditions.append("e.time_key<?")
                 parameters.append(matcher.timestamp_before)
-            # 原来源列表涵盖游标前的全部记录，不限于本次筛选命中。
-            sources = self._sources_before(matcher, budget)
             if matcher.levels:
                 conditions.append("e.level IN (" + ",".join("?" for _ in matcher.levels) + ")")
                 parameters.extend(sorted(matcher.levels))
@@ -479,7 +438,7 @@ class PersistentLogIndex:
             rows = db.execute("SELECT e.encoded,e.request_key,e.task_key,e.request_raw_check,e.task_raw_check,"
                               "e.byte_offset,f.path,f.file_key,f.size,f.mtime_ns,f.ctime_ns,e.time_key,e.identity "
                               "FROM entries e JOIN files f ON e.scope_id=f.scope_id AND e.file_key=f.file_key WHERE " + where +
-                              " ORDER BY e.time_key DESC,e.identity DESC,f.file_rank,e.byte_offset DESC" + limit_sql, row_parameters)
+                              " ORDER BY e.time_key DESC,e.file_key DESC,e.byte_offset DESC" + limit_sql, row_parameters)
             entries = []
             with _RawCandidateReader(self) as raw_reader:
                 for row in rows:
@@ -491,12 +450,12 @@ class PersistentLogIndex:
                         if any(_equality_key(raw_entry[name]) != expected for name, _value, expected, _key, _flag in active):
                             budget.yield_if_due()
                             continue
-                    entries.append(json.loads(row[0]))
+                    entries.append(((row[11], row[7], row[5]), json.loads(row[0])))
                     if len(entries) >= max(0, limit) + 1:
                         break
                     budget.yield_if_due()
             db.execute("COMMIT")
-            return protocol._page_result(entries, sources, limit, already_redacted=True)
+            return protocol._page_result(entries, limit, already_redacted=True)
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")

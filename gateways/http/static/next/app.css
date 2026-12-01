@@ -61,6 +61,7 @@
 .c-monitor { display: grid; grid-template-columns: minmax(0, 1fr) var(--side-w, 388px); height: 100%; }
 .c-monitor.is-collapsed { grid-template-columns: minmax(0, 1fr) 0px; }
 .c-stage { position: relative; overflow: hidden; background: var(--stage-bg); min-width: 0; }
+.c-stage[data-view="3d"] { background: var(--stage-cloud-bg); }
 .c-stage[data-tone="dark"] { background: var(--stage-video); }
 .c-maplayer { position: absolute; inset: 0; }
 .c-map2d, .c-map3d, .c-graph { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
@@ -97,7 +98,7 @@
 .c-pip-media .c-maplayer { background: var(--stage-bg); }
 .c-stage-video { position: absolute; inset: 0; z-index: 1; }
 .c-pip-media svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-.c-pip-foot { position: absolute; left: 8px; bottom: 8px; display: flex; gap: 6px; }
+.c-pip-foot { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; flex-wrap: wrap; gap: 6px; }
 .c-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; padding: 0 8px; border-radius: 6px; background: rgba(8,16,20,.62); color: #E6EEF0; font-size: 11px; font-weight: 500; backdrop-filter: blur(6px); }
 .c-pip.is-empty .c-pip-media { aspect-ratio: auto; height: 64px; display: grid; place-items: center; color: var(--glass-muted); font-size: var(--fs-12); }
 .c-pip-collapsed { display: inline-flex; }
@@ -120,11 +121,21 @@
 .c-status-more { height: 30px; padding: 0 8px; gap: 4px; justify-content: center; }
 .c-status-detail { padding: 10px 12px; font-size: var(--fs-12); display: grid; grid-template-columns: auto auto; gap: 4px 18px; }
 .c-status-detail .c-k { color: var(--glass-muted); }
+/* 完整点云加载进度与失败原因 */
+.c-dense { display: grid; gap: 4px; min-width: 240px; max-width: 420px; padding: 8px 12px; font-size: var(--fs-12); }
+.c-dense[data-tone="bad"] { color: var(--bad); }
+.c-dense[data-tone="bad"] b { color: var(--glass-ink); }
+.c-dense-bar { height: 4px; border-radius: 2px; background: var(--glass-line); overflow: hidden; }
+.c-dense-bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width var(--motion-fast) var(--ease-out); }
 
 /* 相机控件 */
 .c-camera { display: grid; padding: 3px; gap: 2px; }
 .c-camera .n-float-btn { width: 34px; height: 34px; padding: 0; }
 .c-zoom { font-size: 11px; text-align: center; color: var(--glass-muted); padding: 2px 0; }
+.c-camera-mode { padding: 3px; }
+.c-camera-mode .n-seg { padding: 0; background: transparent; }
+.c-camera-mode .n-seg > button { height: 30px; padding: 0 10px; display: inline-flex; gap: 6px; align-items: center; }
+.c-camera-mode .n-seg > button:disabled { opacity: .45; cursor: not-allowed; }
 
 /* 舞台提示（选点、绘制） */
 .c-hint { display: flex; align-items: center; gap: 10px; padding: 8px 8px 8px 12px; font-size: var(--fs-13); }
@@ -406,7 +417,7 @@ button.c-chipid:hover { background: var(--accent-soft); color: var(--accent-ink)
 
 /* 关系图视图 */
 .c-graph { background: var(--stage-bg); cursor: grab; touch-action: none; }
-.c-gedge { stroke: var(--line-strong); stroke-width: 1.4; vector-effect: non-scaling-stroke; }
+.c-gedge { stroke: var(--stage-graph-edge); stroke-width: 1.6; vector-effect: non-scaling-stroke; }
 .c-gedge[data-route="true"] { stroke: #4f8ccc; stroke-width: 3; }
 .c-gnode { cursor: pointer; }
 .c-gnode-shape { fill: var(--surface); stroke: var(--muted); stroke-width: 1.6; vector-effect: non-scaling-stroke; }
@@ -473,7 +484,6 @@ button.c-chipid:hover { background: var(--accent-soft); color: var(--accent-ink)
 .c-panel-seg { margin-bottom: 16px; }
 .c-nav-running:not(:empty) { margin-top: 18px; }
 .c-range { width: 100%; accent-color: var(--accent); margin: 6px 0 2px; }
-.c-range-ends { display: flex; justify-content: space-between; font-size: var(--fs-11); color: var(--faint); }
 .c-row-icon { display: flex; color: var(--faint); flex: none; }
 .c-row-icon[data-quality="located"] { color: #D98A0B; }
 .n-row-title.c-unnamed { color: var(--muted); font-weight: 400; }
@@ -493,9 +503,6 @@ button.c-chipid:hover { background: var(--accent-soft); color: var(--accent-ink)
 .c-zones-overlay { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 2; pointer-events: none; overflow: visible; }
 .c-zone-swatch { background: color-mix(in srgb, var(--bad) 24%, transparent); box-shadow: inset 0 0 0 1.5px var(--bad); }
 .c-zone-swatch[data-mode="outside"] { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--bad) 30%, transparent) 0 2px, transparent 2px 4px); }
-.c-cleanup-canvas { display: block; width: 100%; height: 240px; border-radius: 8px; margin-top: 8px; cursor: grab; touch-action: none; }
-.c-cleanup-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: var(--fs-12); margin-top: 4px; }
-.c-cleanup-details { max-height: 180px; overflow: auto; white-space: pre-wrap; margin-top: 8px; font-size: 11px; }
 .c-card-title--sm { font-size: var(--fs-14); }
 .c-gnode[data-dimmed="true"] { opacity: .22; }
 .c-graph-search { width: 132px; height: 28px; margin-left: 8px; font-size: var(--fs-12); }

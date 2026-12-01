@@ -21,13 +21,15 @@ use std::{
 };
 #[path = "dynamic_cloud.rs"]
 mod dynamic_cloud;
+#[path = "dynamic_cluster.rs"]
+mod dynamic_cluster;
 #[path = "fine_cloud.rs"]
 mod fine_cloud;
 #[path = "paged_voxel_snapshot.rs"]
 mod paged_voxel_snapshot;
 use fine_cloud::FineCloud;
 pub(crate) use fine_cloud::{
-    configure_fine_cloud_cache, configured_writer_cache, parse_fine_cloud_cache,
+    configure_fine_cloud_cache, parse_fine_cloud_cache,
 };
 use paged_voxel_snapshot::{PagedVoxelSnapshot, CHUNK_POINTS};
 
@@ -438,20 +440,25 @@ impl CloudMap {
         let stamp = frame.odom_pose.timestamp_ns;
         let body_z = (map_from_odom * odom).translation.z;
         let updates = &mut self.structure_updates;
-        let (ground_indices, admitted_indices) = self.fine.accumulate_building(
+        let mut static_indices = indices;
+        let (ground_indices, admitted_indices, dynamic) = self.fine.accumulate_building(
             self.session_id,
             &frame.sensor_id,
             sequence,
             points,
             origin,
             stamp,
-            dynamic.clone(),
-            |ground| updates.select_building(points, &indices, ground, body_z, stamp),
+            dynamic,
+            &self.dense,
+            |ground, dynamic| {
+                static_indices.retain(|&index| !dynamic.is_dynamic(points[index as usize].coords.into()));
+                updates.select_building(points, &static_indices, ground, body_z, stamp)
+            },
         )?;
         self.dense.remove_cleared(&dynamic)?;
         let retained: Vec<_> = points
             .iter()
-            .filter(|point| !self.fine.is_dynamic(point))
+            .filter(|point| !dynamic.is_dynamic(point.coords.into()))
             .copied()
             .collect();
         self.dense.append(&retained)?;
@@ -465,8 +472,8 @@ impl CloudMap {
             .push((stamp, isometry_matrix(&(map_from_odom * odom))));
         self.record(sequence, frame, map_from_odom)?;
         Ok(BuildingObservation {
+            static_indices,
             dynamic,
-            static_indices: indices,
             ground_indices,
             admitted,
         })
@@ -475,6 +482,7 @@ impl CloudMap {
     fn remove_cleared_display(&mut self, points: &[Point3<f64>], dynamic: &MappedFrame) -> Result<(), String> {
         let hits: ahash::AHashSet<_> = points
             .iter()
+            .filter(|p| !dynamic.is_dynamic(p.coords.into()))
             .filter_map(|p| voxel_key([p.x, p.y, p.z], self.voxel_size))
             .collect();
         let removed: Vec<_> = dynamic

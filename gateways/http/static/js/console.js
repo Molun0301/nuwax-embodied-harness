@@ -2486,7 +2486,7 @@
       }
       function isFallbackInstance(inst) {
         return inst.is_fallback === true || semanticObservationOnly(inst)
-          || (!inst.projection_method && inst.navigable !== true);
+          || (!inst.projection_method && !inst.approach_pose);
       }
       function isUnknownFrame(inst) {
         const fid = String(inst.frame_id || "").trim();
@@ -2921,45 +2921,23 @@
           else els.semanticMemorySearch?.focus();
         }
       }
+      /* 去物品列表给出的 approach_pose（看到它时机器人所在、面朝它的位置）。 */
       async function navigateToInstance(inst, button, status) {
-        if (state.semanticError || !semanticScopeMatches(inst) || inst.navigable !== true || semanticQuality(inst).key !== "located") {
-          status.textContent = "当前记录缺少有效导航证据，请刷新或重新观察。";
-          return;
-        }
-        const requestedMap = activeMapName();
-        const requestedLibrary = state.semanticMeta.library_name;
+        const pose = inst.approach_pose;
         button.disabled = true;
-        status.textContent = "正在查找此物品的可用导航候选…";
-        const controller = new AbortController();
-        const timeout = window.setTimeout(() => controller.abort(), 10000);
         try {
-          const response = await fetch("/api/capabilities/resolve_navigation_candidates/invoke", {
+          const response = await fetch("/api/capabilities/navigate_to_pose/invoke", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ arguments: { query: inst.label || semanticInstanceName(inst), map_name: requestedMap, limit: 20 } }),
-            signal: controller.signal,
+            body: JSON.stringify({ arguments: { frame_id: pose.frame_id, x: pose.x, y: pose.y, z: pose.z, yaw_rad: pose.yaw_rad } }),
           });
           const body = await response.json();
-          if (!response.ok || body.ok === false) throw new Error(body.error?.message || body.detail || "导航候选查询失败");
-          const candidates = (body.result || body).navigation_candidates;
-          const candidate = Array.isArray(candidates) && candidates.find((item) =>
-            item.record_id === inst.instance_id && item.map_name === requestedMap
-            && item.metadata?.allowed_for_navigation === true && item.metadata?.resolution_decision === "navigate");
-          if (!candidate) throw new Error("此物品当前没有可用导航候选，请补充观察或在地图中选择可达位置。");
-          const pose = candidate.inspection_pose;
-          const point = pose?.position;
-          if (!semanticFinitePose(point) || pose.frame_id !== navigationFrameId()) throw new Error("候选位置或坐标系无效。");
-          if (requestedMap !== activeMapName() || requestedLibrary !== state.semanticMeta.library_name || state.semanticError) throw new Error("地图或记忆库已变化，请刷新后重试。");
-          const robotPoint = pointFromPose(state.pose);
-          const yaw = planarYawFromPose(pose) ?? (robotPoint ? Math.atan2(point.y - robotPoint.y, point.x - robotPoint.x) : 0);
-          state.highlightTarget = { record_id: inst.instance_id, target_pose: point, target_name: semanticInstanceName(inst) };
+          if (!response.ok) throw new Error(body.error?.message || "导航失败");
+          state.highlightTarget = { record_id: inst.instance_id, target_pose: { x: pose.x, y: pose.y, z: pose.z }, target_name: semanticInstanceName(inst) };
           closeSemanticOverlay();
-          // 候选决定平面观察位置；机体高度仍由统一导航入口核对，不能使用物品中心高度。
-          await dispatchNavGoal(point, yaw);
         } catch (error) {
-          status.textContent = error.name === "AbortError" ? "导航候选查询超时，请重试。" : String(error.message || error);
+          status.textContent = String(error.message || error);
         } finally {
-          window.clearTimeout(timeout);
           button.disabled = false;
         }
       }
@@ -3061,13 +3039,13 @@
         navigate.dataset.semanticAction = "navigate";
         navigate.className = "btn primary";
         navigate.textContent = "导航到可用观察点";
-        navigate.disabled = locate.disabled || inst.navigable !== true;
+        navigate.disabled = !semanticScopeMatches(inst) || !inst.approach_pose;
         const status = document.createElement("p");
         status.className = "semantic-memory-status";
         status.setAttribute("role", "status");
-        status.textContent = state.semanticError ? "当前为上次缓存，请刷新后再操作。"
-          : !semanticScopeMatches(inst) ? "此记录与当前地图不匹配。"
-          : inst.navigable !== true ? "此记录尚不满足导航条件，需要补充空间观察。" : "导航受理与到点后的物品复核分别确认。";
+        status.textContent = !semanticScopeMatches(inst) ? "此记录与当前地图不匹配。"
+          : !inst.approach_pose ? "还算不出能走过去的位置：记忆里缺少看到它时机器人所在的位置。"
+          : state.semanticError ? "当前为上次缓存，请刷新后再操作。" : "导航到看到它时所在的位置，并面朝它。";
         navigate.addEventListener("click", () => navigateToInstance(inst, navigate, status));
         actions.append(locate, navigate);
         dialog.append(note, fields, actions, status);

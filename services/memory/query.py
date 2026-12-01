@@ -12,7 +12,6 @@ from contracts.geometry import Pose
 from contracts.memory import MemoryPayloadFilter, MemoryQueryMatch, MemoryQueryResult, MemoryRecordKind, SemanticMemoryEntry, TaggedLocation
 from contracts.spatial_memory import InstanceLifecycleState, NavigationCandidate, ObservationEvent, SceneSpace, SemanticInstance, SceneSpaceReviewStatus
 from core.errors import GatewayError
-from services.memory.semantic_map.scene_mapping_state import MANAGED_KEY
 from services.memory.store import EmbeddingVector
 IMAGE_VECTOR_NAME = 'image'
 
@@ -39,8 +38,6 @@ class _ScoredCandidate:
 class QueryMixin:
 
     def _scene_space_navigation_pose(self, scene_space: SceneSpace) -> Optional[Pose]:
-        if scene_space.metadata.get(MANAGED_KEY) and (not scene_space.metadata.get('navigable', False)):
-            return None
         if scene_space.inspection_poses:
             return scene_space.inspection_poses[0]
         if scene_space.entry_poses:

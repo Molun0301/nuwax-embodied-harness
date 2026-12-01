@@ -1,6 +1,7 @@
 /* 地图核心：从原控制台 console.js 迁出地图、位姿、导航与探索叠加、二维相机与绘制、三维入口，算法与判定不变。
-   - 二维：地图帧（含二进制帧）、心跳、显示判定（会话结束、等待栅格）、跟随视角（以机器人为中心、车头朝上）与
-     自由视角（左键旋转、中键或右键平移、滚轮缩放、复位适配全图）、轨迹、全局与局部路线、目标、选点、前沿、机器人；
+   - 二维：地图帧（含二进制帧）、心跳、显示判定（会话结束、等待栅格）、跟随机器人视角（像游戏小地图：机器人箭头固定在
+     画面中心朝上，地图随机器人转动和平移）与自由视角（左键抓住地图绕画面中心旋转、右键或中键平移、滚轮在光标处缩放、
+     复位适配全图；跟随时拖动地图从当前画面无跳变切到自由视角）、轨迹、全局与局部路线、目标、选点、前沿、机器人；
    - 位姿与导航状态走独立连接（与地图帧分开排队，路线与机器人同样延迟；缺口时隐藏位姿、路线改按保留显示并重连）；只在定位可用时显示位姿与轨迹；
    - 三维：沿用 pointcloud3d.js，按原来的 stream:* 事件与明细喂数据，点云快照二进制分流，增量点云握手成功后撤下全量快照；
    - 面板模块（P3 迁入的 navigation.js、boundary_draw.js 等）用到的 window.__nuwaxMap* 钩子保留。
@@ -136,10 +137,10 @@ function poseForCanvas(pose) {
 export function createMapView({ ctx, canvas, container3d, metrics, visible, onChange, onPick }) {
   const { store, stream } = ctx;
   const state = {
-    mapGrid: null, mapZoom: 1, map2dCameraMode: 'follow', mapFreeView: { center: null, zoom: 1, fitSpan: null },
+    mapGrid: null, mapZoom: 1, map2dCameraMode: 'follow', mapFreeView: { center: null, yaw: NORTH_UP_YAW, fitSpan: null }, frozenView: null,
     viewMode: PLANAR_PIPELINE ? '2d' : '3d', pc3dCameraMode: 'free', pc3dZoomPercent: 100, pc3dSourcePoints: 0, pc3dDisplayedPoints: 0,
     pc3dPointCountKnown: false, pc3dReady: false, dense: null, pointStyle: 'height', robotModelText: '',
-    mapPanDrag: null, mapRotateDrag: null, regionPointerDown: null, mapStream: null, pose: null, latestPose: null, trajectory: [],
+    press: null, mapStream: null, pose: null, latestPose: null, trajectory: [],
     frontiers: [], goalPose: null, navigationPath: [], navigationLocalPath: [], navigationDisplay: null, highlightTarget: null,
     latestFrames: {}, mapStreamReady: false, appliedMapIdentity: null, mapDrawFrame: null, mapBaseCache: null, mapGridContentKey: '',
     lastMapEnvelope: null, lastLocalizationEnvelope: null, lastMapHeartbeatEnvelope: null, latestFrontierStream: null,
@@ -148,139 +149,93 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
   let regions = null, graph = null, items = null;
   const emit = () => onChange();
 
-  /* ---------- 相机 ---------- */
+  /* ---------- 相机 ----------
+     视图 = 画面中心对准的地图点（center）+ 画面正上方对应的地图方向（yaw）+ 比例；比例 = 基准比例 × 缩放，基准比例让整张地图
+     放得下。跟随机器人：中心是机器人、正上方是车头，机器人箭头固定在中心朝上，地图随机器人转动和平移；基准按当前地图范围算，
+     不随机器人移动和转向变化。自由视角：中心、方向由人操作；基准在切到自由、复位或换图时按当时的地图范围固定，建图时地图变大
+     不推动画面。两种视角共用一个缩放，从跟随切到自由画面不跳。 */
   const usesFreeMapView = () => state.map2dCameraMode === 'free';
-  const freeViewYaw = () => (Number.isFinite(Number(state.mapFreeView.yaw)) ? Number(state.mapFreeView.yaw) : NORTH_UP_YAW);
-  const mapViewZoom = () => (usesFreeMapView() ? (state.mapFreeView.zoom || 1) : state.mapZoom);
-  function defaultMapViewCenter() {
-    const posePoint = pointFromPose(state.pose);
-    if (posePoint) return { x: posePoint.x, y: posePoint.y };
+  function mapCenter() {
     const corners = mapCorners(state.mapGrid);
     if (!corners.length) return { x: 0, y: 0 };
-    return corners.reduce((acc, item) => ({ x: acc.x + item.x / corners.length, y: acc.y + item.y / corners.length }), { x: 0, y: 0 });
+    return corners.reduce((sum, point) => ({ x: sum.x + point.x / corners.length, y: sum.y + point.y / corners.length }), { x: 0, y: 0 });
   }
-  function getFreeMapViewCenter() {
-    const center = state.mapFreeView.center;
-    if (center && Number.isFinite(Number(center.x)) && Number.isFinite(Number(center.y))) return { x: Number(center.x), y: Number(center.y) };
-    return defaultMapViewCenter();
-  }
-  function resetFreeMapView() {
+  function mapSpan() {
     const corners = mapCorners(state.mapGrid);
-    const center = corners.length
-      ? corners.reduce((sum, point) => ({ x: sum.x + point.x / corners.length, y: sum.y + point.y / corners.length }), { x: 0, y: 0 })
-      : defaultMapViewCenter();
-    state.mapFreeView = { center, zoom: 1, fitSpan: null, yaw: NORTH_UP_YAW };
-    if (window.__nuwaxMapFreeze) window.__nuwaxMapFreezeCenter = { ...center };
-    if (state.mapGrid) basePixelsPerMeterFree();
+    if (!corners.length) return null;
+    const xs = corners.map(c => c.x), ys = corners.map(c => c.y);
+    return { x: Math.max(Math.max(...xs) - Math.min(...xs), 1) * 1.12, y: Math.max(Math.max(...ys) - Math.min(...ys), 1) * 1.12 };
   }
-  function cameraAnchor() {
-    // 禁行区绘制时冻结相机：中心由 boundary_draw.js 写入，地图视觉静止。
-    if (window.__nuwaxMapFreeze && window.__nuwaxMapFreezeCenter) {
-      const fc = window.__nuwaxMapFreezeCenter;
-      return { point: { x: Number(fc.x) || 0, y: Number(fc.y) || 0, z: 0 }, yaw: 0, locked: false, mapFixed: true };
-    }
-    if (usesFreeMapView()) {
-      const center = getFreeMapViewCenter(), yaw = freeViewYaw();
-      const northUp = Math.abs(yaw - NORTH_UP_YAW) < 1e-9;
-      return { point: { x: center.x, y: center.y, z: 0 }, yaw: northUp ? 0 : yaw, locked: false, mapFixed: northUp };
-    }
+  // 没有位姿时跟随视角以地图中心、正北朝上显示。
+  function followView() {
     const posePoint = pointFromPose(state.pose);
-    if (posePoint) return { point: posePoint, yaw: planarYawFromPose(state.pose) || 0, locked: true, mapFixed: false };
-    const fallback = defaultMapViewCenter();
-    // 无位姿时按正北朝上显示。
-    return { point: { x: fallback.x, y: fallback.y, z: 0 }, yaw: 0, locked: false, mapFixed: true };
+    return posePoint ? { center: { x: posePoint.x, y: posePoint.y }, yaw: planarYawFromPose(state.pose) || 0, span: mapSpan() }
+      : { center: mapCenter(), yaw: NORTH_UP_YAW, span: mapSpan() };
   }
-  function basePixelsPerMeterFree() {
-    const fitSpan = state.map2dCameraMode === 'free' && state.mapFreeView.fitSpan;
-    if (fitSpan) return Math.max(4, Math.min(canvas.width / fitSpan.x, canvas.height / fitSpan.y));
-    const corners = mapCorners(state.mapGrid);
-    if (!corners.length) return 60;
-    const xs = corners.map(c => Number(c.x)), ys = corners.map(c => Number(c.y));
-    const spanX = Math.max(Math.max(...xs) - Math.min(...xs), 1), spanY = Math.max(Math.max(...ys) - Math.min(...ys), 1);
-    // 自由视角只在首次入图、切图或明确复位时适配，地图增量不能推动用户镜头。
-    if (state.map2dCameraMode === 'free') state.mapFreeView.fitSpan = { x: spanX * 1.12, y: spanY * 1.12 };
-    return Math.max(4, Math.min(canvas.width / (spanX * 1.12), canvas.height / (spanY * 1.12)));
+  function liveView() {
+    if (!usesFreeMapView()) return followView();
+    const free = state.mapFreeView;
+    if (!free.center) free.center = mapCenter();
+    if (!free.fitSpan) free.fitSpan = mapSpan();
+    return { center: free.center, yaw: free.yaw, span: free.fitSpan };
   }
-  function basePixelsPerMeter(anchor) {
-    if (anchor && anchor.mapFixed) return basePixelsPerMeterFree();
-    const corners = mapCorners(state.mapGrid);
-    if (!corners.length) return 60;
-    let maxX = 1, maxY = 1;
-    const cos = Math.cos(anchor.yaw || 0), sin = Math.sin(anchor.yaw || 0);
-    for (const corner of corners) {
-      const dx = Number(corner.x) - anchor.point.x, dy = Number(corner.y) - anchor.point.y;
-      maxX = Math.max(maxX, Math.abs(sin * dx - cos * dy));
-      maxY = Math.max(maxY, Math.abs(cos * dx + sin * dy));
-    }
-    return Math.max(4, Math.min(canvas.width / (maxX * 2.16), canvas.height / (maxY * 2.16)));
+  // 绘制禁行区期间画面不动：冻结开始绘制那一刻的视图，缩放按钮照常缩放。
+  function camera() {
+    let view;
+    if (window.__nuwaxMapFreeze) view = state.frozenView || (state.frozenView = liveView());
+    else { state.frozenView = null; view = liveView(); }
+    const base = view.span ? Math.max(4, Math.min(canvas.width / view.span.x, canvas.height / view.span.y)) : 60;
+    return { center: view.center, yaw: view.yaw, scale: base * state.mapZoom };
   }
-  const cameraScale = anchor => basePixelsPerMeter(anchor) * mapViewZoom();
-  function worldToCanvasMatrix(anchor, scale) {
-    const centerX = canvas.width / 2, centerY = canvas.height / 2;
-    if (anchor && anchor.mapFixed) {
-      const ax = Number(anchor.point.x) || 0, ay = Number(anchor.point.y) || 0;
-      return { a: scale, b: 0, c: 0, d: -scale, e: centerX - scale * ax, f: centerY + scale * ay };
-    }
-    const sin = Math.sin(anchor.yaw || 0), cos = Math.cos(anchor.yaw || 0);
-    const a = scale * sin, b = -scale * cos, c = -scale * cos, d = -scale * sin;
-    return { a, b, c, d, e: centerX - a * anchor.point.x - c * anchor.point.y, f: centerY - b * anchor.point.x - d * anchor.point.y };
+  // 地图坐标 → 画布像素：视图中心在画布中心，地图方向 yaw 朝正上方；地图上的逆时针在画面上也是逆时针。
+  function worldToCanvasMatrix(cam) {
+    const s = cam.scale, sin = Math.sin(cam.yaw), cos = Math.cos(cam.yaw);
+    const a = s * sin, b = -s * cos, c = -s * cos, d = -s * sin;
+    return { a, b, c, d, e: canvas.width / 2 - a * cam.center.x - c * cam.center.y, f: canvas.height / 2 - b * cam.center.x - d * cam.center.y };
   }
-  function applyCameraTransform(context, anchor, scale) {
-    const m = worldToCanvasMatrix(anchor, scale);
+  function applyCameraTransform(context, cam) {
+    const m = worldToCanvasMatrix(cam);
     context.setTransform(m.a, m.b, m.c, m.d, m.e, m.f);
   }
-  function mapToCanvas(point, anchorOverride, scaleOverride) {
+  function mapToCanvas(point, cam = camera()) {
     if (!point) return null;
-    const anchor = anchorOverride || cameraAnchor();
-    const scale = scaleOverride || cameraScale(anchor);
-    const centerX = canvas.width / 2, centerY = canvas.height / 2;
-    const dx = Number(point.x) - Number(anchor.point.x), dy = Number(point.y) - Number(anchor.point.y);
-    if (anchor.mapFixed) return { x: centerX + dx * scale, y: centerY - dy * scale };
-    const yaw = anchor.yaw || 0;
-    return { x: centerX + (Math.sin(yaw) * dx - Math.cos(yaw) * dy) * scale, y: centerY - (Math.cos(yaw) * dx + Math.sin(yaw) * dy) * scale };
+    const m = worldToCanvasMatrix(cam), x = Number(point.x), y = Number(point.y);
+    return { x: m.a * x + m.c * y + m.e, y: m.b * x + m.d * y + m.f };
   }
-  function canvasToMap(px, py, anchorOverride) {
-    const anchor = anchorOverride || cameraAnchor();
-    const scale = cameraScale(anchor);
-    if (!Number.isFinite(scale) || scale <= 0) return { x: Number(anchor.point.x) || 0, y: Number(anchor.point.y) || 0 };
-    const centerX = canvas.width / 2, centerY = canvas.height / 2;
-    if (anchor.mapFixed) return { x: Number(anchor.point.x) + (px - centerX) / scale, y: Number(anchor.point.y) - (py - centerY) / scale };
-    const { a, b, c, d, e, f } = worldToCanvasMatrix(anchor, scale);
-    const det = a * d - b * c;
-    if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return { x: Number(anchor.point.x) || 0, y: Number(anchor.point.y) || 0 };
-    const sx = px - e, sy = py - f;
-    return { x: (d * sx - c * sy) / det, y: (-b * sx + a * sy) / det };
+  function canvasToMap(px, py, cam = camera()) {
+    const m = worldToCanvasMatrix(cam), det = m.a * m.d - m.b * m.c, sx = px - m.e, sy = py - m.f;
+    return { x: (m.d * sx - m.c * sy) / det, y: (-m.b * sx + m.a * sy) / det };
   }
+  const clampZoom = value => Math.min(8, Math.max(0.25, value));
+  // 自由视角滚轮在光标处缩放：光标下的地图点不动。
   function zoomFreeMapAt(pointer, factor) {
-    const anchor = cameraAnchor();
-    const scaleBefore = cameraScale(anchor);
-    if (!Number.isFinite(scaleBefore) || scaleBefore <= 0) return;
-    const world = canvasToMap(pointer.x, pointer.y, anchor);
-    state.mapFreeView.zoom = Math.min(8, Math.max(0.25, mapViewZoom() * factor));
-    const scaleAfter = cameraScale(cameraAnchor());
-    state.mapFreeView.center = { x: world.x - (pointer.x - canvas.width / 2) / scaleAfter, y: world.y + (pointer.y - canvas.height / 2) / scaleAfter };
-    if (state.map2dCameraMode === 'free' && window.__nuwaxMapFreeze) window.__nuwaxMapFreezeCenter = { ...state.mapFreeView.center };
+    const before = camera(), world = canvasToMap(pointer.x, pointer.y, before);
+    state.mapZoom = clampZoom(state.mapZoom * factor);
+    const after = canvasToMap(pointer.x, pointer.y, camera());
+    state.mapFreeView.center = { x: before.center.x + world.x - after.x, y: before.center.y + world.y - after.y };
+  }
+  function resetFreeMapView() {
+    state.mapFreeView = { center: mapCenter(), yaw: NORTH_UP_YAW, fitSpan: mapSpan() };
+    state.mapZoom = 1;
+  }
+  // 跟随切到自由：沿用当前画面的中心、方向与基准比例。
+  function enterFreeView() {
+    const view = followView();
+    state.mapFreeView = { center: { ...view.center }, yaw: view.yaw, fitSpan: view.span };
+    state.map2dCameraMode = 'free';
   }
   function canvasPointer(event) {
     const rect = canvas.getBoundingClientRect();
     return { x: (event.clientX - rect.left) * canvas.width / Math.max(rect.width, 1), y: (event.clientY - rect.top) * canvas.height / Math.max(rect.height, 1) };
   }
   function setMapZoom(nextZoom) {
-    const zoom = Math.min(8, Math.max(0.25, nextZoom));
-    if (usesFreeMapView()) state.mapFreeView.zoom = zoom; else state.mapZoom = zoom;
+    state.mapZoom = clampZoom(nextZoom);
     requestMapDraw(false);
   }
   function setMap2dCameraMode(mode) {
-    if (state.mapPanDrag || window.__nuwaxBoundaryActive) return;
-    state.map2dCameraMode = mode === 'free' ? 'free' : 'follow';
-    if (state.map2dCameraMode === 'free' && !state.mapFreeView.center) resetFreeMapView();
-    requestMapDraw(false);
-  }
-  function centerFreeMapOnRobot() {
-    const posePoint = pointFromPose(state.pose);
-    if (!posePoint) return;
-    state.mapFreeView.center = { x: posePoint.x, y: posePoint.y };
-    if (state.map2dCameraMode === 'free' && window.__nuwaxMapFreeze) window.__nuwaxMapFreezeCenter = { ...state.mapFreeView.center };
+    if (state.press?.drag || window.__nuwaxBoundaryActive) return;
+    if (mode === 'free') { if (!usesFreeMapView()) enterFreeView(); }
+    else state.map2dCameraMode = 'follow';
     requestMapDraw(false);
   }
   function syncCanvasSize() {
@@ -375,7 +330,7 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     state.appliedMapIdentity = null;
     state.mapGridContentKey = '';
     state.mapBaseCache = null;
-    state.mapFreeView = { center: null, zoom: 1, fitSpan: null };
+    state.mapFreeView = { center: null, yaw: NORTH_UP_YAW, fitSpan: null };
     if (!activeSpatialContextReason()) clearMapOverlayState();
     state.emptyMessage = message || '等待地图数据。';
     requestMapDraw(true);
@@ -916,13 +871,12 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.clearRect(0, 0, canvas.width, canvas.height);
     const grid = state.mapGrid;
-    const anchor = cameraAnchor();
-    const scale = cameraScale(anchor);
+    const cam = camera();
     if (!grid || !(Array.isArray(grid.data) || grid.data instanceof Int8Array) || !grid.width || !grid.height) { emit(); return; }
     const width = Number(grid.width), height = Number(grid.height);
     const offscreen = ensureMapBaseCanvas(context, grid);
     context.save();
-    applyCameraTransform(context, anchor, scale);
+    applyCameraTransform(context, cam);
     const origin = originPosition(grid), resolution = gridResolution(grid);
     context.translate(Number(origin.x || 0), Number(origin.y || 0));
     context.rotate(originYaw(grid));
@@ -931,21 +885,21 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     if (state.viewMode === 'semantic') context.globalAlpha = 0.2;
     context.drawImage(offscreen, 0, -height, width, height);
     context.restore();
-    const project = point => mapToCanvas(point, anchor, scale);
+    const project = point => mapToCanvas(point, cam);
     regions?.draw2d(context, project);
     graph?.draw2d(context, project);
-    drawTrajectory(context, anchor, scale);
-    drawNavigationPath(context, anchor, scale);
+    drawTrajectory(context, cam);
+    drawNavigationPath(context, cam);
     const goalPoint = pointFromPose(state.goalPose);
-    if (goalPoint) drawGoalMarker(context, anchor, scale, goalPoint, yawFromPose(state.goalPose));
+    if (goalPoint) drawGoalMarker(context, cam, goalPoint, yawFromPose(state.goalPose));
     // 导航面板正在选的点：有朝向画箭头，没有朝向画圆点。
     const pick = window.__nuwaxNavigationModule?.getState().pendingPose;
-    if (pick) drawGoalMarker(context, anchor, scale, pick, pick.yaw);
+    if (pick) drawGoalMarker(context, cam, pick, pick.yaw);
     // 地图卡“指定位置后重定位”指出的位置与朝向，画法同导航目标。
-    if (state.seedPose) drawGoalMarker(context, anchor, scale, state.seedPose, state.seedPose.yaw);
-    drawFrontiers(context, anchor, scale);
+    if (state.seedPose) drawGoalMarker(context, cam, state.seedPose, state.seedPose.yaw);
+    drawFrontiers(context, cam);
     items?.draw(context, project, canvas.width, canvas.height);
-    drawRobot(context, anchor);
+    drawRobot(context, cam);
     // 禁行区覆盖层每帧同步视口。
     if (typeof window.__nuwaxMapDrawTick === 'function') {
       try { window.__nuwaxMapDrawTick(); } catch (error) { console.error(error); }
@@ -958,11 +912,11 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     context.lineCap = 'round';
     context.lineJoin = 'round';
   }
-  function drawWorldPoints(context, anchor, scale, points, color, pixels) {
+  function drawWorldPoints(context, cam, points, color, pixels) {
     if (!points || points.length < 2) return;
     context.save();
-    applyCameraTransform(context, anchor, scale);
-    setWorldLineStyle(context, scale, color, pixels);
+    applyCameraTransform(context, cam);
+    setWorldLineStyle(context, cam.scale, color, pixels);
     context.beginPath();
     let started = false;
     for (const point of points) {
@@ -972,10 +926,11 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     if (started) context.stroke();
     context.restore();
   }
-  function drawFrontiers(context, anchor, scale) {
+  function drawFrontiers(context, cam) {
     if (!state.frontiers || !state.frontiers.length) return;
+    const scale = cam.scale;
     context.save();
-    applyCameraTransform(context, anchor, scale);
+    applyCameraTransform(context, cam);
     context.fillStyle = COLORS.frontier;
     context.strokeStyle = COLORS.frontierStroke;
     context.lineWidth = Math.max(1 / scale, 1.4 / scale);
@@ -989,16 +944,17 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     }
     context.restore();
   }
-  function drawTrajectory(context, anchor, scale) { drawWorldPoints(context, anchor, scale, (state.trajectory || []).map(pointFromPose).filter(Boolean), COLORS.trajectory, 2.5); }
-  function drawNavigationPath(context, anchor, scale) {
+  function drawTrajectory(context, cam) { drawWorldPoints(context, cam, (state.trajectory || []).map(pointFromPose).filter(Boolean), COLORS.trajectory, 2.5); }
+  function drawNavigationPath(context, cam) {
     const retained = state.navigationDisplay?.mode !== 'executing';
-    drawWorldPoints(context, anchor, scale, state.navigationPath, retained ? COLORS.retainedPath : COLORS.navPath, 2);
-    drawWorldPoints(context, anchor, scale, state.navigationLocalPath, COLORS.localPath, 2);
+    drawWorldPoints(context, cam, state.navigationPath, retained ? COLORS.retainedPath : COLORS.navPath, 2);
+    drawWorldPoints(context, cam, state.navigationLocalPath, COLORS.localPath, 2);
   }
-  function drawOrientedGoal(context, anchor, scale, point, yawRad, pixels) {
+  function drawOrientedGoal(context, cam, point, yawRad, pixels) {
     if (!point || !Number.isFinite(Number(point.x)) || !Number.isFinite(Number(point.y))) return;
+    const scale = cam.scale;
     context.save();
-    applyCameraTransform(context, anchor, scale);
+    applyCameraTransform(context, cam);
     context.translate(Number(point.x), Number(point.y));
     context.rotate(Number(yawRad) || 0);
     const shaft = Math.max(0.35, 14 / scale), head = Math.max(0.18, 7 / scale);
@@ -1012,10 +968,11 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     context.beginPath(); context.arc(0, 0, Math.max(0.08, 4 / scale), 0, Math.PI * 2); context.fill();
     context.restore();
   }
-  function drawGoalMarker(context, anchor, scale, point, yaw) {
-    if (Number.isFinite(yaw)) { drawOrientedGoal(context, anchor, scale, point, yaw, 2.4); return; }
+  function drawGoalMarker(context, cam, point, yaw) {
+    if (Number.isFinite(yaw)) { drawOrientedGoal(context, cam, point, yaw, 2.4); return; }
+    const scale = cam.scale;
     context.save();
-    applyCameraTransform(context, anchor, scale);
+    applyCameraTransform(context, cam);
     context.strokeStyle = COLORS.goalStroke;
     context.fillStyle = COLORS.goal;
     context.lineWidth = Math.max(1 / scale, 2 / scale);
@@ -1025,12 +982,13 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     context.stroke();
     context.restore();
   }
-  function drawRobot(context, anchor) {
+  function drawRobot(context, cam) {
     const posePoint = pointFromPose(state.pose);
     if (!posePoint) return;
-    // 三角形默认指向画布上方；按车头方向投到画布上的方向旋转，和路线、目标箭头用同一套视图变换（跟随、正北朝上、自由视角转过后都对）。
+    // 三角形默认指向画布上方；按车头方向投到画布上的方向旋转，和路线、目标箭头用同一套视图变换。
+    // 跟随视角下视图方向就是车头方向，车头投影正朝上，三角形固定在中心朝上。
     const yaw = planarYawFromPose(state.pose) || 0;
-    const center = mapToCanvas(posePoint, anchor), ahead = mapToCanvas({ x: posePoint.x + Math.cos(yaw), y: posePoint.y + Math.sin(yaw) }, anchor);
+    const center = mapToCanvas(posePoint, cam), ahead = mapToCanvas({ x: posePoint.x + Math.cos(yaw), y: posePoint.y + Math.sin(yaw) }, cam);
     context.save();
     context.setTransform(1, 0, 0, 1, 0, 0);
     context.translate(center.x, center.y);
@@ -1049,73 +1007,67 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
   document.addEventListener('visibilitychange', () => window.pointcloud3d?.setVisible(state.viewMode === '3d' && visible()));
   new ResizeObserver(() => requestMapDraw(false)).observe(canvas);
 
-  /* ---------- 二维交互 ---------- */
-  canvas.addEventListener('contextmenu', event => { if (state.map2dCameraMode === 'free') event.preventDefault(); });
+  /* ---------- 二维交互 ----------
+     左键拖动：抓住地图绕画面中心旋转，转角等于光标绕中心转过的角度；右键或中键拖动：平移，光标下的地图点跟着光标；
+     滚轮：自由视角在光标处缩放，跟随视角以机器人为中心缩放、保持跟随。按下后移动超过 4 像素才算拖动：跟随视角下这时
+     从当前画面（同一中心、方向、缩放）切到自由视角，从按下处起接着这次拖动；没拖动的左键单击点选物品或区域。 */
+  const DRAG_START_PIXELS = 4;
+  canvas.addEventListener('contextmenu', event => event.preventDefault());
   canvas.addEventListener('pointerdown', event => {
     // 禁行区绘制：事件交给覆盖层。导航选点期间单击拖动照常旋转平移，不做物品与区域点选；双击选点由导航模块处理。
-    if (window.__nuwaxBoundaryActive) return;
+    if (window.__nuwaxBoundaryActive || ![0, 1, 2].includes(event.button)) return;
     const picking = Boolean(window.__nuwaxNavigationActive);
-    state.regionPointerDown = event.button === 0 && !picking ? { x: event.clientX, y: event.clientY } : null;
-    if (event.button === 0 && !picking && items) {
-      const pointer = canvasPointer(event);
-      const anchor = cameraAnchor(), scale = cameraScale(anchor);
-      const hit = items.hitTest(canvas.getContext('2d'), pointer.x, pointer.y, point => mapToCanvas(point, anchor, scale), canvas.width, canvas.height);
-      if (hit) { state.regionPointerDown = null; event.preventDefault(); onPick(hit.type === 'cluster' ? { type: 'cluster', cluster: hit.cluster } : { type: 'item', instance: hit.instance }); return; }
-    }
-    if (state.map2dCameraMode !== 'free') return;
     const pointer = canvasPointer(event);
-    if (event.button === 0) {
-      // 与三维一致：左键拖拽旋转视角。
-      event.preventDefault();
-      state.mapRotateDrag = { pointerStart: pointer, yawStart: freeViewYaw() };
-      canvas.setPointerCapture(event.pointerId);
-      return;
+    if (event.button === 0 && !picking && items) {
+      const cam = camera();
+      const hit = items.hitTest(canvas.getContext('2d'), pointer.x, pointer.y, point => mapToCanvas(point, cam), canvas.width, canvas.height);
+      if (hit) { event.preventDefault(); onPick(hit.type === 'cluster' ? { type: 'cluster', cluster: hit.cluster } : { type: 'item', instance: hit.instance }); return; }
     }
-    if (event.button === 1 || event.button === 2) {
-      // 中键或右键拖拽平移。
-      event.preventDefault();
-      state.mapPanDrag = { pointerStart: pointer, centerStart: getFreeMapViewCenter() };
-      canvas.classList.add('is-dragging');
-      canvas.setPointerCapture(event.pointerId);
-    }
+    event.preventDefault();
+    state.press = { id: event.pointerId, button: event.button, start: pointer, client: { x: event.clientX, y: event.clientY }, pickRegion: event.button === 0 && !picking, drag: null };
+    canvas.setPointerCapture(event.pointerId);
   });
   canvas.addEventListener('pointermove', event => {
-    if (window.__nuwaxBoundaryActive) return;
-    if (state.mapRotateDrag) {
-      state.mapFreeView.yaw = state.mapRotateDrag.yawStart + (canvasPointer(event).x - state.mapRotateDrag.pointerStart.x) * 0.006;
-      requestMapDraw(false);
-      return;
+    const press = state.press;
+    if (!press || event.pointerId !== press.id || window.__nuwaxBoundaryActive) return;
+    if (!press.drag) {
+      if (Math.hypot(event.clientX - press.client.x, event.clientY - press.client.y) < DRAG_START_PIXELS) return;
+      if (!usesFreeMapView()) { enterFreeView(); emit(); }
+      const cam = camera();
+      press.drag = press.button === 0 ? { kind: 'rotate', yaw: cam.yaw } : { kind: 'pan', cam };
+      if (press.drag.kind === 'pan') canvas.classList.add('is-dragging');
     }
-    if (state.mapPanDrag) {
-      const pointer = canvasPointer(event);
-      const scale = cameraScale(cameraAnchor());
-      if (!Number.isFinite(scale) || scale <= 0) return;
-      state.mapFreeView.center = { x: state.mapPanDrag.centerStart.x - (pointer.x - state.mapPanDrag.pointerStart.x) / scale,
-        y: state.mapPanDrag.centerStart.y + (pointer.y - state.mapPanDrag.pointerStart.y) / scale };
-      requestMapDraw(false);
+    const pointer = canvasPointer(event);
+    if (press.drag.kind === 'rotate') {
+      const cx = canvas.width / 2, cy = canvas.height / 2;
+      state.mapFreeView.yaw = press.drag.yaw + Math.atan2(pointer.y - cy, pointer.x - cx) - Math.atan2(press.start.y - cy, press.start.x - cx);
+    } else {
+      const cam = press.drag.cam, from = canvasToMap(press.start.x, press.start.y, cam), to = canvasToMap(pointer.x, pointer.y, cam);
+      state.mapFreeView.center = { x: cam.center.x + from.x - to.x, y: cam.center.y + from.y - to.y };
     }
+    requestMapDraw(false);
   });
-  function finishDrag(event) {
-    state.mapRotateDrag = null;
-    if (state.mapPanDrag) { state.mapPanDrag = null; canvas.classList.remove('is-dragging'); }
-    if (event.pointerId !== undefined && canvas.hasPointerCapture?.(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+  function finishPress(event) {
+    const press = state.press;
+    if (!press || event.pointerId !== press.id) return null;
+    state.press = null;
+    canvas.classList.remove('is-dragging');
+    if (canvas.hasPointerCapture?.(event.pointerId)) canvas.releasePointerCapture(event.pointerId);
+    return press;
   }
   canvas.addEventListener('pointerup', event => {
-    if (window.__nuwaxBoundaryActive) return;
-    finishDrag(event);
-    const start = state.regionPointerDown;
-    state.regionPointerDown = null;
-    if (start && Math.hypot(event.clientX - start.x, event.clientY - start.y) <= 6 && regions) {
-      const point = canvasPointer(event);
-      const region = regions.hitAt(canvas.getContext('2d'), point.x, point.y);
-      if (region) onPick({ type: 'region', region });
-    }
+    const press = finishPress(event);
+    if (!press || press.drag || !press.pickRegion || !regions || window.__nuwaxBoundaryActive) return;
+    const point = canvasPointer(event);
+    const region = regions.hitAt(canvas.getContext('2d'), point.x, point.y);
+    if (region) onPick({ type: 'region', region });
   });
-  canvas.addEventListener('pointercancel', event => { if (!window.__nuwaxBoundaryActive) finishDrag(event); });
+  canvas.addEventListener('pointercancel', finishPress);
   canvas.addEventListener('wheel', event => {
     event.preventDefault();
-    if (state.map2dCameraMode === 'free') { zoomFreeMapAt(canvasPointer(event), event.deltaY < 0 ? 1.12 : 1 / 1.12); requestMapDraw(false); return; }
-    setMapZoom(state.mapZoom * (event.deltaY < 0 ? 1.12 : 1 / 1.12));
+    const factor = event.deltaY < 0 ? 1.12 : 1 / 1.12;
+    if (usesFreeMapView()) zoomFreeMapAt(canvasPointer(event), factor); else state.mapZoom = clampZoom(state.mapZoom * factor);
+    requestMapDraw(false);
   }, { passive: false });
 
   /* ---------- 面板模块用到的全局钩子（原样保留，P3 迁入 navigation.js、boundary_draw.js 时使用） ---------- */
@@ -1125,28 +1077,20 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
   window.__nuwaxMapUnproject = (screenX, screenY) => {
     if (!state.mapGrid || state.viewMode === '3d') return null;
     const pointer = canvasPointer({ clientX: Number(screenX), clientY: Number(screenY) });
-    const world = canvasToMap(pointer.x, pointer.y, cameraAnchor());
-    return world ? { x: world.x, y: world.y, frame_id: navigationFrameId() } : null;
+    const world = canvasToMap(pointer.x, pointer.y);
+    return { x: world.x, y: world.y, frame_id: navigationFrameId() };
   };
   window.__nuwaxResolveNavigationHeight = resolveNavigationHeight;
-  window.__nuwaxResetMapInteraction = () => { state.mapPanDrag = null; requestMapDraw(false); };
+  window.__nuwaxResetMapInteraction = () => { state.press = null; canvas.classList.remove('is-dragging'); requestMapDraw(false); };
   window.__nuwaxMapToolV2 = { active: () => Boolean(window.__nuwaxBoundaryActive || window.__nuwaxNavigationActive) };
-  window.__nuwaxMapWorldViewport = () => {
-    const anchor = cameraAnchor(), scale = cameraScale(anchor);
-    if (!Number.isFinite(scale) || scale <= 0) return null;
-    const center = anchor.point || { x: 0, y: 0 };
-    return { cx: Number(center.x) || 0, cy: Number(center.y) || 0, halfX: canvas.width / 2 / scale, halfY: canvas.height / 2 / scale, scale,
-      yaw: anchor.yaw || 0, mapFixed: Boolean(anchor.mapFixed), pixelWidth: canvas.width, pixelHeight: canvas.height };
-  };
   window.__nuwaxMapProject = (worldX, worldY) => {
-    const anchor = cameraAnchor(), scale = cameraScale(anchor);
-    const projected = mapToCanvas({ x: Number(worldX), y: Number(worldY) }, anchor, scale);
-    if (!projected || !Number.isFinite(projected.x) || !Number.isFinite(projected.y)) return null;
-    return { x: projected.x, y: projected.y, scale, pixelWidth: canvas.width, pixelHeight: canvas.height, mapFixed: Boolean(anchor.mapFixed), yaw: Number(anchor.yaw) || 0 };
+    const cam = camera();
+    const projected = mapToCanvas({ x: Number(worldX), y: Number(worldY) }, cam);
+    if (!Number.isFinite(projected.x) || !Number.isFinite(projected.y)) return null;
+    return { x: projected.x, y: projected.y, scale: cam.scale, pixelWidth: canvas.width, pixelHeight: canvas.height };
   };
   window.__nuwaxMapViewMode = () => state.viewMode;
   window.__nuwaxMapRequestDraw = () => requestMapDraw(false);
-  window.__nuwaxCameraAnchor = cameraAnchor;
   window.__nuwaxMapFocusRegion = space => {
     if (state.viewMode === '3d') { window.pointcloud3d?.focusSemanticRegion(space.scene_space_id, space.boundary); return; }
     const points = space.boundary?.polygon_points;
@@ -1154,8 +1098,9 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     const xs = points.map(p => p.x), ys = points.map(p => p.y);
     const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
     state.map2dCameraMode = 'free';
-    state.mapFreeView = { center: { x: (minX + maxX) / 2, y: (minY + maxY) / 2 }, zoom: 1, yaw: NORTH_UP_YAW,
+    state.mapFreeView = { center: { x: (minX + maxX) / 2, y: (minY + maxY) / 2 }, yaw: NORTH_UP_YAW,
       fitSpan: { x: Math.max(maxX - minX, 3) * 1.25, y: Math.max(maxY - minY, 3) * 1.25 } };
+    state.mapZoom = 1;
     requestMapDraw(false);
     emit();
   };
@@ -1234,9 +1179,9 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     attach(layers) { ({ regions, graph, items } = layers); },
     setViewMode,
     get viewMode() { return state.viewMode; },
-    /* 相机：follow 以机器人为中心，free 自由视角；二维与三维共用一个选择。 */
+    /* 相机：follow 跟随机器人，free 自由视角；二维与三维共用一个选择。 */
     setCameraMode(mode) {
-      if (window.__nuwaxBoundaryActive || state.mapPanDrag) return;
+      if (window.__nuwaxBoundaryActive || state.press?.drag) return;
       state.pc3dCameraMode = mode;
       setMap2dCameraMode(mode);
       window.pointcloud3d?.setCameraMode(mode);
@@ -1245,15 +1190,20 @@ export function createMapView({ ctx, canvas, container3d, metrics, visible, onCh
     cameraMode() { return state.viewMode === '3d' ? state.pc3dCameraMode : state.map2dCameraMode; },
     zoom(factor) {
       if (state.viewMode === '3d') window.pointcloud3d?.zoomBy(1 / factor);
-      else setMapZoom(mapViewZoom() * factor);
+      else setMapZoom(state.mapZoom * factor);
     },
-    zoomPercent() { return Math.round(state.viewMode === '3d' ? state.pc3dZoomPercent : mapViewZoom() * 100); },
+    zoomPercent() { return Math.round(state.viewMode === '3d' ? state.pc3dZoomPercent : state.mapZoom * 100); },
     reset() {
       if (state.viewMode === '3d') { window.pointcloud3d?.resetView(); return; }
       if (state.map2dCameraMode === 'free') resetFreeMapView(); else setMapZoom(1);
       requestMapDraw(false);
     },
-    centerRobot() { if (state.viewMode === '3d') window.pointcloud3d?.centerOnRobot(); else centerFreeMapOnRobot(); },
+    /* 回到机器人：三维把机器人移到画面中心；二维切回跟随机器人。 */
+    centerRobot() {
+      if (state.viewMode === '3d') { window.pointcloud3d?.centerOnRobot(); return; }
+      setMap2dCameraMode('follow');
+      emit();
+    },
     /* 在二维地图上查看某一点：自由视角并以该点为中心（物品“在地图中查看”，调用方先切到二维视图）。 */
     focusPoint(x, y, highlight) {
       setMap2dCameraMode('free');

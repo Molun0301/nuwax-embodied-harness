@@ -14,10 +14,9 @@
 .c-levelchip:not([aria-pressed="true"]):hover { background: var(--surface-2); }
 .c-levelchip:active { transform: scale(.97); }
 .c-logtable tr.c-logrow td { transition: background var(--motion-fast) var(--ease-out); }
-.c-logtable tr.c-logrow { position: relative; }
-.c-logtable tr.c-log-new::after { content: ""; position: absolute; inset: 0; background: var(--accent-soft); pointer-events: none;
-  animation: c-log-new calc(var(--motion-slow) * 5) var(--ease-in) forwards; }
-@keyframes c-log-new { from { opacity: 1; } to { opacity: 0; } }
+/* 高亮画在单元格底色上：表格行里的伪元素会被当成多出来的一列，分走消息列一半宽度（实时记录每次到达表格都变窄） */
+.c-logtable tr.c-log-new td { animation: c-log-new calc(var(--motion-slow) * 5) var(--ease-in); }
+@keyframes c-log-new { from { background-color: var(--accent-soft); } }
 .c-logtable button.c-chipid { transition: background var(--motion-fast) var(--ease-out), color var(--motion-fast) var(--ease-out); }
 .c-log-idfilter button { transition: background var(--motion-fast) var(--ease-out); }
 .c-logtable col.c-col-time { width: 118px; }

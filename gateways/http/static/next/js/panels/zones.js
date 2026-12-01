@@ -418,14 +418,11 @@ export function mountZones(root, ctx) {
     window.__nuwaxBoundaryActive = next;
     window.pointcloud3d?.setBoundaryEditing(next && !is2dMapVisible());
     window.dispatchEvent(new CustomEvent('map:editing-changed'));
-    if (next && is2dMapVisible()) {
-      const point = window.__nuwaxCameraAnchor?.()?.point || { x: 0, y: 0 };
-      window.__nuwaxMapFreezeCenter = { x: Number(point.x) || 0, y: Number(point.y) || 0 };
-      window.__nuwaxMapFreeze = true;
-    } else {
+    // 二维绘制期间地图核心冻结当前画面（跟随机器人时也不再随机器人转动平移），结束后恢复。
+    if (next && is2dMapVisible()) window.__nuwaxMapFreeze = true;
+    else {
       state.activePointerId = null; state.dragStart = null; state.dragCurrent = null;
       window.__nuwaxMapFreeze = false;
-      delete window.__nuwaxMapFreezeCenter;
     }
     stage.map.requestDraw();
     redrawOverlay();
@@ -534,6 +531,8 @@ export function mountZones(root, ctx) {
     }
   });
   window.addEventListener('map:view-changed', () => { if (state.overlaySvg) redrawOverlay(); });
+  // 三维模块按需加载，第一次打开三维视图时才就绪；就绪时补发当前禁行区，之前发出的它没收到。
+  window.addEventListener('pointcloud3d:ready', emitZonesUpdated);
   // 二维地图每画一帧同步覆盖层视口（地图核心在绘制末尾调用这个钩子）。
   const previousTick = window.__nuwaxMapDrawTick;
   window.__nuwaxMapDrawTick = () => { if (typeof previousTick === 'function') previousTick(); if (state.overlaySvg) redrawOverlay(); };

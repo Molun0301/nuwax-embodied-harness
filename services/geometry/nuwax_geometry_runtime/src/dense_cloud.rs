@@ -307,6 +307,10 @@ impl DenseCloud {
         Ok(())
     }
 
+    pub(crate) fn contains_voxel(&self, [x, y, z]: [i32; 3]) -> bool {
+        self.subcells.contains_key(&(x, y, z))
+    }
+
     /// 复用主精细图使用的空域证据，覆盖稠密层单独保留的未确认回波。
     pub(crate) fn remove_cleared(
         &mut self,

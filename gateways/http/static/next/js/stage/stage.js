@@ -1,4 +1,4 @@
-/* 舞台：地图占满主区域，控件贴边。左上视图切换；右上“图层与图例”与画中画视频；左下状态条（详情）；右下相机组；
+/* 舞台：地图占满主区域，控件贴边。左上视图切换；右上“图层与图例”与画中画视频；左下状态条（详情）；右下视角模式（跟随机器人 / 自由视角）与相机组；
    正上方操作提示；业务未运行时整块遮罩。地图核心、视频、语义区域、关系图、记忆物品分别在同目录模块里。 */
 import { icon, h, popover, closePopovers, toast } from '/static/shared/neh-ui.js';
 import { createMetrics, fmtRate, fmtDelay } from './metrics.js';
@@ -26,7 +26,7 @@ export function createStage(root, ctx, { onPick }) {
   const visible = () => ui.shown && !document.hidden;
 
   /* ---------- 结构 ---------- */
-  const canvas = h('canvas', { class: 'c-map2d', 'aria-label': '二维地图：滚轮缩放；自由视角下左键拖动旋转，中键或右键拖动平移' });
+  const canvas = h('canvas', { class: 'c-map2d', 'aria-label': '二维地图：跟随机器人时机器人固定在中心朝上；左键拖动旋转，右键或中键拖动平移，滚轮缩放' });
   const container3d = h('div', { class: 'c-map3d', hidden: true });
   const graphSvg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
   graphSvg.setAttribute('class', 'c-graph');
@@ -45,15 +45,22 @@ export function createStage(root, ctx, { onPick }) {
   const pip = h('div', { class: 'n-float c-pip' });
   const statusBar = h('div', { class: 'n-float c-status' });
   const statusDetail = h('div', { class: 'n-float c-status-detail', hidden: true });
+  // 选“完整点云”样式时，加载进度与失败原因直接显示在地图上（状态条上方）。
+  const denseText = h('span', {}), denseFill = h('i', {});
+  const denseBar = h('span', { class: 'c-dense-bar' }, denseFill);
+  const denseBox = h('div', { class: 'n-float c-dense', role: 'status', hidden: true }, h('b', {}, '完整点云'), denseText, denseBar);
   const camera = h('div', { class: 'n-float c-camera' });
+  // 视角模式直接写在画面上：跟随机器人 / 自由视角（二维与三维共用）。
+  const modeSeg = h('div', { class: 'n-seg', role: 'group', 'aria-label': '视角' });
+  const modeBox = h('div', { class: 'n-float c-camera-mode' }, modeSeg);
   const halt = h('div', { class: 'c-halt', hidden: true });
   const hudBox = h('div', { class: 'c-bc', hidden: true });
   root.append(mapLayer, stageVideo, emptyCard,
     h('div', { class: 'c-tl' }, h('div', { class: 'n-float c-viewseg' }, viewSeg)),
     hintBox,
     h('div', { class: 'c-tr' }, layersBtn, layersPanel, pip),
-    h('div', { class: 'c-bl' }, statusDetail, statusBar),
-    h('div', { class: 'c-br' }, camera),
+    h('div', { class: 'c-bl' }, denseBox, statusDetail, statusBar),
+    h('div', { class: 'c-br' }, modeBox, camera),
     hudBox,
     halt);
 
@@ -167,7 +174,8 @@ export function createStage(root, ctx, { onPick }) {
   const pipHead = h('div', { class: 'c-pip-head' }, h('div', { class: 'c-pip-title' }, pipDot, pipTitle), swapBtn, sizeBtn, hideBtn);
   const rateChip = h('span', { class: 'c-chip n-num', title: '实际显示帧率' });
   const delayChip = h('span', { class: 'c-chip n-num' });
-  const recognize = h('button', { class: 'c-chip c-chip-toggle', type: 'button', onclick: () => video.togglePerception() }, h('i', { class: 'c-mini-switch' }), '识别');
+  const recognizeText = h('span', {}, '识别');
+  const recognize = h('button', { class: 'c-chip c-chip-toggle', type: 'button', onclick: () => video.togglePerception() }, h('i', { class: 'c-mini-switch' }), recognizeText);
   const pipFoot = h('div', { class: 'c-pip-foot' }, rateChip, delayChip, recognize);
   const pipMedia = h('div', { class: 'c-pip-media' }, videoMedia, pipFoot);
   const pipOpen = h('button', { class: 'n-float-btn', type: 'button', title: '展开摄像头画面', onclick: () => { ui.pipHidden = false; renderPip(); rise(pip, -1); video.refresh(); } });
@@ -200,8 +208,10 @@ export function createStage(root, ctx, { onPick }) {
     recognize.setAttribute('aria-pressed', String(perception.on));
     recognize.disabled = perception.busy || !perception.known || (!perception.available && !perception.on);
     recognize.dataset.tone = perception.error ? 'bad' : '';
+    // 开着时直接写明谁在用（手动、探索、跟随、找东西等）。
+    recognizeText.textContent = perception.on ? '识别中：' + perception.users.join('、') : '识别';
     recognize.title = !perception.available && !perception.on ? '视觉识别未开启：在设置的“视频与视觉识别”板块中开启，重启后可用'
-      : perception.error || (perception.on ? '关闭持续识别（探索、跟随、找目标用到时仍会识别）' : '开启持续识别画面中的物体');
+      : perception.error || (perception.on ? '关闭连续识别：正在用它的任务照常继续，只是不再识别' : '开启连续识别画面中的物体');
     videoEmpty.textContent = v.mode === 'stale' ? '画面已中断，保留上次画面' : v.message || '没有收到画面，正在等待视频连接';
     videoEmpty.title = v.detail;
     videoEmpty.hidden = v.mode === 'live';
@@ -266,7 +276,7 @@ export function createStage(root, ctx, { onPick }) {
       ['位姿延迟', latency ? (latency.calibrated ? '≈' : '') + Math.round(latency.ms) + ' 毫秒' : '--', '当前显示的位姿从采集到画出所用时间；没有有效位姿或页面在后台时显示 --，≈ 表示已扣除估算的时钟差'],
       ...(mode() === '3d'
         ? [['显示点数', info.points ? info.points.displayed.toLocaleString('zh-CN') : '--'], ['地图点数', info.points ? info.points.source.toLocaleString('zh-CN') : '--'],
-          ...(info.dense?.enabled ? [['完整点云', info.dense.error || (info.dense.loading ? '加载中 ' : '') + Number(info.dense.count || 0).toLocaleString('zh-CN') + ' / ' + Number(info.dense.total || 0).toLocaleString('zh-CN') + ' 点']] : [])]
+          ...(info.dense?.enabled ? [['完整点云', Number(info.dense.count || 0).toLocaleString('zh-CN') + ' / ' + Number(info.dense.total || 0).toLocaleString('zh-CN') + ' 点']] : [])]
         : [['栅格', info.grid ? `${info.grid.width} × ${info.grid.height}` : '--'], ['分辨率', info.grid ? info.grid.resolution.toFixed(2) + ' 米' : '--']]),
       ['坐标系', info.frameId]];
     statusDetail.replaceChildren(...rows.flatMap(([k, v, title]) => [h('span', { class: 'c-k', title: title || '' }, k), h('span', { class: 'n-num' }, v)]), robotModelRow);
@@ -274,10 +284,27 @@ export function createStage(root, ctx, { onPick }) {
   // 三维模块按编号写入机器人外观加载说明，三维视图可见时显示。
   const robotModelRow = h('div', { id: 'robotModelStatusRow', class: 'c-status-wide', hidden: true }, h('span', { class: 'c-k' }, '机器人外形 '), h('span', { id: 'robotModelStatus', role: 'status' }, '正在加载机器人外观'));
 
+  /* 完整点云：加载中写已读点数与百分比并画进度条，失败写原因（模块 2 秒后自动重读）；读完后收起。 */
+  function renderDense(info) {
+    const dense = info.dense;
+    const show = mode() === '3d' && info.pointStyle === 'full' && (!dense || Boolean(dense.error) || dense.loading !== false);
+    denseBox.hidden = !show;
+    if (!show) return;
+    const count = Number(dense?.count || 0), total = Number(dense?.total || 0);
+    denseBox.dataset.tone = dense?.error ? 'bad' : '';
+    denseText.textContent = dense?.error ? '加载失败：' + dense.error + '。2 秒后自动重试。'
+      : total ? `正在加载 ${count.toLocaleString('zh-CN')} / ${total.toLocaleString('zh-CN')} 点（${Math.floor(count / total * 100)}%）` : '正在读取点数…';
+    denseBar.hidden = Boolean(dense?.error);
+    denseFill.style.width = (total ? Math.min(100, count / total * 100) : 0) + '%';
+  }
+
   /* ---------- 相机组（按钮常驻，刷新时只改状态） ---------- */
   const camBtn = (ic, title, onclick) => h('button', { class: 'n-float-btn', type: 'button', title, 'aria-label': title, html: icon(ic), onclick });
-  const followBtn = camBtn('locate-fixed', '', () => map.setCameraMode(map.cameraMode() === 'follow' ? 'free' : 'follow'));
-  const centerBtn = camBtn('crosshair', '把机器人移到画面中心', () => map.centerRobot());
+  const modeBtn = (id, ic, label) => h('button', { type: 'button', dataset: { mode: id }, html: icon(ic, 'n-icon--sm'), onclick: () => map.setCameraMode(id) }, label);
+  const followBtn = modeBtn('follow', 'locate-fixed', '跟随机器人');
+  const freeBtn = modeBtn('free', 'hand-grab', '自由视角');
+  modeSeg.append(followBtn, freeBtn);
+  const centerBtn = camBtn('crosshair', '', () => map.centerRobot());
   const zoomValue = h('div', { class: 'c-zoom n-num' });
   const resetBtn = camBtn('scan', '', () => map.reset());
   const fitBtn = camBtn('scan', '适配全图', () => graph.fit());
@@ -290,18 +317,24 @@ export function createStage(root, ctx, { onPick }) {
     } catch (error) { toast('生成关系图图像失败：' + error.message, { tone: 'bad' }); }
     finally { imageBtn.disabled = false; }
   });
-  const mapCamera = [followBtn, centerBtn, h('div', { class: 'n-float-sep c-camera-sep' }), camBtn('plus', '放大', () => map.zoom(1.25)), zoomValue,
+  const mapCamera = [centerBtn, h('div', { class: 'n-float-sep c-camera-sep' }), camBtn('plus', '放大', () => map.zoom(1.25)), zoomValue,
     camBtn('minus', '缩小', () => map.zoom(0.8)), resetBtn];
   camera.append(...mapCamera, imageBtn, fitBtn);
   function renderCamera(info) {
     const graphMode = mode() === 'graph';
     for (const node of mapCamera) node.hidden = graphMode;
+    modeBox.hidden = graphMode;
     fitBtn.hidden = imageBtn.hidden = !graphMode;
     if (graphMode) return;
-    const follow = info.cameraMode === 'follow';
+    const follow = info.cameraMode === 'follow', planar = mode() !== '3d';
     followBtn.setAttribute('aria-pressed', String(follow));
-    followBtn.title = follow ? '正在跟随机器人（以机器人为中心、车头朝上），点一下改为自由视角' : '跟随机器人：以机器人为中心、车头朝上';
+    freeBtn.setAttribute('aria-pressed', String(!follow));
     followBtn.disabled = !follow && !info.robotAvailable;
+    followBtn.title = !follow && !info.robotAvailable ? '还没有机器人位置，不能跟随'
+      : planar ? '机器人固定在画面中心、车头朝上，地图随它转动和移动；拖动地图会切到自由视角' : '视角跟着机器人移动';
+    freeBtn.title = planar ? '左键拖动旋转，右键或中键拖动平移，滚轮在光标处缩放' : '视角不跟机器人，自由旋转、平移、缩放';
+    const centerTitle = planar ? '回到机器人：切回跟随机器人' : '把机器人移到画面中心';
+    if (centerBtn.title !== centerTitle) { centerBtn.title = centerTitle; centerBtn.setAttribute('aria-label', centerTitle); }
     centerBtn.disabled = follow || !info.robotAvailable;
     zoomValue.textContent = map.zoomPercent() + '%';
     resetBtn.title = follow ? '复位缩放' : '复位视角：适配完整地图';
@@ -369,6 +402,7 @@ export function createStage(root, ctx, { onPick }) {
     styleSection.hidden = m !== '3d';
     if (styleSelect.value !== info.pointStyle) styleSelect.value = info.pointStyle;
     renderStatus(info);
+    renderDense(info);
     renderCamera(info);
     renderEmpty(info);
   }

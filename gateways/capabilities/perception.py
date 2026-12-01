@@ -65,7 +65,8 @@ def start_perception_runtime(platform, args):
 
 
 def stop_perception_runtime(platform, args):
-    return {"perception_runtime": platform.perception.video_runtime.release("manual")}
+    # 关掉 = 立即停止连续识别：探索、跟随、找东西等任务申请的原因一并释放，任务照常继续，只是不再识别。
+    return {"perception_runtime": platform.perception.video_runtime.release_all()}
 
 
 CAMERA = {"camera_id": {"type": "string", "description": "采集使用的相机标识。留空时使用默认相机。"}}
@@ -83,5 +84,6 @@ CAPABILITIES = [
     Capability("get_latest_perception", "读取缓存的最新识别结果。", schema(LATEST_CAMERA), "query", get_latest_perception),
     Capability("get_perception_runtime_status", "读取连续识别状态及使用原因。", schema({}), "query", get_perception_runtime_status),
     Capability("start_perception_runtime", "申请手动连续识别原因。", schema({}), "action", start_perception_runtime),
-    Capability("stop_perception_runtime", "释放手动连续识别原因。", schema({}), "action", stop_perception_runtime),
+    Capability("stop_perception_runtime", "停止连续识别：释放手动与各任务的全部使用原因，任务照常继续但不再识别。",
+               schema({}), "action", stop_perception_runtime),
 ]

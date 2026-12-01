@@ -35,8 +35,6 @@ class SQLiteCompatibilityChecks(unittest.TestCase):
         self.log.write_bytes(self.original)
         self.reader = index_module.LogHistoryReader()
         self.addCleanup(self.reader.close)
-        with protocol._LOG_QUERY_CACHE_LOCK:
-            protocol._LOG_QUERY_CACHE.clear()
 
     def tearDown(self):
         self.assertEqual(self.log.read_bytes(), self.original)

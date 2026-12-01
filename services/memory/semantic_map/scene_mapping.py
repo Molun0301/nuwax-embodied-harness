@@ -210,8 +210,9 @@ class SceneMappingService:
             unchanged = old is not None and getattr(region, "_geometry_unchanged", False)
             metadata = {**(old.metadata if old else {}), **region.metadata,
                         MANAGED_KEY: True, "map_binding": capture["binding"],
-                        "scene_revision": int(old.metadata.get("scene_revision", 0)) if old else 0,
-                        "navigable": False, "non_navigable_reason": "semantic_region_requires_navigation_validation"}
+                        "scene_revision": int(old.metadata.get("scene_revision", 0)) if old else 0}
+            metadata.pop("navigable", None)
+            metadata.pop("non_navigable_reason", None)
             metadata.pop("geometry_digest", None)
             metadata.pop("decision_evidence_key", None)
             if not unchanged:

@@ -780,7 +780,7 @@ pub(super) fn classify(
 ) -> Result<(GroundUpdates, Vec<u32>), String> {
     classify_frame(
         writer, returns, removed, sequence, timestamp_ns, source,
-        None::<fn(&[u32]) -> Vec<u32>>,
+        None::<fn(&[u32], &GroundUpdates) -> Vec<u32>>,
     ).map(|(updates, ground, _)| (updates, ground))
 }
 
@@ -792,7 +792,7 @@ pub(super) fn classify_building(
     sequence: u64,
     timestamp_ns: u64,
     source: Arc<LayerSource>,
-    select: impl FnOnce(&[u32]) -> Vec<u32>,
+    select: impl FnOnce(&[u32], &GroundUpdates) -> Vec<u32>,
 ) -> Result<(GroundUpdates, Vec<u32>, Vec<u32>), String> {
     classify_frame(writer, returns, removed, sequence, timestamp_ns, source, Some(select))
 }
@@ -804,7 +804,7 @@ fn classify_frame(
     sequence: u64,
     timestamp_ns: u64,
     source: Arc<LayerSource>,
-    select: Option<impl FnOnce(&[u32]) -> Vec<u32>>,
+    select: Option<impl FnOnce(&[u32], &GroundUpdates) -> Vec<u32>>,
 ) -> Result<(GroundUpdates, Vec<u32>, Vec<u32>), String> {
     let q = f64::from(writer.voxel_size_m());
     let touched: BTreeSet<_> = returns
@@ -845,7 +845,7 @@ fn classify_frame(
         }
         indices.sort_unstable();
         indices.dedup();
-        let admitted = select(&indices);
+        let admitted = select(&indices, old);
         let mut written = vec![false; returns.len()];
         for &index in &admitted {
             written[index as usize] = true;

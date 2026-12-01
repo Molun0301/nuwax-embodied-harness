@@ -1443,8 +1443,6 @@ dependencies = [
  "libc",
  "nalgebra 0.33.3",
  "nuwax-config",
- "nuwax-dufomap-native",
- "nuwax-map-chunks",
  "petgraph",
  "serde",
  "serde_json",

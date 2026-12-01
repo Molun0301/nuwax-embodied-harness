@@ -11,7 +11,7 @@ const MARKER_HEIGHT = 24, MARKER_MIN_WIDTH = 40, MARKER_MAX_WIDTH = 168, MARKER_
 export function instanceName(inst) { return String(inst && (inst.display_name || inst.label || inst.instance_id) || '?').trim() || '?'; }
 export function observationOnly(inst) { return inst.observation_only === true || inst.projection_method === 'current_pose_fallback'; }
 function finitePose(pose) { return Boolean(pose && [pose.x, pose.y, pose.z].every(v => typeof v === 'number' && Number.isFinite(v))); }
-export function isFallbackInstance(inst) { return inst.is_fallback === true || observationOnly(inst) || (!inst.projection_method && inst.navigable !== true); }
+export function isFallbackInstance(inst) { return inst.is_fallback === true || observationOnly(inst) || (!inst.projection_method && !inst.approach_pose); }
 export function isUnknownFrame(inst) { return String(inst.frame_id || '').trim() !== 'map'; }
 export function instanceQuality(inst) {
   if (observationOnly(inst)) return { key: 'observation', label: '仅观察' };

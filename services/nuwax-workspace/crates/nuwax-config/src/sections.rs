@@ -59,6 +59,8 @@ pub struct Geometry {
     pub mapping_confirmation_ground_band_m: f64,
     pub mapping_confirmation_span_s: f64,
     pub mapping_confirmation_timeout_s: f64,
+    pub mapping_dynamic_cluster_link_m: f64,
+    pub mapping_dynamic_ground_margin_m: f64,
     pub mapping_dynamic_inflate_hits_dist_m: f32,
     pub mapping_dynamic_inflate_unknown: u32,
     pub mapping_dynamic_resolution_m: f64,

@@ -45,6 +45,10 @@ export function createStage(root, ctx, { onPick }) {
   const pip = h('div', { class: 'n-float c-pip' });
   const statusBar = h('div', { class: 'n-float c-status' });
   const statusDetail = h('div', { class: 'n-float c-status-detail', hidden: true });
+  // 选“完整点云”样式时，加载进度与失败原因直接显示在地图上（状态条上方）。
+  const denseText = h('span', {}), denseFill = h('i', {});
+  const denseBar = h('span', { class: 'c-dense-bar' }, denseFill);
+  const denseBox = h('div', { class: 'n-float c-dense', role: 'status', hidden: true }, h('b', {}, '完整点云'), denseText, denseBar);
   const camera = h('div', { class: 'n-float c-camera' });
   const halt = h('div', { class: 'c-halt', hidden: true });
   const hudBox = h('div', { class: 'c-bc', hidden: true });
@@ -52,7 +56,7 @@ export function createStage(root, ctx, { onPick }) {
     h('div', { class: 'c-tl' }, h('div', { class: 'n-float c-viewseg' }, viewSeg)),
     hintBox,
     h('div', { class: 'c-tr' }, layersBtn, layersPanel, pip),
-    h('div', { class: 'c-bl' }, statusDetail, statusBar),
+    h('div', { class: 'c-bl' }, denseBox, statusDetail, statusBar),
     h('div', { class: 'c-br' }, camera),
     hudBox,
     halt);
@@ -269,13 +273,27 @@ export function createStage(root, ctx, { onPick }) {
       ['位姿延迟', latency ? (latency.calibrated ? '≈' : '') + Math.round(latency.ms) + ' 毫秒' : '--', '当前显示的位姿从采集到画出所用时间；没有有效位姿或页面在后台时显示 --，≈ 表示已扣除估算的时钟差'],
       ...(mode() === '3d'
         ? [['显示点数', info.points ? info.points.displayed.toLocaleString('zh-CN') : '--'], ['地图点数', info.points ? info.points.source.toLocaleString('zh-CN') : '--'],
-          ...(info.dense?.enabled ? [['完整点云', info.dense.error || (info.dense.loading ? '加载中 ' : '') + Number(info.dense.count || 0).toLocaleString('zh-CN') + ' / ' + Number(info.dense.total || 0).toLocaleString('zh-CN') + ' 点']] : [])]
+          ...(info.dense?.enabled ? [['完整点云', Number(info.dense.count || 0).toLocaleString('zh-CN') + ' / ' + Number(info.dense.total || 0).toLocaleString('zh-CN') + ' 点']] : [])]
         : [['栅格', info.grid ? `${info.grid.width} × ${info.grid.height}` : '--'], ['分辨率', info.grid ? info.grid.resolution.toFixed(2) + ' 米' : '--']]),
       ['坐标系', info.frameId]];
     statusDetail.replaceChildren(...rows.flatMap(([k, v, title]) => [h('span', { class: 'c-k', title: title || '' }, k), h('span', { class: 'n-num' }, v)]), robotModelRow);
   }
   // 三维模块按编号写入机器人外观加载说明，三维视图可见时显示。
   const robotModelRow = h('div', { id: 'robotModelStatusRow', class: 'c-status-wide', hidden: true }, h('span', { class: 'c-k' }, '机器人外形 '), h('span', { id: 'robotModelStatus', role: 'status' }, '正在加载机器人外观'));
+
+  /* 完整点云：加载中写已读点数与百分比并画进度条，失败写原因（模块 2 秒后自动重读）；读完后收起。 */
+  function renderDense(info) {
+    const dense = info.dense;
+    const show = mode() === '3d' && info.pointStyle === 'full' && (!dense || Boolean(dense.error) || dense.loading !== false);
+    denseBox.hidden = !show;
+    if (!show) return;
+    const count = Number(dense?.count || 0), total = Number(dense?.total || 0);
+    denseBox.dataset.tone = dense?.error ? 'bad' : '';
+    denseText.textContent = dense?.error ? '加载失败：' + dense.error + '。2 秒后自动重试。'
+      : total ? `正在加载 ${count.toLocaleString('zh-CN')} / ${total.toLocaleString('zh-CN')} 点（${Math.floor(count / total * 100)}%）` : '正在读取点数…';
+    denseBar.hidden = Boolean(dense?.error);
+    denseFill.style.width = (total ? Math.min(100, count / total * 100) : 0) + '%';
+  }
 
   /* ---------- 相机组（按钮常驻，刷新时只改状态） ---------- */
   const camBtn = (ic, title, onclick) => h('button', { class: 'n-float-btn', type: 'button', title, 'aria-label': title, html: icon(ic), onclick });
@@ -372,6 +390,7 @@ export function createStage(root, ctx, { onPick }) {
     styleSection.hidden = m !== '3d';
     if (styleSelect.value !== info.pointStyle) styleSelect.value = info.pointStyle;
     renderStatus(info);
+    renderDense(info);
     renderCamera(info);
     renderEmpty(info);
   }

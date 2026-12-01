@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import struct
 from contextlib import asynccontextmanager
 from typing import Dict, Optional, Any
 
@@ -292,10 +293,17 @@ def build_http_router(runtime: Platform, access_manager: GatewayAccessManager) -
                 raise GatewayError("完整点云来源已变化", error_code="dense_cloud_source_changed",
                                    http_status=409) from error
             raise
-        metadata = to_jsonable({name: getattr(chunk, name) for name in (
-            "epoch", "source_timestamp_ns", "frame_id", "total_points", "offset_points",
-            "bounds_min", "bounds_max", "base_epoch", "base_offset_points", "removed_ranges")})
-        return Response(chunk.xyz_f32_le, media_type="application/octet-stream", headers={
+        # 按网页解码协议（dense-pointcloud.js decodeDenseChunk）输出：头里带本块点数；只有增量块（Geometry 给出基准）
+        # 才带基准字段，删除区间按 u64 小端成对放在二进制体前部，头里给出这部分字节数。
+        body = bytes(chunk.xyz_f32_le)
+        metadata = {"epoch": chunk.epoch, "source_timestamp_ns": chunk.source_timestamp_ns, "frame_id": chunk.frame_id,
+                    "total_points": chunk.total_points, "offset_points": chunk.offset_points, "point_count": len(body) // 12,
+                    "bounds_min": list(chunk.bounds_min), "bounds_max": list(chunk.bounds_max)}
+        if chunk.base_epoch:
+            metadata.update(base_epoch=chunk.base_epoch, base_offset_points=chunk.base_offset_points,
+                            removed_range_bytes=len(chunk.removed_ranges) * 8)
+            body = struct.pack("<%dQ" % len(chunk.removed_ranges), *chunk.removed_ranges) + body
+        return Response(body, media_type="application/octet-stream", headers={
             "Cache-Control": "no-store",
             "X-Nuwax-Pointcloud": json.dumps(metadata, ensure_ascii=True, separators=(",", ":")),
         })

@@ -120,6 +120,12 @@
 .c-status-more { height: 30px; padding: 0 8px; gap: 4px; justify-content: center; }
 .c-status-detail { padding: 10px 12px; font-size: var(--fs-12); display: grid; grid-template-columns: auto auto; gap: 4px 18px; }
 .c-status-detail .c-k { color: var(--glass-muted); }
+/* 完整点云加载进度与失败原因 */
+.c-dense { display: grid; gap: 4px; min-width: 240px; max-width: 420px; padding: 8px 12px; font-size: var(--fs-12); }
+.c-dense[data-tone="bad"] { color: var(--bad); }
+.c-dense[data-tone="bad"] b { color: var(--glass-ink); }
+.c-dense-bar { height: 4px; border-radius: 2px; background: var(--glass-line); overflow: hidden; }
+.c-dense-bar > i { display: block; height: 100%; width: 0; background: var(--accent); transition: width var(--motion-fast) var(--ease-out); }
 
 /* 相机控件 */
 .c-camera { display: grid; padding: 3px; gap: 2px; }

@@ -39,18 +39,18 @@ def run(output_dir:Path,model_url:str):
             def invoke(name,args=None):
                 response=client.post(f"/api/capabilities/{name}/invoke",json={"arguments":args or {}});response.raise_for_status();return response.json()
             catalog=client.post("/mcp",json={"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})
-            assert "refresh_semantic_map" in json.dumps(catalog.json())
+            assert "get_map_overview" in json.dumps(catalog.json())
             task=invoke("refresh_semantic_map",{"apply_labels":True})["task"];deadline=time.monotonic()+180
             while task["state"] in ("running","cancelling"):
                 if time.monotonic()>deadline:raise RuntimeError("语义任务未在验证期限内返回")
                 time.sleep(.1);response=client.get("/api/tasks/"+task["task_id"]);response.raise_for_status();task=response.json()["task"]
             assert task["state"]=="succeeded",task
-            semantic=invoke("get_semantic_map");assert semantic["region_count"]==1
+            semantic=client.get("/api/memory/semantic_map").json();assert semantic["region_count"]==1
             region=semantic["regions"][0];assert region["metadata"].get("last_decision"),platform.scene_mapping.status()
             renamed=invoke("update_scene_space_label",{"scene_space_id":region["scene_space_id"],"map_name":name,"expected_revision":region["metadata"]["scene_revision"],"label":"开发机验证办公室","request_id":"smoke-rename"})
             assert renamed["scene_space"]["primary_label"]=="开发机验证办公室"
             report={"evidence_kind":"synthetic_map_and_observations_with_real_model","model_endpoint":model_url,"task_state":task["state"],
-                "http_capabilities":["refresh_semantic_map","get_semantic_map","update_scene_space_label"],"mcp_discovery":True,
+                "http_capabilities":["refresh_semantic_map","GET /api/memory/semantic_map","update_scene_space_label"],"mcp_discovery":True,
                 "model_result":region["metadata"]["last_decision"],"initial_label":region["primary_label"],"region_count":semantic["region_count"],
                 "rename_persisted":platform.memory.get_scene_space(region["scene_space_id"]).primary_label,"no_robot_connection":True}
             (output_dir/"验证结果.json").write_text(json.dumps(report,ensure_ascii=False,indent=2))

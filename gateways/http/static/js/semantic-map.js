@@ -32,13 +32,16 @@
   function color(region) {
     return ({office:'#4b9c86',meeting_room:'#9580b0',corridor:'#648fb6',kitchen:'#b79461',storage:'#89916b'})[region.metadata?.category] || palette[Math.max(0, regions().indexOf(region)) % palette.length];
   }
-  async function invoke(capability, args = {}) {
+  function invoke(capability, args = {}) {
+    return request('/api/capabilities/' + encodeURIComponent(capability) + '/invoke', args);
+  }
+  async function request(path, args) {
     const controller = new AbortController(); controllers.add(controller);
     const timer = setTimeout(() => controller.abort(), 20000);
     try {
-      const response = await fetch('/api/capabilities/' + encodeURIComponent(capability) + '/invoke', {
-        method: 'POST', credentials: 'same-origin', signal: controller.signal,
-        headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ arguments: args })
+      const response = await fetch(path, {
+        method: args ? 'POST' : 'GET', credentials: 'same-origin', signal: controller.signal,
+        headers: { 'Content-Type': 'application/json' }, body: args ? JSON.stringify({ arguments: args }) : undefined
       });
       const body = await response.json();
       if (!response.ok) { const error = new Error(body.error?.message || '请求未完成，请重新读取。'); error.status = response.status; throw error; }
@@ -168,7 +171,7 @@
     if(state.request)return state.request;
     const generation=state.generation,version=state.streamVersion;
     state.request=(async()=>{
-      const results=await Promise.allSettled([invoke('get_scene_mapping_status'),invoke('get_semantic_map')]);
+      const results=await Promise.allSettled([invoke('get_scene_mapping_status'),request('/api/memory/semantic_map')]);
       if(state.disposed || generation!==state.generation)return;
       if(results[0].status==='fulfilled')state.service=results[0].value;
       if(results[1].status==='fulfilled' && version===state.streamVersion){

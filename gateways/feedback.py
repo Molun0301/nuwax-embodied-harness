@@ -30,12 +30,9 @@ def build_public_runtime_event(event: Any) -> dict:
 def _mcp_images(content, platform, tool_name):
     if tool_name == "render_scene_graph_image":
         return [content["artifact"]]
-    if tool_name == "get_scene_space":
-        space = content["scene_space"]
-        ids = dict.fromkeys(identity for sample in space["observation_samples"] for identity in sample["artifact_ids"])
-        return [to_jsonable(platform.memory.photo_ref(identity, library_name=space["map_name"]))
-                for identity in list(ids)[:4]]
     task = content.get("task", content) if tool_name in {"get_task_status", "wait_task"} else {}
+    if task.get("capability") == "recall_keyframes" and task.get("result"):
+        return task["result"]["images"]
     if task.get("capability") == "find_target" and task.get("result"):
         found = task["result"]
         writeback = found.get("observation_writeback", {})

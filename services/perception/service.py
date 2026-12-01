@@ -21,6 +21,8 @@ from typing import (
     runtime_checkable,
 )
 
+import numpy as np
+
 from contracts.events import RuntimeEventCategory
 from contracts.naming import build_observation_id
 from contracts.perception import Detection2D, Observation, SegmentationMask2D, Track, TrackState
@@ -50,11 +52,13 @@ from services.perception.observation_geometry import (
     ObservationGeometry,
     _capture_reference,
     _pose_samples,
+    _pose_tree,
     contract_pose,
     project_accumulated_cloud,
 )
 from services.perception.scene import SimpleSceneDescriptionBackend
 from services.perception.self_body import (
+    is_self_body,
     DisabledSelfBodyFilter,
     SelfBodyFilter,
     region_from_detection_metadata,
@@ -177,6 +181,63 @@ class PerceptionService:
         """返回分割后端。"""
 
         return self._segmentation_backend
+
+    def detect_keyframe(self, data, entry, query, *, detector_backend_name):
+        """复用开放词汇检测器处理历史照片，不更新实时帧或跟踪器。"""
+        from datetime import datetime
+        from io import BytesIO
+        from PIL import Image
+        from contracts.geometry import Transform
+        from contracts.image import CameraInfo, ImageFrame
+
+        recorded = entry.metadata.get("frame_timestamp")
+        stamp = (datetime.fromisoformat(recorded.replace("Z", "+00:00")) if recorded
+                 else entry.pose.timestamp if entry.pose is not None else entry.timestamp)
+        calibration = entry.metadata.get("keyframe_calibration")
+        camera = CameraInfo.model_validate(calibration["camera_info"]) if calibration else None
+        camera_id = entry.metadata.get("camera_id") or "camera"
+        with Image.open(BytesIO(data)) as photo:
+            width, height = photo.size
+            encoding = photo.format.lower()
+        frame = ImageFrame(camera_id=camera_id, frame_id=camera.frame_id if camera else "camera",
+            timestamp=stamp, width_px=width, height_px=height, encoding=encoding, data=data,
+            artifact_id=entry.artifact_ids[0])
+        pose = entry.pose
+        tree = None
+        if calibration and pose is not None and pose.session_id and not pose.mixed_correction:
+            edge = Transform.model_validate(calibration["camera_transform"])
+            tree = _pose_tree(pose, edge.parent_frame_id, [edge])
+        reference = ObservationGeometry(pose=pose, frame_tree=tree, reason="keyframe_calibration_or_version_unavailable")
+        with self._operation():
+            with self._pipeline_lock:
+                backend = self._detector_pipeline.get_backend(detector_backend_name)
+                if backend is None or not backend.spec.metadata.get("supports_dynamic_vocabulary"):
+                    raise GatewayError("回查需要启用支持开放词汇的 YOLO-World 检测器。",
+                                       error_code="keyframe_detector_unavailable", http_status=409)
+                metadata = {key: [query] for key in backend.spec.metadata["dynamic_class_metadata_keys"]}
+                frame = frame.model_copy(update={"metadata": metadata})
+                bundle, spec = self._detector_pipeline.detect(frame, camera, backend_name=detector_backend_name)
+            if self._provider_stage_status(spec.backend_kind, bundle.metadata) != "completed" or not bundle.metadata.get("class_prompt_applied"):
+                raise GatewayError("关键帧开放词汇检测未完成。", error_code="keyframe_detection_failed",
+                                   http_status=503, details=bundle.metadata)
+            detections = tuple(item for item in bundle.detections_2d
+                               if item.label.casefold() == query and not is_self_body(item.attributes))
+            if not detections:
+                return None
+            self_region = region_from_detection_metadata(calibration) if calibration else None
+            if self_region is not None:
+                detections = tuple(item for item in detections if not self_region.contains_pixels(
+                    np.array([[item.bbox.x_px + item.bbox.width_px / 2,
+                               item.bbox.y_px + item.bbox.height_px / 2]])).item())
+            if not detections:
+                return None
+            detections, _ = self._augment_detection_geometry(detections, image_frame=frame, camera_info=camera,
+                                                              reference=reference, self_region=self_region)
+        return (PerceptionContext(camera_id=camera_id, camera_info=camera, timestamp=stamp,
+            observation=Observation(observation_id=entry.observation_id or build_observation_id("recall"),
+                timestamp=stamp, frame_id=frame.frame_id, artifact_ids=[entry.artifact_ids[0]], detections_2d=detections),
+            scene_summary=SceneSummary(headline=f"关键帧中识别到 {query}"),
+            pipeline_name="keyframe_recall", detector_backend=spec.name, tracker_backend="none"), tree)
 
     def process_image(
         self,

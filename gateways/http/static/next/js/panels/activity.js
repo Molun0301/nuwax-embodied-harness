@@ -28,7 +28,7 @@ export function mountActivity(root, ctx) {
     // 名称候选取当前地图记忆里的标记地点与区域（与原导航面板“按名称”相同）。
     const mapName = window.__nuwaxMapBinding?.().map_name;
     const [locations, spaces] = await Promise.allSettled([api.json('/api/memory/locations?limit=500'),
-      api.invoke('list_scene_spaces', mapName ? { limit: 500, map_name: mapName } : { limit: 500 })]);
+      api.json('/api/memory/scene_spaces?limit=500' + (mapName ? '&map_name=' + encodeURIComponent(mapName) : ''))]);
     const found = new Map();
     for (const item of locations.value?.locations || []) for (const name of [item.name, ...(item.aliases || [])]) if (name) found.set(name, '地点');
     for (const item of spaces.value?.scene_spaces || []) for (const name of [item.primary_label, ...(item.human_aliases || [])]) if (name) found.set(name, '区域');

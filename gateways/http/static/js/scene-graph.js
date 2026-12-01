@@ -21,10 +21,10 @@
       && window.__nuwaxMapRevision?.(b.update_sequence) === window.__nuwaxMapRevision?.(g.update_sequence);
   };
   const message = (text,error=false) => {$('sceneGraphStatus').textContent=text;$('sceneGraphStatus').dataset.error=String(error);};
-  async function invoke(name,args={}){
+  async function request(path,args){
     const controller=new AbortController();controllers.add(controller);const timer=setTimeout(()=>controller.abort(),20000);
-    try{const response=await fetch('/api/capabilities/'+name+'/invoke',{method:'POST',credentials:'same-origin',signal:controller.signal,
-      headers:{'Content-Type':'application/json'},body:JSON.stringify({arguments:args})});const body=await response.json();
+    try{const response=await fetch(path,{method:args ? 'POST' : 'GET',credentials:'same-origin',signal:controller.signal,
+      headers:{'Content-Type':'application/json'},body:args ? JSON.stringify({arguments:args}) : undefined});const body=await response.json();
       if(!response.ok){const error=new Error(body.error?.message || '读取未完成。');error.status=response.status;throw error;}
       return body.result ?? body;
     }finally{clearTimeout(timer);controllers.delete(controller);}
@@ -41,7 +41,7 @@
     const generation=state.generation;
     state.request=(async()=>{
       try{
-        const graph=await invoke('get_scene_graph',{limit:500,kinds:['region','passage','object']});
+        const graph=await request('/api/memory/scene_graph?limit=500&kinds=region&kinds=passage&kinds=object');
         if(state.disposed || generation!==state.generation)return;
         const binding=window.__nuwaxMapBinding?.();
         if(!binding?.available || bindingKey(binding)!==bindingKey(graph.map_binding))throw new Error('地图已更新，等待对应关系图。');
@@ -135,7 +135,7 @@
     const graph=state.graph;if(!graph || !graph.nodes.some(n=>n.node_id===id))return;
     state.selected=id;state.detail=null;const token=++state.detailGeneration;render();notifyLayer();
     const target=$('sceneGraphDetail');target.replaceChildren(element('p','正在读取节点…','muted'));
-    try{const detail=await invoke('get_scene_graph_node',{node_id:id,expected_graph_revision:graph.graph_revision});
+    try{const detail=await request('/api/memory/scene_graph/'+encodeURIComponent(id)+'?expected_graph_revision='+encodeURIComponent(graph.graph_revision));
       if(state.disposed||token!==state.detailGeneration||state.graph?.graph_revision!==detail.graph_revision)return;
       state.detail=detail;renderDetail();
     }catch(error){if(token!==state.detailGeneration)return;target.replaceChildren(element('p',error.message,'muted'));if(error.status===409)schedule();}
@@ -166,19 +166,19 @@
   }
   async function inspectRelated(id){
     const version=state.graph?.graph_revision,token=++state.detailGeneration;
-    try{const detail=await invoke('get_scene_graph_node',{node_id:id,expected_graph_revision:version});if(token!==state.detailGeneration||version!==state.graph?.graph_revision)return;state.detail=detail;renderDetail();}
+    try{const detail=await request('/api/memory/scene_graph/'+encodeURIComponent(id)+'?expected_graph_revision='+encodeURIComponent(version));if(token!==state.detailGeneration||version!==state.graph?.graph_revision)return;state.detail=detail;renderDetail();}
     catch(error){message(error.message,true);}
   }
   async function route(to){
     const version=state.graph?.graph_revision,from=state.from;if(!from||!version)return;
-    try{const result=await invoke('plan_scene_graph_route',{from_node_id:from,to_node_id:to,expected_graph_revision:version});
+    try{const result=await request('/api/capabilities/plan_scene_graph_route/invoke',{from_node_id:from,to_node_id:to,expected_graph_revision:version});
       if(version!==state.graph?.graph_revision||from!==state.from)return;state.route=result;render();notifyLayer();
       message(result.status==='candidate_route'?`候选路径：${result.region_names.join(' → ')} · ${result.passage_count} 个连接口，待导航检查。`:'当前关系图没有已知连接路径。');
     }catch(error){message(error.message,true);if(error.status===409)schedule();}
   }
   async function exportImage(id){
     if(!state.graph)return;const version=state.graph.graph_revision;
-    try{const result=await invoke('render_scene_graph_image',{...(id?{node_id:id}:{}),expected_graph_revision:version,width:1280});
+    try{const result=await request('/api/capabilities/render_scene_graph_image/invoke',{...(id?{node_id:id}:{}),expected_graph_revision:version,width:1280});
       if(version!==state.graph?.graph_revision)return;message('地图图像已生成。');const link=element('a','打开地图图像');link.href=result.artifact.uri;link.target='_blank';link.rel='noopener noreferrer';$('sceneGraphStatus').append(' ',link);
     }catch(error){message(error.message,true);if(error.status===409)schedule();}
   }

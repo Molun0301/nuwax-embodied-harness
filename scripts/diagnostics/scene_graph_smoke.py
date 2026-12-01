@@ -9,7 +9,7 @@ import statistics
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
-import uuid
+from urllib.parse import quote
 
 
 def run(base_url: str, output_dir: Path):
@@ -21,18 +21,16 @@ def run(base_url: str, output_dir: Path):
     def capability(name, arguments):
         result = request('/api/capabilities/' + name + '/invoke', {'arguments': arguments})
         return result.get('result', result)
+    names = ['get_map_overview', 'get_memory_item']
     tools = request('/api/agent/tools')['tools']
-    names = ['get_scene_graph', 'get_scene_graph_node', 'plan_scene_graph_route', 'render_scene_graph_image']
-    for name in names:
-        found = next(item for item in tools if item['descriptor']['name'] == name)
-        assert found['supported'] and found['runnable']
+    assert set(names) <= {item['name'] for item in tools}
     mcp = request('/mcp', {'jsonrpc': '2.0', 'id': 1, 'method': 'tools/list', 'params': {}})
-    assert all(name in json.dumps(mcp) for name in names)
-    graph = capability('get_scene_graph', {'limit': 500, 'kinds': ['region', 'passage', 'object']})
+    assert set(names) <= {item['name'] for item in mcp['result']['tools']}
+    graph = request('/api/memory/scene_graph?limit=500&kinds=region&kinds=passage&kinds=object')
     revision = graph['graph_revision']
     regions = [n for n in graph['nodes'] if n['kind'] == 'region']
     assert len(regions) >= 2
-    detail = capability('get_scene_graph_node', {'node_id': regions[0]['node_id'], 'expected_graph_revision': revision})
+    detail = request('/api/memory/scene_graph/' + quote(regions[0]['node_id']) + '?expected_graph_revision=' + quote(revision))
     assert detail['node']['properties']['boundary']['polygon_points']
     route = capability('plan_scene_graph_route', {'from_node_id': regions[0]['node_id'], 'to_node_id': regions[-1]['node_id'], 'expected_graph_revision': revision})
     assert route['graph_revision'] == revision and not route['executable'] and not route['navigation_checked']
@@ -42,18 +40,16 @@ def run(base_url: str, output_dir: Path):
     except HTTPError as exc:
         invalid_status = exc.code
     assert invalid_status == 409
-    request_id = 'scene_graph_smoke_' + uuid.uuid4().hex
-    receipt = request('/api/agent/invoke', {'request_id': request_id, 'tool_name': 'get_scene_graph', 'arguments': {'node_id': regions[0]['node_id'], 'hops': 2, 'limit': 50}})
-    assert receipt['delivery_state'] == 'recorded' and receipt['error'] is None
-    full = request('/api/agent/calls/' + request_id + '/result')
-    assert revision in json.dumps(full)
+    receipt = request('/api/agent/invoke', {'tool_name': 'get_map_overview', 'arguments': {}})
+    assert receipt['graph_revision'] == revision
     image = capability('render_scene_graph_image', {'expected_graph_revision': revision, 'width': 1280})
-    metadata = request('/artifacts/' + image['artifact']['artifact_id'] + '/meta')
-    assert revision in json.dumps(metadata) and image['image_is_new_observation'] is False
+    assert image['graph_revision'] == revision and image['image_is_new_observation'] is False
+    with urlopen(base_url.rstrip('/') + image['artifact']['uri'], timeout=30) as response:
+        assert response.read(8) == b'\x89PNG\r\n\x1a\n'
     times = []
     for _ in range(5):
         start = time.perf_counter()
-        current = capability('get_scene_graph', {'limit': 100})
+        current = request('/api/memory/scene_graph?limit=100')
         times.append(time.perf_counter() - start)
         assert current['graph_revision'] == revision
     report = {'base_url': base_url, 'tools_discovered': names, 'mcp_discovery': True, 'agent_actual_call': receipt,

@@ -4,7 +4,7 @@
    物品从 console.js 迁出：按空间证据筛选与搜索、记忆摘要、详情字段、在地图中查看（二维自由视角居中并高亮）、
    走到它附近（物品列表给出的 approach_pose：看到它时机器人所在、面朝它的位置，navigate_to_pose 直接去）；数据与标记在舞台 items。
    区域“导航到这里”：去区域的第一个巡检位置（没有就入口位置），不要求区域有名字。
-   节点详情从 scene-graph.js 迁出：get_scene_graph_node、关联节点、设为起点与查询路径（plan_scene_graph_route）、局部图像。
+   节点详情从 scene-graph.js 迁出：节点读取、关联节点、设为起点与查询路径（plan_scene_graph_route）、局部图像。
    舞台点选物品、聚合、区域与节点时由监控页调用 show({pick}) 打开对应详情。 */
 import { h, icon, toast } from '/static/shared/neh-ui.js';
 import { REGION_STATUS } from '../stage/regions.js';
@@ -423,7 +423,7 @@ export function mountSemantic(root, ctx) {
     const version = graph.graph?.graph_revision, token = ++state.nodeToken;
     state.nodeDetail = null;
     try {
-      const detail = await api.invoke('get_scene_graph_node', { node_id: id, expected_graph_revision: version });
+      const detail = await api.json('/api/memory/scene_graph/' + encodeURIComponent(id) + '?expected_graph_revision=' + encodeURIComponent(version));
       if (token !== state.nodeToken || graph.graph?.graph_revision !== detail.graph_revision) return;
       state.nodeDetail = detail;
     } catch (error) {

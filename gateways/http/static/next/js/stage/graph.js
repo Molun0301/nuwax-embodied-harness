@@ -1,4 +1,4 @@
-/* 关系图：从原控制台 scene-graph.js 迁出读取、布局与绘制（get_scene_graph、力导向或按地图位置排布、SVG 节点与连线、
+/* 关系图：从原控制台 scene-graph.js 迁出读取、布局与绘制（读取关系图、力导向或按地图位置排布、SVG 节点与连线、
    二维“区域连接”叠加、三维图层），行为不变。关系图在新控制台是一个视图（占满舞台），节点详情、路径查询在 P3 语义面板，
    这里只提供选择回调。
    改正：原来判断关系图是否属于当前地图时比较 source_name、source_epoch、update_sequence，地图绑定里没有这些字段，
@@ -34,7 +34,7 @@ export function createGraph({ api, stream, svg, binding, mode, requestDraw, onSe
     const generation = state.generation, scope = scopeKey(binding());
     state.request = (async () => {
       try {
-        const graph = await api.invoke('get_scene_graph', { limit: 500, kinds: ['region', 'passage', 'object'] });
+        const graph = await api.json('/api/memory/scene_graph?limit=500&kinds=region&kinds=passage&kinds=object');
         // 只在换了地图时作废；同一地图内容更新期间读到的结果照常采用。
         if (scopeKey(binding()) !== scope) return;
         const b = binding();

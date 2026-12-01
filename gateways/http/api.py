@@ -4,7 +4,7 @@ import asyncio
 import json
 import struct
 from contextlib import asynccontextmanager
-from typing import Dict, Optional, Any
+from typing import Dict, List, Optional, Any
 
 from fastapi import APIRouter, Query, BackgroundTasks
 from fastapi import Request
@@ -477,7 +477,7 @@ def build_http_router(runtime: Platform, access_manager: GatewayAccessManager) -
 
     @router.get("/api/navigation/semantic_context")
     def api_navigation_semantic_context(request: Request):
-        return _invoke_capability(request, "get_navigation_semantic_context", {})
+        return {"navigation_semantic_context": to_jsonable(runtime.memory.get_navigation_semantic_context())}
 
     @router.post("/api/navigation/cancel")
     async def api_navigation_cancel(request: Request):
@@ -535,15 +535,22 @@ def build_http_router(runtime: Platform, access_manager: GatewayAccessManager) -
         map_name: Optional[str] = None,
         review_status: Optional[str] = None,
     ) -> Dict[str, Any]:
-        arguments: Dict[str, Any] = {"limit": limit}
-        for key, value in {
-            "scene_space_id": scene_space_id,
-            "map_name": map_name,
-            "review_status": review_status,
-        }.items():
-            if value is not None:
-                arguments[key] = value
-        return _invoke_capability(request, "list_scene_spaces", arguments)
+        spaces = runtime.memory.list_scene_spaces(limit=limit, map_name=map_name,
+            scene_space_ids=[scene_space_id] if scene_space_id else None,
+            review_statuses=[review_status] if review_status else None)
+        return {"scene_spaces": to_jsonable(spaces), "memory_summary": to_jsonable(runtime.memory.get_summary())}
+
+    @router.get("/api/memory/semantic_map")
+    def api_semantic_map():
+        return runtime.scene_mapping.get_map()
+
+    @router.get("/api/memory/scene_graph")
+    def api_scene_graph(limit: int = Query(100, ge=1, le=500), kinds: Optional[List[str]] = Query(None)):
+        return runtime.scene_mapping.graph.query(kinds=kinds, limit=limit)
+
+    @router.get("/api/memory/scene_graph/{node_id}")
+    def api_scene_graph_node(node_id: str, expected_graph_revision: Optional[str] = None):
+        return runtime.scene_mapping.graph.node(node_id=node_id, expected_graph_revision=expected_graph_revision)
 
     @router.get("/api/memory/scene_spaces/query")
     def api_memory_scene_spaces_query(
@@ -555,23 +562,15 @@ def build_http_router(runtime: Platform, access_manager: GatewayAccessManager) -
         review_status: Optional[str] = None,
         max_distance_m: Optional[float] = None,
     ) -> Dict[str, Any]:
-        arguments: Dict[str, Any] = {
-            "query": query,
-            "limit": limit,
-            "similarity_threshold": similarity_threshold,
-        }
-        for key, value in {
-            "map_name": map_name,
-            "review_status": review_status,
-            "max_distance_m": max_distance_m,
-        }.items():
-            if value is not None:
-                arguments[key] = value
-        return _invoke_capability(request, "query_scene_spaces", arguments)
+        from contracts.memory import MemoryPayloadFilter
+        filters = MemoryPayloadFilter(map_name=map_name, review_statuses=[review_status] if review_status else [],
+                                      max_distance_m=max_distance_m or None)
+        return {"query_result": to_jsonable(runtime.memory.query_scene_spaces(
+            query, similarity_threshold=similarity_threshold, limit=limit, payload_filter=filters))}
 
     @router.get("/api/memory/scene_spaces/{scene_space_id}")
     def api_memory_scene_space(scene_space_id: str, request: Request) -> Dict[str, Any]:
-        return _invoke_capability(request, "get_scene_space", {"scene_space_id": scene_space_id})
+        return {"scene_space": to_jsonable(runtime.memory.get_scene_space(scene_space_id))}
 
     @router.get("/artifacts/{artifact_id}/meta")
     def api_artifact_meta(artifact_id: str, request: Request) -> Dict[str, Any]:

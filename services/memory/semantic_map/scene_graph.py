@@ -3,13 +3,14 @@ from __future__ import annotations
 
 import threading
 import uuid
-from collections import defaultdict, deque
+from collections import Counter, defaultdict, deque
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from contracts.base import utc_now
 from contracts.scene_graph import SceneGraphEdge, SceneGraphNode, SceneGraphSnapshot
+from core import clock
 from core.errors import GatewayError
 from services.memory.semantic_map.scene_graph_geometry import build_scene_graph_geometry
 from services.memory.semantic_map.scene_mapping_state import same_scope
@@ -252,6 +253,61 @@ class SceneGraphService:
             boundary = row["properties"].pop("boundary")
             row["properties"]["bounds"] = {key: boundary.get(key) for key in ("min_corner", "max_corner", "area_m2")}
         return row
+
+    def overview(self, *, include_image=False):
+        """用关系图已有的分区编号与连接口生成简短的地图说明。"""
+        state = self.memory.geometry.snapshot()
+        if state is None or not state.map_name or self.memory.geometry.latest_map() is None:
+            name = state.map_name if state else ""
+            return {"map_name": name, "summary": f"{name or '当前'}暂无可读的占据地图。",
+                    "rooms": [], "current_room": None, "room_count": 0, "truncated": False}
+        capture, index = self._capture()
+        nodes = index.nodes
+        regions = [node for node in nodes.values() if node.kind == "region"]
+        counts = defaultdict(Counter)
+        for node in nodes.values():
+            if node.kind == "object":
+                counts[node.properties["region_id"]][node.properties["label"]] += 1
+        pose = self.memory.geometry.pose()
+        current = None
+        if (pose and pose.frame_id == capture["binding"]["frame_id"] and state.can_navigate
+                and -1 <= (clock.source_now_ns() - pose.timestamp_ns) / 1e9 <= 2):
+            current = index.geometry.region_at({"x": pose.x, "y": pose.y, "z": pose.z})
+        current_code = nodes[current].properties["display_code"] if current else None
+        map_name = capture["library_name"]
+        status = {"mapping": "建图中", "exploring": "探索中", "localized": "已定位",
+                  "loaded": "已加载"}.get(state.phase.value, state.phase.value)
+        lines = [f"地图 {map_name[:50]}（{status}），共 {len(regions)} 个区域、"
+                 f"{index.snapshot.coverage['object_count']} 件物品。当前区域 {current_code or '未知'}。"]
+        rooms = []
+        for node in sorted(regions, key=lambda n: n.node_id != current):
+            code = node.properties["display_code"]
+            exits = sorted({nodes[other].properties["display_code"] for other, _ in index.region_neighbors[node.node_id]})
+            objects = counts[node.node_id].most_common(4)
+            area = node.properties["boundary"]["area_m2"]
+            label = node.name[:28]
+            parts = [code, label]
+            if area is not None:
+                parts.append(f"约 {area:.0f} 平方米")
+            if objects:
+                parts.append("物品 " + "、".join(f"{key[:24]}×{n}" for key, n in objects))
+            if exits:
+                parts.append("通往 " + "、".join(exits[:8]) + (" 等" if len(exits) > 8 else ""))
+            line = "　".join(parts)
+            if sum(len(text) + 1 for text in lines) + len(line) > 675:
+                break
+            lines.append(line)
+            rooms.append({"id": node.record_id, "code": code, "name": label, "area_m2": area,
+                          "objects": dict(objects), "exits": exits[:8], "exit_count": len(exits)})
+        if len(rooms) < len(regions):
+            lines.append(f"另有 {len(regions) - len(rooms)} 个区域。")
+        result = {"map_name": map_name, "summary": "\n".join(lines), "current_room": current_code,
+                  "rooms": rooms, "room_count": len(regions), "truncated": len(rooms) < len(regions),
+                  "graph_revision": index.snapshot.graph_revision, "navigation_checked": False}
+        if include_image:
+            result["artifact"] = self.image(expected_graph_revision=index.snapshot.graph_revision)["artifact"]
+        self._assert_capture(capture)
+        return result
 
     def resolve_regions(self, selector):
         """采用场景图的当前名称、人工别名、区域标识和图上编号。"""

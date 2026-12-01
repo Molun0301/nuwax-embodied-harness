@@ -70,7 +70,7 @@ function clock(ts) {
 }
 
 export function mount(root, ctx) {
-  ctx.loadCss('/static/next/pages.css');
+  ctx.loadCss('/static/console/pages.css');
   root.classList.add('n-page--full', 'c-logs');
   const records = new Map();
   const rowNodes = new Map();

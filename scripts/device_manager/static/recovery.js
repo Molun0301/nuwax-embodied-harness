@@ -4,8 +4,7 @@ import { icon, h, setTheme, currentTheme, enter, fadeOnChange } from '/manager-a
 import { mountSystem, mountWizard, managerRequest } from '/manager-assets/shared/system-pages.js';
 import { mount as mountSettings } from '/manager-assets/shared/settings-editor.js';
 
-// 新控制台的预览入口；切换到正式入口后改为 /console。
-const CONSOLE_URL = '/console-next';
+const CONSOLE_URL = '/console';
 const BRAND = '<svg viewBox="0 0 64 64" aria-hidden="true"><rect width="64" height="64" rx="16"/><path d="M18 46V18l28 28V18"/></svg>';
 const app = document.getElementById('app');
 

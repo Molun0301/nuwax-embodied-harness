@@ -21,8 +21,8 @@ function baseline(camera, container) {
     node.marker.scale.setScalar(Math.max(.5, worldPerPixel * pixels / node.baseRadius) * (node.selected ? 1.5 : 1));
   }
 }
-assert.match(fs.readFileSync(`${js}/pointcloud3d.js`, 'utf8'), /scene-graph3d\.js\?v=20261013-graph-camera/);
-assert.match(fs.readFileSync(`${root}/gateways/http/static/console.html`, 'utf8'), /pointcloud3d\.js\?v=20261015-object-labels/);
+assert.match(fs.readFileSync(`${js}/pointcloud3d.js`, 'utf8'), /from '\.\/scene-graph3d\.js'/);
+assert.match(fs.readFileSync(`${root}/gateways/http/static/console/js/stage/mapview.js`, 'utf8'), /import\('\/static\/js\/pointcloud3d\.js'\)/);
 const results = [];
 for (const count of [100, 500]) {
   const layer = new SceneGraphLayer(new THREE.Scene());

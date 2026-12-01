@@ -61,7 +61,7 @@
     $('semanticRegionPanelToggle').setAttribute('aria-expanded', String(!panel.hidden));
     $('semanticRegionPanelToggle').classList.toggle('active', !panel.hidden);
     $('semanticRegionCount').textContent = state.data ? String(regions().length) : '';
-    const running = state.service?.running || state.service?.busy;
+    const running = state.service?.running || (state.service?.busy && !state.service?.partitioning);
     $('semanticRegionStart').hidden = Boolean(running);
     $('semanticRegionStop').hidden = !running;
     $('semanticRegionRefresh').disabled = state.busy || Boolean(state.task) || state.service?.enabled === false;
@@ -192,7 +192,7 @@
     });
     return state.request;
   }
-  function scheduleStatus(){clearTimeout(state.statusTimer);if(!state.disposed && interested() && (state.service?.running || state.service?.busy))state.statusTimer=setTimeout(()=>{if(document.visibilityState!=='hidden')load();else scheduleStatus();},10000);}
+  function scheduleStatus(){clearTimeout(state.statusTimer);if(!state.disposed && interested() && (state.service?.running || state.service?.partitioning || state.service?.busy))state.statusTimer=setTimeout(()=>{if(document.visibilityState!=='hidden')load();else scheduleStatus();},10000);}
   async function action(fn){if(state.busy)return;state.busy=true;ui();renderDetail();try{await fn();}catch(e){message(e.message || '操作未完成。',true);}finally{state.busy=false;ui();renderDetail();}}
   function contextChanged(){
     const current=window.__nuwaxMapBinding?.();const key=bindingKey(current)+':'+Boolean(current?.available);

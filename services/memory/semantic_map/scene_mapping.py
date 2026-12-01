@@ -71,6 +71,7 @@ class SceneMappingService:
         self._run_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread = None
+        self._background_naming = False
         self._closed = False
         self._cancellations = set()
         self._active_jobs = 0
@@ -97,11 +98,12 @@ class SceneMappingService:
                 previous = self.config
                 thread = self._thread
                 running = thread is not None and thread.is_alive() and not self._stop.is_set()
-                should_run = config.enabled and (running or (not previous.enabled and config.auto_start))
+                should_run = config.enabled and (running or not previous.enabled)
+                name_regions = self._background_naming if running else config.auto_start
                 backend_changed = any(getattr(config, name) != getattr(previous, name) for name in (
                     "backend", "base_url", "model", "api_key", "api_key_file", "extra_body", "timeout_sec"))
                 backend = self._backend if config.enabled and not backend_changed else None
-                if should_run and backend is None:
+                if should_run and name_regions and backend is None:
                     backend = self._build_backend(config)
                 self.stop(wait_sec=0)
             if thread is not None:
@@ -119,15 +121,17 @@ class SceneMappingService:
                         doorway_width_m=config.doorway_width_m, max_cells=config.max_cells)
                     self.graph.apply_segmentation(self._segmenter, config.max_cells)
                 if should_run:
-                    self.start()
+                    self.start(name_regions=name_regions)
 
     def capture(self):
         return self.memory.capture_scene_mapping_state()
 
     def status(self) -> Dict[str, Any]:
         with self._lock:
+            worker_running = self._thread is not None and self._thread.is_alive()
             return {"enabled": self.config.enabled,
-                    "running": self._thread is not None and self._thread.is_alive(),
+                    "running": worker_running and self._background_naming,
+                    "partitioning": worker_running and not self._background_naming,
                     "busy": self._active_jobs > 0, "stop_requested": self._stop.is_set(),
                     "backend": self.config.backend, "model": self.config.model,
                     "credential_configured": bool(self.config.api_key_file if self.config.backend == "openai_vision"
@@ -137,21 +141,25 @@ class SceneMappingService:
                     "last_result": self._last_result,
                     "model_loaded_in_gateway": False, "closed": self._closed}
 
-    def start(self) -> Dict[str, Any]:
+    def start(self, *, name_regions=True) -> Dict[str, Any]:
         with self._lifecycle_lock, self._lock:
             if not self.config.enabled:
                 raise GatewayError("语义建图尚未在设置中启用。", error_code="scene_mapping_disabled", http_status=409)
             if self._closed:
                 raise GatewayError("语义服务已经关闭。", error_code="scene_mapping_closed", http_status=409)
-            if self._thread is not None and self._thread.is_alive():
-                if self._stop.is_set():
-                    raise GatewayError("上一次语义处理仍在停止。", error_code="scene_mapping_stopping", http_status=409)
+            worker_running = self._thread is not None and self._thread.is_alive()
+            if worker_running and self._stop.is_set():
+                raise GatewayError("上一次语义处理仍在停止。", error_code="scene_mapping_stopping", http_status=409)
+            if name_regions:
+                try:
+                    self._get_backend()
+                except GatewayError as exc:
+                    self._last_error = {"code": exc.error_code, "message": "模型后端配置未就绪。"}
+                    raise
+                self._background_naming = True
+            if worker_running:
                 return self.status()
-            try:
-                self._get_backend()
-            except GatewayError as exc:
-                self._last_error = {"code": exc.error_code, "message": "模型后端配置未就绪。"}
-                raise
+            self._background_naming = name_regions
             self._stop.clear()
             self._thread = threading.Thread(target=self._loop, name="semantic-map-worker", daemon=True)
             self._thread.start()
@@ -167,7 +175,7 @@ class SceneMappingService:
             if thread is not None and thread is not threading.current_thread():
                 thread.join(timeout=wait_sec)
             status = self.status()
-            status["stop_pending"] = status["running"] or status["busy"]
+            status["stop_pending"] = status["running"] or status["partitioning"] or status["busy"]
             return status
 
     def close(self) -> None:
@@ -187,7 +195,8 @@ class SceneMappingService:
     def _loop(self) -> None:
         while not self._stop.is_set():
             try:
-                self.run_once(background=True)
+                if self.memory.geometry.latest_map() is not None:
+                    self.run_once(background=True, name_regions=self._background_naming)
             except Exception as exc:
                 with self._lock:
                     # 不回显服务端响应、请求内容或带密钥的底层错误。
@@ -230,18 +239,18 @@ class SceneMappingService:
             bound.append(prepared)
         return bound
 
-    def _refresh_regions(self, ensure_active, expected_capture=None):
+    def _refresh_regions(self, ensure_active, expected_capture=None, *, include_decision_inputs=True):
         try:
-            return self._refresh_regions_once(ensure_active, expected_capture)
+            return self._refresh_regions_once(ensure_active, expected_capture, include_decision_inputs=include_decision_inputs)
         except GatewayError as error:
             if error.error_code != "scene_map_changed":
                 raise
             # 分割期间地图内容变化，仅重新捕获并分割一次。
             ensure_active()
-            return self._refresh_regions_once(ensure_active, expected_capture)
+            return self._refresh_regions_once(ensure_active, expected_capture, include_decision_inputs=include_decision_inputs)
 
-    def _refresh_regions_once(self, ensure_active, expected_capture=None):
-        capture = self.memory.capture_scene_mapping_state()
+    def _refresh_regions_once(self, ensure_active, expected_capture=None, *, include_decision_inputs=True):
+        capture = self.memory.capture_scene_mapping_state(include_decision_inputs=include_decision_inputs)
         if expected_capture is not None and not same_scope(capture["binding"], expected_capture["binding"]):
             raise GatewayError("受理后的地图已改变。", error_code="scene_scope_changed", http_status=409)
         regions = self._segmenter.segment(capture["grid"], map_name=capture["library_name"],
@@ -410,7 +419,8 @@ class SceneMappingService:
         return result
 
 
-    def run_once(self, *, apply_labels: Optional[bool] = None, cancel_check=None, background=False, expected_capture=None) -> Dict[str, Any]:
+    def run_once(self, *, apply_labels: Optional[bool] = None, cancel_check=None, background=False,
+                 expected_capture=None, name_regions=True) -> Dict[str, Any]:
         if not self.config.enabled:
             raise GatewayError("语义建图未启用。", error_code="scene_mapping_disabled", http_status=409)
         with self._lock:
@@ -442,7 +452,18 @@ class SceneMappingService:
             ensure()
             if not self.config.enabled:
                 raise GatewayError("语义建图未启用。", error_code="scene_mapping_disabled", http_status=409)
-            capture, spaces = self._refresh_regions(ensure, expected_capture=expected_capture)
+            capture, spaces = self._refresh_regions(ensure, expected_capture=expected_capture,
+                                                    include_decision_inputs=name_regions)
+            if not name_regions:
+                response = {"map_binding": capture["binding"], "region_count": len(spaces),
+                            "summary": f"已划分 {len(spaces)} 个区域。", "completed": True}
+                self._publish_map()
+                with self._lock:
+                    self._cycles += 1
+                    self._last_result = response
+                    self._last_finished_at = utc_now().isoformat()
+                    self._last_error = None
+                return response
             applied, processed, label_candidates, skipped, failures = [], [], [], [], []
             adopting = self.config.auto_apply if apply_labels is None else apply_labels
             policy_inputs = self._naming_policy_inputs(adopting)

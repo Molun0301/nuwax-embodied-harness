@@ -545,7 +545,7 @@ def build_http_router(runtime: Platform, access_manager: GatewayAccessManager) -
         return runtime.scene_mapping.get_map()
 
     @router.get("/api/memory/scene_graph")
-    def api_scene_graph(limit: int = Query(100, ge=1, le=500), kinds: Optional[List[str]] = Query(None)):
+    def api_scene_graph(limit: int = 100, kinds: Optional[List[str]] = Query(None)):
         return runtime.scene_mapping.graph.query(kinds=kinds, limit=limit)
 
     @router.get("/api/memory/scene_graph/{node_id}")

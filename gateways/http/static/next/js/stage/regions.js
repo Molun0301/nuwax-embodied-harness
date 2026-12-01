@@ -1,4 +1,4 @@
-/* 语义区域图层：从原控制台 semantic-map.js 迁出数据与绘制部分（读取 get_semantic_map 与语义后台状态、随
+/* 语义区域图层：从原控制台 semantic-map.js 迁出数据与绘制部分（读取区域边界 与语义后台状态、随
    memory.scene_spaces 更新、按当前地图绑定过滤、二维绘制与点选、三维图层），行为不变；区域列表、详情、命名与
    识别启停是 P3 语义面板的内容，这里只提供数据与选择接口。
    显示：语义地图视图里整块着色并写名称；2D、3D 视图里由图层“语义区域”控制（默认打开），画虚线轮廓与名称；
@@ -79,7 +79,7 @@ export function createRegions({ api, stream, binding, mode, requestDraw }) {
     if (state.request || !binding()?.available) return state.request;
     const generation = state.generation, version = state.streamVersion, scope = scopeKey(binding());
     state.request = (async () => {
-      const results = await Promise.allSettled([api.invoke('get_scene_mapping_status'), api.invoke('get_semantic_map')]);
+      const results = await Promise.allSettled([api.invoke('get_scene_mapping_status'), api.json('/api/memory/semantic_map')]);
       // 只在换了地图时作废；同一地图内容更新期间读到的结果照常采用（设备忙、地图更新快时不会一直读不到）。
       if (scopeKey(binding()) !== scope) return;
       if (results[0].status === 'fulfilled') state.service = results[0].value;

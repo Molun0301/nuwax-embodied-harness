@@ -177,7 +177,7 @@
     const mapName = window.__nuwaxMapBinding?.().map_name;
     const [locations, spaces] = await Promise.allSettled([
       fetch('/api/memory/locations?limit=500').then(response => response.json()),
-      invoke('list_scene_spaces', mapName ? {limit: 500, map_name: mapName} : {limit: 500}),
+      fetch('/api/memory/scene_spaces?limit=500' + (mapName ? '&map_name=' + encodeURIComponent(mapName) : '')).then(response => response.json()),
     ]);
     for (const item of locations.value?.locations || []) [item.name, ...(item.aliases || [])].forEach(name => name && names.add(name));
     for (const item of spaces.value?.scene_spaces || []) [item.primary_label, ...(item.human_aliases || [])].forEach(name => name && names.add(name));

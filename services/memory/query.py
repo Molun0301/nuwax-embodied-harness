@@ -476,7 +476,11 @@ class QueryMixin:
             return (MemoryRecordKind.SCENE_SPACE.value, candidate.scene_space.scene_space_id)
         return (candidate.record_kind.value, candidate.point.point_id)
 
-    def _query_records(self, query, *, allowed_record_kinds, similarity_threshold, limit, payload_filter=None, query_scope='mixed', grounding_plan=None, include_non_direct_navigation_candidates=False, include_removed_instances=True):
+    def search_records(self, query, *, kinds, limit, payload_filter, position_filter=None):
+        return self._query_records(query, allowed_record_kinds=kinds, similarity_threshold=.25, limit=limit,
+            payload_filter=payload_filter, position_filter=position_filter, include_removed_instances=False)
+
+    def _query_records(self, query, *, allowed_record_kinds, similarity_threshold, limit, payload_filter=None, query_scope='mixed', grounding_plan=None, include_non_direct_navigation_candidates=False, include_removed_instances=True, position_filter=None):
         from types import SimpleNamespace
         from services.memory.store import MODELS
         normalized = self._normalize_text(query)
@@ -514,6 +518,8 @@ class QueryMixin:
                         contributions = {name:provider.cosine_similarity(query_vector,np.frombuffer(value,dtype='<f4'))
                             for (name,(provider,query_vector)),value in zip(vectors.items(),row[4:]) if value is not None}
                         target_pose = Pose.model_validate(fields['score_pose']) if fields.get('score_pose') else None
+                        if position_filter and not position_filter(kind, identity, target_pose):
+                            continue
                         spatial_score,_ = self._compute_spatial_score(current_pose,target_pose)
                         timestamp = datetime.fromisoformat(fields['score_timestamp'].replace('Z','+00:00'))
                         recency_score = self._compute_recency_score(timestamp)
@@ -537,6 +543,8 @@ class QueryMixin:
                         continue
                     payload = {**record.metadata,**self._record_payload('instance',record)}
                     point = SimpleNamespace(point_id=identity,record_kind=MemoryRecordKind.OBJECT_INSTANCE.value,payload=payload,vectors={})
+                    if position_filter and not position_filter('instance', identity, record.pose):
+                        continue
                     if not self._filter_record(record,point,payload_filter):
                         continue
                     if not include_removed_instances and record.lifecycle_state == InstanceLifecycleState.REMOVED:

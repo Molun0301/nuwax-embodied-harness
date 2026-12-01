@@ -535,3 +535,81 @@ def test_public_refresh_deadline_while_waiting_does_not_adopt_later(setup):
         assert all(space.primary_label is None for space in setup.memory.records('scene_space'))
     finally:
         release.set();platform.tasks.shutdown();events.shutdown();setup.service.stop(wait_sec=2)
+
+
+def test_agent_memory_overview_search_and_detail_share_region(setup):
+    from gateways.capabilities.memory_queries import get_memory_item, search_memory
+
+    entry = remember(setup, 2)
+    setup.service.run_once(apply_labels=False)
+    overview = setup.service.graph.overview(include_image=True)
+    room, = overview["rooms"]
+    assert overview["current_room"] == room["code"]
+    assert len(overview["summary"]) <= 700
+    assert overview["artifact"]["metadata"]["graph_revision"] == overview["graph_revision"]
+    runtime = SimpleNamespace(memory=setup.memory, geometry_state=setup.view, scene_mapping=setup.service)
+    result = search_memory(runtime, {"query": "电脑", "kind": "scene", "room": room["code"],
+                                     "near": {"x": 2., "y": 2., "radius_m": .2}})
+    assert [item["id"] for item in result["items"]] == [entry.memory_id]
+    assert result["images"][0].artifact_id == entry.artifact_ids[0]
+    assert not search_memory(runtime, {"query": "电脑", "near": {"x": 9., "y": 9., "radius_m": .2}})["items"]
+    assert get_memory_item(runtime, {"id": entry.memory_id})["record"] == entry
+    assert get_memory_item(runtime, {"id": room["id"]})["record"].scene_space_id == room["id"]
+
+
+@pytest.mark.parametrize("cloud_version,has_position", [(7, True), (8, False), (None, False)])
+def test_recall_persists_historical_evidence_and_uses_only_matching_cloud(setup, cloud_version, has_position):
+    from contracts.geometry import Transform
+    from contracts.image import CameraInfo
+    from contracts.perception import BoundingBox2D, Detection2D
+    from core.state_store import StateStore
+    from services.perception.base import DetectionBundle, DetectorBackendSpec
+    from services.perception.detectors import DetectorPipeline
+    from services.perception.service import PerceptionService
+
+    spec = DetectorBackendSpec("fixture", "yolo_world", metadata={
+        "supports_dynamic_vocabulary": True, "dynamic_class_metadata_keys": ["target_classes"]})
+
+    def detect(frame, camera):
+        assert frame.metadata["target_classes"] == ["refrigerator"]
+        return DetectionBundle((Detection2D(label="refrigerator", score=.9,
+            bbox=BoundingBox2D(x_px=0, y_px=0, width_px=8, height_px=8)),),
+            metadata={"class_prompt_applied": True})
+
+    entry = remember(setup)
+    photo = setup.memory.read_photo(entry.artifact_ids[0])
+    camera = CameraInfo(camera_id="front", frame_id="camera", width_px=8, height_px=8, fx=8., fy=8., cx=4., cy=4.)
+    edge = Transform(parent_frame_id="base_link", child_frame_id="camera")
+    pose = entry.pose.model_copy(update={"session_id": 7, "source_timestamp_ns": 12345})
+    metadata = dict(entry.metadata)
+    if cloud_version is not None:
+        metadata["keyframe_calibration"] = {"camera_info": camera.model_dump(mode="json"),
+                                            "camera_transform": edge.model_dump(mode="json")}
+    entry = entry.model_copy(update={"pose": pose, "metadata": metadata})
+    setup.memory.write(lambda store: store.put("memory", entry))
+    points = np.array([[2+(index-3)*.05, 2., 2.] for index in range(7)])
+
+    def cloud(lower, upper):
+        return points, cloud_version, 0
+
+    service = PerceptionService(provider_owner=None, artifact_service=None, state_store=StateStore(),
+        detector_pipeline=DetectorPipeline((SimpleNamespace(spec=spec, detect=detect),)),
+        geometry_client=SimpleNamespace(get_dense_cloud_region=cloud))
+    try:
+        detected = service.detect_keyframe(photo, entry, "refrigerator", detector_backend_name="fixture")
+        assert service.get_latest_perception() is None
+        state = setup.view.snapshot()
+        kwargs = {"query": "refrigerator", "state": state, "cancel_check": lambda: None}
+        saved, = setup.memory.record_keyframe_recall(entry, detected, **kwargs)
+        assert saved.source_memory_id == entry.memory_id and saved.artifact_ids == entry.artifact_ids
+        assert saved.timestamp == pose.timestamp
+        assert saved.metadata["observation_only"] is not has_position
+        if has_position:
+            assert saved.pose.position.z == pytest.approx(2.)
+        else:
+            assert saved.pose == pose
+        assert setup.memory.record_keyframe_recall(entry, detected, **kwargs) == (saved,)
+        assert setup.memory.records("observation") == (saved,)
+        assert not setup.memory.records("instance")
+    finally:
+        service.close()

@@ -6,6 +6,7 @@ import threading
 import time
 
 from core.errors import GatewayError
+from gateways.agent.tools import resolve_agent_call, tool_catalog
 from gateways.agent.feedback import TERMINAL_STATES, task_record
 from gateways.invoke import invoke
 from gateways.serialization import to_jsonable
@@ -28,15 +29,10 @@ class AgentToolService:
                 "task_retention": "in_memory"}
 
     def list_tools(self) -> dict:
-        return {"tools": [{"name": cap.name, "description": cap.description,
-                           "inputSchema": cap.input_schema, "kind": cap.kind}
-                          for cap in self.platform.capabilities.agent_tools(
-                              self.platform.robot.manifest.robot_name)]}
+        return {"tools": tool_catalog(self.platform)}
 
     def invoke(self, tool_name: str, arguments: dict) -> dict:
-        names = {cap.name for cap in self.platform.capabilities.agent_tools(self.platform.robot.manifest.robot_name)}
-        if tool_name not in names:
-            raise GatewayError("未知智能体工具。", error_code="unknown_capability", http_status=404)
+        tool_name, arguments = resolve_agent_call(self.platform, tool_name, arguments)
         return to_jsonable(invoke(self.platform, tool_name, arguments, "agent"))
 
     def list_tasks(self, limit: int = 50) -> dict:

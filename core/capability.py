@@ -24,6 +24,7 @@ class Capability:
     group_icon: str = ""
     # 调用参数 timeout_sec 是否覆盖任务期限。
     timeout_from_args: bool = True
+    core_tool: bool = True
 
 
 class CapabilityTable:

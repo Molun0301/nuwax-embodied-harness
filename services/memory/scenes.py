@@ -129,6 +129,16 @@ class ScenesMixin:
         vision = self._collect_scene_vision_tags(context.scene_summary) if context is not None else []
         captured = self._semantic_builder.build(self.current_grid(), map_name=map_name)
         projected = self._projector.project(context, current_pose=pose, map_context=captured, frame_tree=frame_tree) if context is not None and pose is not None else ()
+        calibration = {}
+        if context is not None and context.camera_info is not None and frame_tree is not None:
+            camera = context.camera_info
+            edge = next((t for t in frame_tree.transforms if t.child_frame_id == camera.frame_id
+                         and t.authority == "calibration_static"), None)
+            if edge is not None:
+                calibration["keyframe_calibration"] = {
+                    "camera_info": camera.model_dump(mode="json"), "camera_transform": edge.model_dump(mode="json"),
+                    "self_body_region": context.metadata.get("detection_metadata", {}).get("self_body_region"),
+                }
         entry = SemanticMemoryEntry(memory_id=build_memory_id('scene'),
             kind=MemoryRecordKind.NOTE if linked_location is not None else MemoryRecordKind.SCENE,
             title=title, summary=summary_override or headline or title,
@@ -136,7 +146,7 @@ class ScenesMixin:
             pose=pose, map_name=map_name, observation_id=source.observation.observation_id,
             perception_headline=headline, artifact_ids=list(source.observation.artifact_ids),
             metadata={**(self._build_scene_memory_metadata(context) if context is not None else {}),
-                'camera_id': source.camera_id, 'visual_labels': labels, 'vision_tags': vision, **dict(metadata or {})})
+                'camera_id': source.camera_id, 'visual_labels': labels, 'vision_tags': vision, **dict(metadata or {}), **calibration})
 
         def save(store):
             if (store is None or store.name != map_name) and entry.metadata.get("source") == "perception_video_runtime":
@@ -147,6 +157,44 @@ class ScenesMixin:
             value = entry.model_copy(update={'pose': corrected, 'artifact_ids': photos, 'metadata': {**entry.metadata, 'photo_refs': [self.photo_ref(identity, library_name=map_name).model_dump(mode='json') for identity in photos]}})
             return self._save_scene_record(store, value, context=context,
                                            projected=prepared_observations, captured=captured, photos=photos)
+        return self.write(save)
+
+    def record_keyframe_recall(self, entry, detected, *, query, state, cancel_check):
+        """保留历史检测时间和照片，写观察事件，不更新当前实例。"""
+        context, frame_tree = detected
+        captured = self._semantic_builder.build(self.current_grid(), map_name=entry.map_name)
+        projected = self._projector.project(context, current_pose=entry.pose, map_context=captured, frame_tree=frame_tree)
+        stamp = context.timestamp
+
+        def save(store):
+            cancel_check()
+            self._require_library(store, entry.map_name)
+            current = self.geometry_state.snapshot()
+            if current is None or (current.map_name, current.session_id) != (state.map_name, state.session_id):
+                raise GatewayError("回查期间地图已切换。", error_code="scene_map_changed", http_status=409)
+            previous = tuple(event for event in store.model_map("observation").values()
+                             if event.source_memory_id == entry.memory_id
+                             and event.metadata.get("keyframe_query") == query)
+            if previous:
+                return previous
+            observer, observations = self._prepare_map_sample(store, entry.pose, projected)
+            events = []
+            for index, detection in enumerate(context.observation.detections_2d):
+                item = observations[index] if observations else None
+                attributes = item.attributes if item is not None else detection.attributes
+                only_observer = item is None or bool(attributes.get("observation_only"))
+                pose = observer if only_observer else item.pose
+                event = ObservationEvent(event_id=build_observation_event_id("keyframe_recall", timestamp=stamp),
+                    timestamp=stamp, title=f"关键帧中看到 {query}", summary=f"拍摄于 {stamp.isoformat()}。",
+                    camera_id=context.camera_id, pose=pose, frame_id=pose.frame_id if pose is not None else None,
+                    map_name=store.name, source_memory_id=entry.memory_id, source_observation_id=entry.observation_id,
+                    artifact_ids=[entry.artifact_ids[0]], visual_labels=[query],
+                    metadata={**attributes, "keyframe_query": query, "observation_only": only_observer,
+                              "confidence": detection.score, "bbox": detection.bbox.model_dump(mode="json"),
+                              "observer_body_pose": observer.model_dump(mode="json") if observer is not None else None})
+                events.append(store.put("observation", event))
+            return tuple(events)
+
         return self.write(save)
 
     def _save_scene_record(self, store, value, *, context, projected, captured, photos):

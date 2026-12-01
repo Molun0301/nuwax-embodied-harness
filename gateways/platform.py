@@ -88,6 +88,7 @@ class Platform:
 def build_platform(config) -> Platform:
     from contracts.artifacts import ArtifactRetentionPolicy
     from gateways.agent.service import AgentToolService
+    from gateways.agent.tools import CORE_TOOLS
     from gateways.capabilities import building, exploration, follow, maps, memory, manipulation, motion, navigation, perception as perception_caps, skills as skills_caps, system
     from gateways.capabilities.exploration import ExplorationControl
     from gateways.person_follow import GatewayPersonFollowBridge
@@ -127,7 +128,8 @@ def build_platform(config) -> Platform:
         (manipulation, "操作", "hand-grab"),
     ):
         for cap in module.CAPABILITIES:
-            platform.capabilities.register(replace(cap, group=group, group_icon=group_icon))
+            platform.capabilities.register(replace(
+                cap, group=group, group_icon=group_icon, core_tool=cap.name in CORE_TOOLS))
     platform.tasks = TaskRunner(platform)
     platform.agent_tools = AgentToolService(platform)
     home = os.environ.get("NUWAX_INSTALL_HOME", config.base_dir)

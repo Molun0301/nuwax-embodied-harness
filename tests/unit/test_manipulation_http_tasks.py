@@ -190,8 +190,12 @@ def test_real_mcp_catalog_and_execution_use_new_capability(device, runtime):
         assert "仅用于设备操作" in tool["description"]
         assert "仅设备操作" in timeout["description"]
         assert tool["inputSchema"]["properties"]["goal_mode"]["enum"] == ["pick", "place", "transfer"]
+        extended = client.post("/mcp", json={"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {"name": "discover_tools", "arguments": {"domain": "找目标"}}}).json()
+        extended_tools = extended["result"]["structuredContent"]["tools"]
+        assert {tool["name"] for tool in extended_tools} == {"explore_and_find_target", "inspect_target"}
         for name in ("find_target", "explore_and_find_target", "inspect_target"):
-            tool = next(item for item in catalog["result"]["tools"] if item["name"] == name)
+            tool = next(item for item in [*catalog["result"]["tools"], *extended_tools] if item["name"] == name)
             schema = tool["inputSchema"]
             assert "apple、nightstand" in schema["properties"]["query"]["description"]
             assert "可查询" in schema["properties"]["appearance_description"]["description"]
@@ -294,12 +298,11 @@ def test_pick_moves_to_nearest_station_and_persists_removal_then_place_writes_ob
     assert moved.metadata["moved_by_robot"] is True
     assert moved.metadata["moved_by_robot_task_id"] == picked.task_id
     assert moved.metadata["moved_by_robot_at"] == held["started_at"]
-    # 新调用者问物品位置时默认不再得到已搬走的原实例，显式要求时仍可查到。
-    def queried(arguments):
-        return {match.record_id for match in invoke(runtime, "query_semantic_memory",
-            {"query": "apple", "similarity_threshold": 0, **arguments}, "test")["query_result"].matches}
-    assert target.instance_id not in queried({})
-    assert target.instance_id in queried({"include_removed": True})
+    # 检索与按编号读取分别核对。搬走的原件不出现在位置搜索中，原记录仍可读。
+    found = invoke(runtime, "search_memory", {"query": "apple", "kind": "object"}, "test")
+    assert target.instance_id not in {item["id"] for item in found["items"]}
+    item = invoke(runtime, "get_memory_item", {"id": target.instance_id}, "test")
+    assert item["record"].lifecycle_state is InstanceLifecycleState.REMOVED
 
     video = runtime.perception.video_runtime
     calls = []
@@ -466,24 +469,28 @@ def test_mcp_encodes_artifacts_and_preserves_http_references(platform_factory, m
     monkeypatch.setattr(runtime.observation, "capture_observation", lambda **_: SimpleNamespace(
         image_artifact=camera, camera_id="cam", observation=SimpleNamespace(frame_id="optical", metadata={})))
 
+    from contracts.memory import SemanticMemoryEntry
+    from contracts.naming import build_memory_id
+
     library = runtime.memory.current_library
-    evidence = [runtime.memory.save_photo(build_artifact_id("test"), png, map_name=library) for _ in range(5)]
-    samples = [{"artifact_ids": [photo.artifact_id]} for photo in evidence]
-    space = {"map_name": library, "observation_samples": samples}
-    monkeypatch.setattr(runtime.memory, "get_scene_space", lambda _: space)
-    monkeypatch.setattr(runtime.scene_mapping.graph, "image", lambda **_: {"artifact": evidence[0]})
+    evidence = runtime.memory.save_photo(build_artifact_id("test"), png, map_name=library)
+    entry = SemanticMemoryEntry(memory_id=build_memory_id("scene"), title="证据", summary="现场照片",
+                                map_name=library, artifact_ids=[evidence.artifact_id])
+    runtime.memory.write(lambda store: store.put("memory", entry))
+    monkeypatch.setattr(runtime.scene_mapping.graph, "overview", lambda **_: {"artifact": evidence})
     with _client(runtime) as client:
         captured = _tool(client, "capture_image")
         image_block, = captured["content"][1:]
         assert image_block["mimeType"] == "image/jpeg"
         with Image.open(BytesIO(b64decode(image_block["data"]))) as image:
             assert image.size == (90, 45) and image.format == "JPEG"
-        scene = _tool(client, "get_scene_space", scene_space_id="room")
-        assert len(scene["content"][1:]) == len(scene["structuredContent"]["images"]) == 4
-        http = client.post("/api/agent/invoke", json={"tool_name": "get_scene_space",
-            "arguments": {"scene_space_id": "room"}}).json()
-        assert http == {"scene_space": space}
-        graph = _tool(client, "render_scene_graph_image")
+        scene = _tool(client, "get_memory_item", id=entry.memory_id)
+        assert len(scene["content"][1:]) == len(scene["structuredContent"]["images"]) == 1
+        http = client.post("/api/agent/invoke", json={"tool_name": "get_memory_item",
+            "arguments": {"id": entry.memory_id}}).json()
+        assert http["record"] == scene["structuredContent"]["record"]
+        assert http["images"][0]["uri"] == scene["structuredContent"]["images"][0]["uri"] == evidence.uri
+        graph = _tool(client, "get_map_overview", include_image=True)
         assert len(graph["content"][1:]) == 1
 
 

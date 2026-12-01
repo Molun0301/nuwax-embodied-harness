@@ -5,6 +5,7 @@ import asyncio
 from core import components
 from core.capability import Capability
 from core.errors import GatewayError
+from gateways.agent.tools import discover_tools
 from gateways.capabilities.common import rpc_errors, schema
 from gateways.invoke import stop_all_motion
 
@@ -63,7 +64,10 @@ CAPABILITIES = [
     Capability("get_active_tasks", "读取活动任务与最近终态任务。",
                schema({"history_limit": {"type": "integer", "minimum": 0}}), "query", active_tasks),
     Capability("list_capabilities", "列出当前机器人支持的能力。",
-               schema(), "query", list_capabilities),
+               schema(), "query", list_capabilities, agent_tool=False),
+    Capability("discover_tools", "列出扩展工具分组；传入分组名查看工具和参数，再用 call_extended_tool 调用。",
+               schema({"domain": {"type": "string", "description": "上次返回的分组名，例如地图、运动或跨楼层。省略时列出分组。"}}),
+               "query", discover_tools),
     Capability("get_task_status", "读取任务快照。", schema({"task_id": {"type": "string"}}, ("task_id",)),
                "query", task_status),
     Capability("wait_task", "等待任务终态，超时返回当前任务快照。",

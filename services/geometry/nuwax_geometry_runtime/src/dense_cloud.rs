@@ -18,6 +18,8 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     os::unix::fs::{FileExt, OpenOptionsExt},
     sync::Arc,
+    collections::VecDeque,
+    time::{Duration, Instant},
 };
 
 pub(crate) const MAX_ARCHIVE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -25,6 +27,8 @@ pub(crate) const CHUNK_POINTS: u32 = 65_536;
 const MAGIC: &[u8; 8] = b"NUWAXDC1";
 const MAX_HEADER_BYTES: usize = 65_536;
 const PAGE_POINTS: usize = 4096;
+const READER_LIMIT: usize = 8;
+const READER_AGE: Duration = Duration::from_secs(30);
 const INDEX_BLOCK_M: f64 = 1.6;
 const MAX_INDEX_ENTRIES: usize = 1_000_000;
 /// 撤销体素的半边（0.025 米）。Mid-360 在 10 米处的测距噪声约 2 厘米，更细的格子多存的是噪声。
@@ -107,6 +111,7 @@ pub(crate) struct DenseCloud {
     // 只供删除时跳过必不含可见删除键的页。
     filters: Vec<Box<[u64; FILTER_WORDS]>>,
     readers: DenseCloudReaders,
+    regions: VecDeque<(Instant, Arc<DenseRegion>)>,
     bounds_min: [f32; 3],
     bounds_max: [f32; 3],
 }
@@ -181,6 +186,7 @@ impl DenseCloud {
             subcells: HashMap::new(),
             filters: Vec::new(),
             readers: Default::default(),
+            regions: Default::default(),
             bounds_min: [f32::INFINITY; 3],
             bounds_max: [f32::NEG_INFINITY; 3],
         })
@@ -617,76 +623,59 @@ impl DenseCloud {
         self.readers.pin_read(latest, epoch, offset)
     }
 
-    /// 以可见归档点的顺序读取盒内点，偏移和总数均只计入盒内点。
-    pub fn read_region(
-        &self,
-        snapshot: &DenseSnapshot,
-        [min, max]: [[f64; 3]; 2],
-        offset: u64,
-        count: u32,
-    ) -> Result<(u64, Vec<u8>), String> {
-        if count == 0 {
-            return Err("完整点云分块位置或大小非法".into());
-        }
-        if !(0..3).all(|axis| {
-            min[axis] <= max[axis]
-                && min[axis] <= f64::from(snapshot.bounds_max[axis])
-                && f64::from(snapshot.bounds_min[axis]) <= max[axis]
-        }) {
-            return Ok((0, Vec::new()));
-        }
-        // 目录按原坐标索引。外扩一个单精度间隔，涵盖写入归档时舍入跨块的边界点。
-        let low = index_block(min.map(|v| f64::from((v as f32).next_down())));
-        let high = index_block(max.map(|v| f64::from((v as f32).next_up())));
-        let mut candidates: Vec<_> = match self.block_directory.pages_in_region(low, high) {
-            Some(pages) => pages.into_iter().collect(),
-            None => (0..snapshot.pages.len()).collect(),
+    /// 固定区域、点页与校正版本。相同归档纪元仍可追加，因此区域读者另外携带封存修订。
+    pub(crate) fn pin_region(
+        &mut self, latest: DenseSnapshot, expected: &str, bounds: [[f64; 3]; 2], correction_seq: u64,
+    ) -> Result<Arc<DenseRegion>, String> {
+        self.regions.retain(|(at, _)| at.elapsed() < READER_AGE);
+        let epoch = if expected.is_empty() {
+            format!("{}/{}/{}", latest.epoch, latest.revision, correction_seq)
+        } else {
+            expected.to_owned()
         };
-        candidates.sort_unstable();
-        let end = offset.saturating_add(u64::from(count.min(CHUNK_POINTS)));
-        let mut total = 0;
-        let mut output = Vec::new();
-        let mut bytes = vec![0; PAGE_POINTS * 12];
-        for index in candidates {
-            let Some(page) = snapshot.pages.get(index) else {
-                continue;
+        let region = if let Some(index) = self.regions.iter().position(|(_, region)| {
+            region.epoch == epoch && region.bounds == bounds
+        }) {
+            self.regions.remove(index).unwrap().1
+        } else if expected.is_empty() {
+            Arc::new(self.capture_region(latest, epoch, bounds, correction_seq))
+        } else {
+            return Err("DENSE_CLOUD_SOURCE_CHANGED".into());
+        };
+        self.regions.push_back((Instant::now(), Arc::clone(&region)));
+        if self.regions.len() > READER_LIMIT {
+            self.regions.pop_front();
+        }
+        Ok(region)
+    }
+
+    fn capture_region(&self, snapshot: DenseSnapshot, epoch: String, bounds: [[f64; 3]; 2], correction_seq: u64) -> DenseRegion {
+        let [min, max] = bounds;
+        let intersecting = (0..3).all(|axis| {
+            min[axis] <= max[axis] && min[axis] <= f64::from(snapshot.bounds_max[axis])
+                && f64::from(snapshot.bounds_min[axis]) <= max[axis]
+        });
+        let mut candidates = Vec::new();
+        if intersecting {
+            // 目录按原坐标索引。外扩一个单精度间隔，涵盖写入归档时舍入跨块的边界点。
+            let low = index_block(min.map(|v| f64::from((v as f32).next_down())));
+            let high = index_block(max.map(|v| f64::from((v as f32).next_up())));
+            candidates = match self.block_directory.pages_in_region(low, high) {
+                Some(pages) => pages.into_iter().collect(),
+                None => (0..snapshot.pages.len()).collect(),
             };
-            if page.count == 0 || (0..3).any(|axis| {
-                f64::from(page.high[axis]) < min[axis] || f64::from(page.low[axis]) > max[axis]
-            }) {
-                continue;
-            }
-            let inside = (0..3).all(|axis| {
-                min[axis] <= f64::from(page.low[axis]) && f64::from(page.high[axis]) <= max[axis]
-            });
-            if inside && (total + page.count <= offset || total >= end) {
-                total += page.count;
-                continue;
-            }
-            let bytes = &mut bytes[..page.length * 12];
-            snapshot.file
-                .read_exact_at(bytes, (index * PAGE_POINTS * 12) as u64)
-                .map_err(|error| error.to_string())?;
-            for (local, bytes) in bytes.chunks_exact(12).enumerate() {
-                if page.visible[local / 64] & (1 << (local % 64)) == 0 {
-                    continue;
-                }
-                if !inside {
-                    let point = decode_point(bytes).map(f64::from);
-                    if !(0..3).all(|axis| min[axis] <= point[axis] && point[axis] <= max[axis]) {
-                        continue;
-                    }
-                }
-                if (offset..end).contains(&total) {
-                    output.extend_from_slice(bytes);
-                }
-                total += 1;
-            }
+            candidates.sort_unstable();
         }
-        if offset > total {
-            return Err("完整点云分块位置或大小非法".into());
+        DenseRegion {
+            snapshot, epoch, bounds, correction_seq, intersecting, candidates, pages: parking_lot::Mutex::new(None),
         }
-        Ok((total, output))
+    }
+
+    #[cfg(test)]
+    pub fn read_region(
+        &self, snapshot: &DenseSnapshot, bounds: [[f64; 3]; 2], offset: u64, count: u32,
+    ) -> Result<(u64, Vec<u8>), String> {
+        self.capture_region(snapshot.clone(), snapshot.epoch.clone(), bounds, 0).read(offset, count)
     }
 
     pub fn pin_update(
@@ -746,6 +735,124 @@ impl DenseCloud {
             return Err("完整点云资产边界与数据不符".into());
         }
         Ok(cloud)
+    }
+}
+
+/// 单次盒查询持有的不可变页，匹配阶段只在阻塞查询线程内运行。
+pub(crate) struct DenseRegion {
+    pub(crate) snapshot: DenseSnapshot,
+    pub(crate) epoch: String,
+    pub(crate) correction_seq: u64,
+    bounds: [[f64; 3]; 2],
+    intersecting: bool,
+    candidates: Vec<usize>,
+    pages: parking_lot::Mutex<Option<Arc<[RegionPage]>>>,
+}
+
+struct RegionPage {
+    index: usize,
+    end: u64,
+    matches: Option<Box<[u64; PAGE_POINTS / 64]>>,
+}
+
+impl DenseRegion {
+    fn build_index(&self) -> Result<Vec<RegionPage>, String> {
+        let mut indexed = Vec::new();
+        let mut total = 0;
+        let [min, max] = self.bounds;
+        let mut bytes = vec![0; PAGE_POINTS * 12];
+        for &index in &self.candidates {
+            let Some(page) = self.snapshot.pages.get(index) else { continue };
+            if page.count == 0 || (0..3).any(|axis| {
+                f64::from(page.high[axis]) < min[axis] || f64::from(page.low[axis]) > max[axis]
+            }) {
+                continue;
+            }
+            let inside = (0..3).all(|axis| {
+                min[axis] <= f64::from(page.low[axis]) && f64::from(page.high[axis]) <= max[axis]
+            });
+            if inside {
+                total += page.count;
+                indexed.push(RegionPage { index, end: total, matches: None });
+                continue;
+            }
+            let bytes = &mut bytes[..page.length * 12];
+            self.snapshot.file.read_exact_at(bytes, (index * PAGE_POINTS * 12) as u64)
+                .map_err(|error| error.to_string())?;
+            let mut matches = [0; PAGE_POINTS / 64];
+            let mut count = 0;
+            for (word_index, visible) in page.visible.iter().copied().enumerate() {
+                let mut remaining = visible;
+                while remaining != 0 {
+                    let bit = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    let start = (word_index * 64 + bit) * 12;
+                    let point = decode_point(&bytes[start..start+12]).map(f64::from);
+                    if (0..3).all(|axis| min[axis] <= point[axis] && point[axis] <= max[axis]) {
+                        count += 1;
+                        matches[word_index] |= 1 << bit;
+                    }
+                }
+            }
+            if count != 0 {
+                total += count;
+                indexed.push(RegionPage { index, end: total,
+                    matches: (count != page.count).then(|| Box::new(matches)) });
+            }
+        }
+        Ok(indexed)
+    }
+
+    /// 按原始归档顺序交付盒内坐标。之后的页直接定位，只读取相交的归档页。
+    pub(crate) fn read(&self, offset: u64, count: u32) -> Result<(u64, Vec<u8>), String> {
+        if count == 0 {
+            return Err("完整点云分块位置或大小非法".into());
+        }
+        if !self.intersecting {
+            return Ok((0, Vec::new()));
+        }
+        let pages = {
+            let mut cache = self.pages.lock();
+            if let Some(pages) = cache.as_ref() {
+                Arc::clone(pages)
+            } else {
+                let index: Arc<[RegionPage]> = self.build_index()?.into();
+                *cache = Some(Arc::clone(&index));
+                index
+            }
+        };
+        let total = pages.last().map_or(0, |page| page.end);
+        if offset > total {
+            return Err("完整点云分块位置或大小非法".into());
+        }
+        let stop = total.min(offset + u64::from(count.min(CHUNK_POINTS)));
+        let first = pages.partition_point(|page| page.end <= offset);
+        let mut position = if first == 0 { 0 } else { pages[first - 1].end };
+        let mut output = Vec::with_capacity(((stop - offset) * 12) as usize);
+        let mut bytes = vec![0; PAGE_POINTS * 12];
+        for selected in &pages[first..] {
+            if position >= stop {
+                break;
+            }
+            let page = self.snapshot.pages.get(selected.index).unwrap();
+            let bytes = &mut bytes[..page.length * 12];
+            self.snapshot.file.read_exact_at(bytes, (selected.index * PAGE_POINTS * 12) as u64)
+                .map_err(|error| error.to_string())?;
+            let matches = selected.matches.as_deref().unwrap_or(&page.visible);
+            for (word_index, word) in matches.iter().copied().enumerate() {
+                let mut remaining = word;
+                while remaining != 0 {
+                    let bit = remaining.trailing_zeros() as usize;
+                    remaining &= remaining - 1;
+                    if (offset..stop).contains(&position) {
+                        let start = (word_index * 64 + bit) * 12;
+                        output.extend_from_slice(&bytes[start..start+12]);
+                    }
+                    position += 1;
+                }
+            }
+        }
+        Ok((total, output))
     }
 }
 
@@ -965,7 +1072,7 @@ impl DenseCloudReaders {
         offset: u64,
     ) -> Result<DenseSnapshot, String> {
         let mut readers = self.0.lock();
-        readers.retain(|(at, _)| at.elapsed() < std::time::Duration::from_secs(30));
+        readers.retain(|(at, _)| at.elapsed() < READER_AGE);
         let snapshot = if expected_epoch.is_empty() || expected_epoch == latest.epoch {
             latest
         } else {
@@ -979,7 +1086,7 @@ impl DenseCloudReaders {
         };
         readers.retain(|(_, old)| old.epoch != snapshot.epoch);
         readers.push_back((std::time::Instant::now(), snapshot.clone()));
-        while readers.len() > 8 {
+        while readers.len() > READER_LIMIT {
             readers.pop_front();
         }
         Ok(snapshot)
@@ -993,7 +1100,7 @@ impl DenseCloudReaders {
         offset: u64,
     ) -> Result<(DenseSnapshot, Option<DenseSnapshot>), String> {
         let mut readers = self.0.lock();
-        readers.retain(|(at, _)| at.elapsed() < std::time::Duration::from_secs(30));
+        readers.retain(|(at, _)| at.elapsed() < READER_AGE);
         let base = if !epoch.is_empty() && epoch != latest.epoch {
             Some(
                 readers
@@ -1007,7 +1114,7 @@ impl DenseCloudReaders {
         };
         readers.retain(|(_, old)| old.epoch != latest.epoch);
         readers.push_back((std::time::Instant::now(), latest.clone()));
-        while readers.len() > 8 {
+        while readers.len() > READER_LIMIT {
             readers.pop_front();
         }
         Ok((latest, base))
@@ -1017,7 +1124,7 @@ impl DenseCloudReaders {
     pub fn read_epoch_available(&self, latest_epoch: &str, epoch: &str) -> bool {
         latest_epoch == epoch
             || self.0.lock().iter().any(|(at, snapshot)| {
-                at.elapsed() < std::time::Duration::from_secs(30) && snapshot.epoch == epoch
+                at.elapsed() < READER_AGE && snapshot.epoch == epoch
             })
     }
 }

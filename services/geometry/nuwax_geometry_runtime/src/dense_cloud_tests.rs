@@ -45,7 +45,7 @@ fn dense_region_pages_preserve_archive_order_within_epoch() {
 }
 
 #[test]
-fn pin_read_rejects_unretained_epoch_after_removal() {
+fn pin_region_rejects_unretained_epoch_after_removal() {
     let mut cloud = DenseCloud::new().unwrap();
     cloud.append(&[Point3::origin(), Point3::new(1.0, 0.0, 0.0)]).unwrap();
     let old = cloud.snapshot(10, 1, "3").unwrap();
@@ -53,7 +53,7 @@ fn pin_read_rejects_unretained_epoch_after_removal() {
     let current = cloud.snapshot(11, 2, "3").unwrap();
 
     assert_eq!(
-        cloud.pin_read(current, &old.epoch, 1).err().as_deref(),
+        cloud.pin_region(current, &old.epoch, [[-1.; 3], [2.; 3]], 1).err().as_deref(),
         Some("DENSE_CLOUD_SOURCE_CHANGED"),
     );
 }

@@ -189,6 +189,7 @@ pub struct Mapper {
     latest_input: Arc<parking_lot::Mutex<Option<Input>>>,
     poses: watch::Receiver<Option<proto::Pose>>,
     maps: watch::Receiver<Option<proto::MapUpdate>>,
+    region_queries: Arc<tokio::sync::Semaphore>,
     fine_root: watch::Receiver<Option<Arc<nuwax_map_chunks::SealedMap>>>,
     errors: watch::Receiver<Option<String>>,
     correction_stopped: watch::Receiver<Option<String>>,
@@ -217,7 +218,7 @@ enum Command {
     ),
     DenseRegion(
         proto::DenseCloudRegionRequest,
-        oneshot::Sender<Result<proto::DenseCloudChunk, String>>,
+        oneshot::Sender<Result<Arc<crate::dense_cloud::DenseRegion>, String>>,
     ),
     Transform {
         correction: Option<Isometry3<f64>>,
@@ -338,6 +339,7 @@ impl Mapper {
             latest_input,
             poses,
             maps,
+            region_queries: Arc::new(tokio::sync::Semaphore::new(2)),
             fine_root,
             errors,
             correction_stopped,
@@ -520,11 +522,33 @@ impl Mapper {
         &self,
         request: proto::DenseCloudRegionRequest,
     ) -> Result<proto::DenseCloudChunk, String> {
+        // 并发读者等在查询入口，建图线程只负责捕获同一份不可变快照。
+        let permit = Arc::clone(&self.region_queries).acquire_owned().await.unwrap();
+        let offset = request.offset_points;
+        let max_points = request.max_points;
+        let frame_id = self.map_frame_id().to_owned();
+        let session_id = self.session_id();
         let (tx, rx) = oneshot::channel();
-        self.sender
-            .send(Command::DenseRegion(request, tx))
-            .map_err(|_| "建图任务已结束")?;
-        rx.await.map_err(|_| "建图任务已结束")?
+        self.sender.send(Command::DenseRegion(request, tx)).map_err(|_| "建图任务已结束")?;
+        let region = rx.await.map_err(|_| "建图任务已结束")??;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (total_points, xyz_f32_le) = region.read(offset, max_points)?;
+            let snapshot = &region.snapshot;
+            Ok(proto::DenseCloudChunk {
+                epoch: region.epoch.clone(),
+                source_timestamp_ns: snapshot.source_timestamp_ns,
+                frame_id,
+                total_points,
+                offset_points: offset,
+                xyz_f32_le,
+                bounds_min: snapshot.bounds_min.to_vec(),
+                bounds_max: snapshot.bounds_max.to_vec(),
+                session_id,
+                correction_seq: region.correction_seq,
+                ..Default::default()
+            })
+        }).await.map_err(|error| error.to_string())?
     }
     /// 读取当前精细根，不排入建图命令队列。
     pub fn fine_root(&self) -> Option<Arc<nuwax_map_chunks::SealedMap>> {
@@ -743,9 +767,7 @@ impl Worker {
             }
             Command::DenseRegion(request, reply) => {
                 let correction_seq = self.transform.borrow().1;
-                let _ = reply.send(self.cloud.dense_region(
-                    request, &self.config.map_frame_id, correction_seq,
-                ));
+                let _ = reply.send(self.cloud.dense_region(&request, correction_seq));
                 Ok(())
             }
             Command::Transform {

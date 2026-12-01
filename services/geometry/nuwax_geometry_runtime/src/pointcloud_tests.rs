@@ -281,33 +281,30 @@ fn dense_region_finishes_old_snapshot_after_retraction() {
     let (before_count, before) = map.dense.read_region(
         map.dense_snapshot.as_ref().unwrap(), [[0.0; 3], [1.0; 3]], 0, 4,
     ).unwrap();
-    let first = map.dense_region(
-        proto::DenseCloudRegionRequest { max_points: 2, ..request.clone() }, "map", 3,
-    ).unwrap();
-    assert_eq!(before_count, 4);
-    assert_eq!(first.xyz_f32_le.len(), 2 * 12);
+    let first = map.dense_region(&request, 3).unwrap();
+    let (first_count, prefix) = first.read(0, 2).unwrap();
+    assert_eq!(first_count, 4);
+    assert_eq!(prefix.len(), 2 * 12);
 
-    // 撤销原本位于第二页的点，并领取最新纪元，确认旧页仍可续读。
+    // 删除处于第二页的点。新读者看到撤销，旧读者保留点页和当时的校正版本。
     let removed = voxel_key(points[3].coords.into(), VOXEL_SIZE).unwrap();
     assert_eq!(map.dense.remove_voxels(&[removed], VOXEL_SIZE).unwrap(), 1);
     map.dense_snapshot = map.dense.snapshot(200, 2, "41");
-    let latest = map.dense_region(request.clone(), "map", 3).unwrap();
+    let latest = map.dense_region(&request, 4).unwrap();
     assert_ne!(latest.epoch, first.epoch);
-    assert_eq!(latest.total_points, 3);
+    assert_eq!(latest.read(0, 4).unwrap().0, 3);
+    assert_eq!(latest.correction_seq, 4);
 
-    let second = map.dense_region(
-        proto::DenseCloudRegionRequest {
-            expected_epoch: first.epoch.clone(),
-            offset_points: (first.xyz_f32_le.len() / 12) as u64,
-            max_points: 2,
-            ..request
-        },
-        "map",
-        3,
-    ).unwrap();
+    let second = map.dense_region(&proto::DenseCloudRegionRequest {
+        expected_epoch: first.epoch.clone(),
+        ..request
+    }, 4).unwrap();
+    let (count, tail) = second.read(2, 2).unwrap();
     assert_eq!(second.epoch, first.epoch);
-    assert_eq!(second.total_points, before_count);
-    assert_eq!([first.xyz_f32_le, second.xyz_f32_le].concat(), before);
+    assert_eq!(second.correction_seq, 3);
+    assert_eq!(count, before_count);
+    assert_eq!([prefix, tail].concat(), before);
+
 }
 
 #[test]

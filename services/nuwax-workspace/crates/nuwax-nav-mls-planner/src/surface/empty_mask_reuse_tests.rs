@@ -30,6 +30,7 @@ fn cold_reference(input: &SurfaceSnapshot, mask: Arc<VirtualObstacleMask>) -> Su
     }
     SurfaceSnapshot {
         recent_obstacles:input.recent_obstacles.clone(),
+        collision_revision: input.collision_revision,
         ground_evidence: input.ground_evidence,
         observations: input.observations.clone(),
         body_query_cache: Default::default(),

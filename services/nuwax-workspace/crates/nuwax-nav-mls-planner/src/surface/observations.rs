@@ -1014,6 +1014,7 @@ impl SurfaceSnapshot {
         Self {
             navigation_measurements: self.navigation_measurements.clone(),
             ground_evidence:self.ground_evidence,recent_obstacles:self.recent_obstacles.clone(),
+            collision_revision: self.collision_revision,
             data: Arc::clone(&self.data),
             observations,
             body_query_cache: Default::default(),

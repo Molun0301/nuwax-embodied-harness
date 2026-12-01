@@ -221,7 +221,7 @@ impl SamplingFollower {
                     .blocking_cells(&map.snapshot, &map.config, position, yaw)
             },
         );
-        evidence.log_failure(
+        evidence.log_surface_failure(
             &mut self.collision_log,
             now,
             "局部采样控制",
@@ -235,6 +235,9 @@ impl SamplingFollower {
                         .then(|| goal.pose.orientation.yaw()),
                 )
             }),
+            &|xy, bottom, top| {
+                map.map_or([None, None], |map| map.source.collision_observations(xy, bottom, top))
+            },
         );
         if terminal {
             format!("{reason}，挡路格 {evidence}")

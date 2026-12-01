@@ -272,6 +272,7 @@ pub struct SurfaceSnapshot {
     navigation_measurements: Option<Arc<Vec<[f64; 3]>>>,
     observations: Option<Arc<SurfaceObservations>>,
     recent_obstacles: Option<Arc<recent::RecentObstacles>>,
+    collision_revision: Option<u64>,
     /// 同一不可变快照与精确位姿的检查缓存；任何几何或观察替换均清空。
     body_query_cache: Arc<std::sync::Mutex<body::BodyQueryCache>>,
     ground_evidence:GroundEvidence,
@@ -375,6 +376,7 @@ impl SurfaceSnapshot {
             body_query_cache: Default::default(),
             ground_evidence: self.ground_evidence,
             recent_obstacles:self.recent_obstacles.clone(),
+            collision_revision: self.collision_revision,
             static_columns: self.static_columns.clone(),
         }
     }
@@ -596,6 +598,7 @@ impl SurfaceSnapshot {
             navigation_measurements: self.navigation_measurements.clone(),
             ground_evidence:self.ground_evidence,
             recent_obstacles:self.recent_obstacles.clone(),
+            collision_revision: self.collision_revision,
             observations: self.observations.clone(),
             body_query_cache: Default::default(),
             static_columns: self.static_columns.clone(),
@@ -622,6 +625,16 @@ impl SurfaceSnapshot {
     /// 生成快照时使用的同一份通行配置。
     pub fn config(&self) -> &Config {
         &self.data.config
+    }
+
+    /// 碰撞诊断使用当前精细根修订，与几何缓存身份独立。
+    pub fn with_collision_revision(mut self, revision: u64) -> Self {
+        self.collision_revision = Some(revision);
+        self
+    }
+
+    pub fn collision_revision(&self) -> Option<u64> {
+        self.collision_revision
     }
 
     /// 输入云实际分辨率，不能由规划体素反推。

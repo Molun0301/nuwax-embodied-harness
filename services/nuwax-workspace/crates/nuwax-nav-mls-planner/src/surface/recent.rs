@@ -49,6 +49,46 @@ impl SurfaceSnapshot {
         Ok(snapshot)
     }
 
+    /// 仅在碰撞日志中查询实际报出的高度带。返回静态根或近期帧的修订、时间和命中数。
+    pub fn collision_observations(&self, [x, y]: [f64; 2], bottom: f64, top: f64)
+        -> [Option<(u64, u64, u64)>; 2]
+    {
+        let size = f64::from(self.source_voxel_size_m());
+        let ground = bottom == top;
+        let key = [x, y, (bottom + top) * 0.5].map(|v| (v / size).floor() as i32);
+        let xy = [key[0], key[1]];
+        let mut static_evidence = None;
+        if let (Some(grid), Some(revision)) = (&self.observations, self.collision_revision) {
+            let mut measured = grid.ground_records(xy);
+            if ground {
+                let matched = measured.find(|surface| surface.height_at([x, y])
+                    .is_some_and(|z| (bottom - z).abs() <= 1e-8));
+                if let Some(surface) = matched {
+                    if let Some(hit) = surface.members().filter_map(|z| grid.get([key[0], key[1], z]))
+                        .max_by_key(|evidence| evidence.observed_ns)
+                    {
+                        static_evidence = Some((revision, hit.observed_ns, u64::from(hit.hits)));
+                    }
+                }
+            } else if !measured.any(|surface| surface.members().any(|z| z == key[2])) {
+                static_evidence = grid.get(key).map(|hit| (revision, hit.observed_ns, u64::from(hit.hits)));
+            }
+        }
+        let recent_evidence = self.recent_obstacles.as_ref().and_then(|recent| {
+            let mut frames = recent.frames.iter().rev().filter(|frame| {
+                if ground {
+                    frame.surface_points.get(&key).is_some_and(|points| points.iter()
+                        .any(|p| (p[2] - bottom).abs() <= 1e-8))
+                } else {
+                    recent.confirmed.contains(&key) && frame.obstacles.contains(&key)
+                }
+            });
+            let latest = frames.next()?;
+            Some((latest.sequence, latest.timestamp, 1 + frames.count() as u64))
+        });
+        [static_evidence, recent_evidence]
+    }
+
     /// 导出原生规划器使用的近期观测；实测地面保留原高度，其余占据按源体素输出。
     pub fn navigation_recent_samples(&self) -> (Vec<[f64; 3]>, Vec<[f64; 3]>) {
         let mut ground = Vec::new();
@@ -247,6 +287,24 @@ mod planar_tests {
             min_step_tread_depth_m:0.3,step_penalty_weight:0.0,goal_tolerance:0.1,viz_publish_hz:0.0};
         SurfaceSnapshot::from_points(&[(10.05,10.05,0.05)],config,0.1).unwrap()
     }
+    #[test]
+    fn collision_log_keeps_static_and_recent_observation_identities() {
+        let key = [5, 0, 3];
+        let mut observations = SurfaceObservations::new(0.1, 32).unwrap();
+        observations.replace_block([0, 0, 0], BTreeMap::from([
+            (key, SurfaceObservation { observed_ns: 80, hits: 3 }),
+        ])).unwrap();
+        let point = [0.55, 0.05, 0.35];
+        let map = source().with_observations(Some(Arc::new(observations))).with_collision_revision(17)
+            .with_recent_obstacle_points(1, 100, 1000, &[], [(0, point)]).unwrap()
+            .with_recent_obstacle_points(2, 200, 1000, &[], [(0, point)]).unwrap();
+        assert_eq!(map.collision_observations([0.55, 0.05], 0.3, 0.4),
+            [Some((17, 80, 3)), Some((2, 200, 2))]);
+        let withdrawn = map.clear_recent_obstacles();
+        assert_eq!(withdrawn.collision_observations([0.55, 0.05], 0.3, 0.4),
+            [Some((17, 80, 3)), None]);
+    }
+
     #[test]
     fn isolated_obstacle_requires_distinct_frames_and_expires_with_the_window() {
         let point = [0.55, 0.05, 0.35];

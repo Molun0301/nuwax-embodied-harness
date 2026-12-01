@@ -74,20 +74,50 @@ impl CollisionEvidence {
         &self, limiter: &mut DiagnosticLimiter, now: Instant, stage: &str, reason: &str,
         robot: CollisionLogPose, goal: Option<CollisionLogPose>,
     ) {
+        self.log(limiter, now, stage, reason, robot, goal, None);
+    }
+
+    fn log(
+        &self, limiter: &mut DiagnosticLimiter, now: Instant, stage: &str, reason: &str,
+        robot: CollisionLogPose, goal: Option<CollisionLogPose>, lookup: Option<&SurfaceLookup<'_>>,
+    ) {
         if let Some(suppressed) = limiter.record_at(now) {
+            let report = Report { evidence: self, lookup };
             tracing::info!(target: "navigation.collision", stage, reason, suppressed,
                 robot_xyz = ?robot.position, robot_orientation_xyzw = ?robot.orientation_xyzw,
                 goal_xyz = ?goal.map(|pose| pose.position),
                 goal_orientation_xyzw = ?goal.and_then(|pose| pose.orientation_xyzw),
-                ground_z_m = self.ground, blocking_cells = %self, "导航失败碰撞格");
+                ground_z_m = self.ground, blocking_cells = %report, "导航失败碰撞格");
         }
     }
 }
 
+type SurfaceLookup<'a> = dyn Fn([f64; 2], f64, f64) -> [Option<(u64, u64, u64)>; 2] + 'a;
+
+impl CollisionEvidence {
+    pub fn log_surface_failure(
+        &self, limiter: &mut DiagnosticLimiter, now: Instant, stage: &str, reason: &str,
+        robot: CollisionLogPose, goal: Option<CollisionLogPose>, lookup: &SurfaceLookup<'_>,
+    ) {
+        self.log(limiter, now, stage, reason, robot, goal, Some(lookup));
+    }
+}
+
+struct Report<'a> {
+    evidence: &'a CollisionEvidence,
+    lookup: Option<&'a SurfaceLookup<'a>>,
+}
+
 impl fmt::Display for CollisionEvidence {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Report { evidence: self, lookup: None }.fmt(out)
+    }
+}
+
+impl fmt::Display for Report<'_> {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         out.write_str("[")?;
-        for (index, cell) in self.cells[..self.count].iter().enumerate() {
+        for (index, cell) in self.evidence.cells[..self.evidence.count].iter().enumerate() {
             if index > 0 {
                 out.write_str(",")?;
             }
@@ -106,9 +136,25 @@ impl fmt::Display for CollisionEvidence {
             out.write_str(r#","z_top_m":"#)?;
             height(out, cell.top)?;
             out.write_str(r#","above_ground_bottom_m":"#)?;
-            height(out, cell.bottom - self.ground)?;
+            height(out, cell.bottom - self.evidence.ground)?;
             out.write_str(r#","above_ground_top_m":"#)?;
-            height(out, cell.top - self.ground)?;
+            height(out, cell.top - self.evidence.ground)?;
+            if cell.layer == 1 {
+                if let Some(lookup) = self.lookup {
+                    out.write_str(r#","source_details":["#)?;
+                    let mut first = true;
+                    for (source, measurement) in ["静态", "近期"].into_iter()
+                        .zip(lookup([cell.x, cell.y], cell.bottom, cell.top))
+                    {
+                        let Some((revision, last_observed_ns, hits)) = measurement else { continue };
+                        if !std::mem::replace(&mut first, false) {
+                            out.write_str(",")?;
+                        }
+                        write!(out, r#"{{"source":"{source}","revision":{revision},"last_observed_ns":{last_observed_ns},"hits":{hits}}}"#)?;
+                    }
+                    out.write_str("]")?;
+                }
+            }
             out.write_str("}")?;
         }
         out.write_str("]")

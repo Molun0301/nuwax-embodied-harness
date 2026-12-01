@@ -344,8 +344,6 @@ fn column_geometry(
 ) -> (Vec<Cell>, Vec<Band>) {
     let (x, y) = (samples[0].x, samples[0].y);
     let mut cells = Vec::new();
-    let mut bands = Vec::new();
-    let mut band_first = 0;
     for index in 0..samples.len() {
         let z = samples[index].z;
         let next = samples.get(index + 1).map(|point| point.z);
@@ -365,16 +363,22 @@ fn column_geometry(
                 ceiling: next.map_or(f64::INFINITY, f64::from),
             });
         }
-        // 与既有桥的 add_points 相同：相邻采样间隔不大于精度的1.5倍即连续。
-        if next.is_none_or(|height| f64::from(height) - f64::from(z) > point_resolution * 1.5) {
-            bands.push(Band {
-                x,
-                y,
-                low: f64::from(samples[band_first].z),
-                high: f64::from(z),
-            });
-            band_first = index + 1;
-        }
     }
+    let bands = measured_bands(x, y, samples.iter().map(|p| f64::from(p.z)), point_resolution);
     (cells, bands)
+}
+
+/// 已按高度排序的一列实测点。单次采样不外扩；相邻回波之间只在测量精度内连成带。
+pub fn measured_bands(x: i32, y: i32, heights: impl Iterator<Item = f64>, resolution: f64) -> Vec<Band> {
+    let mut bands: Vec<Band> = Vec::new();
+    for z in heights {
+        if let Some(last) = bands.last_mut() {
+            if z - last.high <= resolution * 1.5 {
+                last.high = z;
+                continue;
+            }
+        }
+        bands.push(Band { x, y, low: z, high: z });
+    }
+    bands
 }

@@ -214,6 +214,8 @@ extern "C" {
         map: *mut c_void,
         obstacles: *const f64,
         count: usize,
+        bands: *const f64,
+        band_count: usize,
         ground: *const f64,
         ground_count: usize,
         boundary: *const f64,
@@ -321,11 +323,25 @@ impl MapOwner {
         boundary: &[[f64; 2]],
         forbidden: &[[i32; 2]],
     ) -> Result<(), String> {
+        self.update_surface_bands(obstacles, &[], ground, boundary, forbidden)
+    }
+
+    /// 近期和实体体素占满一格，静态实测带直接取该列量测的上下端。
+    pub fn update_surface_bands(
+        &mut self,
+        obstacles: &[[f64; 3]],
+        bands: &[[f64; 4]],
+        ground: &[[f64; 3]],
+        boundary: &[[f64; 2]],
+        forbidden: &[[i32; 2]],
+    ) -> Result<(), String> {
         let result = unsafe {
             nuwax_scan_map_surface(
                 self.0.as_ptr(),
                 obstacles.as_ptr().cast(),
                 obstacles.len(),
+                bands.as_ptr().cast(),
+                bands.len(),
                 ground.as_ptr().cast(),
                 ground.len(),
                 boundary.as_ptr().cast(),

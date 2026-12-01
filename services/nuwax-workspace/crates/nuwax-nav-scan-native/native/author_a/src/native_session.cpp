@@ -130,10 +130,10 @@ nav_msgs::OdometryConstPtr odometry(const ScanState& state) {
 }
 extern "C" void* nuwax_scan_map_create(const ScanConfig* c){try{return new MapOwner(*c);}catch(...){return nullptr;}}
 extern "C" void nuwax_scan_map_destroy(void* p){delete static_cast<MapOwner*>(p);}
-extern "C" int nuwax_scan_map_surface(void* p,const double* obstacles,size_t count,const double* ground,size_t ground_count,
+extern "C" int nuwax_scan_map_surface(void* p,const double* obstacles,size_t count,const double* bands,size_t band_count,const double* ground,size_t ground_count,
     const double* boundary,size_t boundary_count,const int32_t* forbidden,size_t forbidden_count) {
   try {
-    auto& o=*static_cast<MapOwner*>(p);auto surface=std::make_shared<SurfaceObstacleLayer>(o.config,obstacles,count,ground,ground_count);
+    auto& o=*static_cast<MapOwner*>(p);auto surface=std::make_shared<SurfaceObstacleLayer>(o.config,obstacles,count,ground,ground_count,bands,band_count);
     o.surface=surface;
     o.map.setSurfaceCollisionQuery([surface](const Vector3d& x,double yaw,double pad,std::vector<GridMap::BodyCell>* hits,const std::set<GridMap::BodyCell>* initial,bool planar){return surface->contacts(x,yaw,pad,hits,initial,planar);});
     std::vector<Eigen::Vector2d> polygon;for(size_t i=0;i<boundary_count;++i)polygon.emplace_back(boundary[2*i],boundary[2*i+1]);

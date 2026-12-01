@@ -37,6 +37,8 @@ pub struct NativeMap {
     pub static_collision_ground: Vec<[f64; 3]>,
     /// 非地面占据的体素中心。
     pub obstacles: Vec<[f64; 3]>,
+    /// 静态非地面实测带，按列保存平面中心与量测高度上下端。
+    pub measured_obstacles: Vec<[f64; 4]>,
     /// 全局层析输入。
     pub cells: Vec<Cell>,
     /// 已知实体的真实高度区间。
@@ -113,6 +115,7 @@ fn from_surface_selected(
         ground: Vec::new(),
         static_collision_ground: Vec::new(),
         obstacles: Vec::new(),
+        measured_obstacles: Vec::new(),
         cells: Vec::new(),
         bands: Vec::new(),
         forbidden_columns,
@@ -208,6 +211,7 @@ fn from_surface_selected(
                     // 薄表面沿原生共享分类归入地面；高实体保留整带，不生成墙中间楼层。
                     if band.high - band.low > point_resolution * 1.5 {
                         band_points(*band, resolution, &mut result.obstacles);
+                        result.measured_obstacles.push([xy[0], xy[1], band.low, band.high]);
                     }
                 }
                 result.cells.extend(cells);
@@ -236,6 +240,7 @@ fn from_surface_selected(
             }
             grounds.extend(exposed_top);
         }
+        let first_obstacle = result.obstacles.len();
         for &[low, high] in &bands {
             let first = (low / resolution).floor() as i32;
             let last = (high / resolution).ceil() as i32;
@@ -249,8 +254,15 @@ fn from_surface_selected(
                     low: low.max(f64::from(z) * resolution),
                     high: high.min(f64::from(z + 1) * resolution),
                 };
-                result.bands.push(band);
+                if !measured_surface { result.bands.push(band); }
                 band_points(band, resolution, &mut result.obstacles);
+            }
+        }
+        if measured_surface {
+            let heights = result.obstacles[first_obstacle..].iter().map(|p| f64::from(p[2] as f32));
+            for band in nuwax_pct_tomography::measured_bands(column[0], column[1], heights, point_resolution) {
+                result.measured_obstacles.push([xy[0], xy[1], band.low, band.high]);
+                result.bands.push(band);
             }
         }
         for height in grounds {
@@ -751,6 +763,7 @@ mod tests {
             ground: vec![],
             static_collision_ground: vec![],
             obstacles: vec![],
+            measured_obstacles: vec![],
             cells: vec![],
             bands: vec![],
             forbidden_columns: vec![],

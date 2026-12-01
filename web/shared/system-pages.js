@@ -1029,6 +1029,7 @@ export function mountWizard(root, opts = {}) {
   const body = h('div', { class: 'n-page-body' });
   root.replaceChildren(h('div', { class: 's-root s-wizard' }, h('div', { class: 'n-page--full' }, toolbar, body)));
   let timer = null;
+  let previewTimer = null, previewRequest = null;
 
   const moduleList = () => W.modules?.modules || [];
   const titles = keys => moduleList().filter(m => keys.includes(m.key)).map(m => m.title).join('、');
@@ -1044,6 +1045,12 @@ export function mountWizard(root, opts = {}) {
   }
   const inst = () => W.status?.installation || {};
   const locationDirty = () => inst().location_editable && W.location.trim() !== (inst().parent_dir || '');
+  function clearLocationPreview() {
+    clearTimeout(previewTimer);
+    previewRequest = null;
+    W.preview = null;
+    W.previewError = '';
+  }
 
   async function start() {
     try {
@@ -1111,21 +1118,27 @@ export function mountWizard(root, opts = {}) {
       : rows.map(([st, name, val, note]) => h('div', { class: 's-check' }, h('span', { class: 's-mark s-mark--' + st, html: icon(st === 'ok' ? 'check' : 'triangle-alert') }),
         h('span', { class: 's-check-name' }, name), h('span', { class: 's-check-val' }, val), note ? h('span', { class: 's-check-note' }, note) : null));
     const loc = h('input', { class: 'n-input n-input--code', value: W.location, spellcheck: 'false', 'aria-label': '安装位置', disabled: !inst().location_editable || W.savingLocation });
-    const preview = h('p', { class: 's-loc-preview' });
-    const syncPreview = () => preview.replaceChildren(...(W.previewError ? [h('span', { class: 's-bad' }, W.previewError)]
-      : ['实际安装到 ', h('code', {}, W.preview || inst().install_dir || '')]));
-    let previewTimer = null;
+    const preview = h('p', { class: 's-loc-preview' }, W.previewError ? h('span', { class: 's-bad' }, W.previewError)
+      : ['实际安装到 ', h('code', {}, W.preview || inst().install_dir || '')]);
     loc.addEventListener('input', () => {
       W.location = loc.value;
-      clearTimeout(previewTimer);
+      clearLocationPreview();
+      render();
+      if (!locationDirty()) return;
+      const parent = W.location.trim();
       previewTimer = setTimeout(async () => {
         // 手输路径由设备解析（符号链接、~ 都按设备上的实际目录算）。
-        try { W.preview = (await request('install-location?parent_dir=' + encodeURIComponent(loc.value.trim()))).install_dir; W.previewError = ''; }
-        catch (error) { W.preview = null; W.previewError = '无法预览安装位置：' + error.message; }
-        syncPreview(); render();
+        const lookup = request('install-location?parent_dir=' + encodeURIComponent(parent));
+        previewRequest = lookup;
+        const fields = await lookup.then(
+          value => ({ preview: value.install_dir, previewError: '' }),
+          error => ({ preview: null, previewError: '无法预览安装位置：' + error.message }),
+        );
+        if (previewRequest !== lookup) return;
+        Object.assign(W, fields);
+        render();
       }, 300);
     });
-    syncPreview();
     const dirty = locationDirty();
     const ready = W.hardware && supported && !W.checking && !dirty;
     return {
@@ -1145,7 +1158,7 @@ export function mountWizard(root, opts = {}) {
           h('div', { class: 'n-box n-box-pad' },
             inst().location_editable ? [
               h('div', { class: 's-loc' }, loc, h('button', { class: 'n-btn', type: 'button', html: icon('folder', 'n-icon--sm'), disabled: W.savingLocation, onclick: () => browseDir(loc) }, '浏览设备目录'),
-                dirty ? h('button', { class: 'n-btn', type: 'button', onclick: () => { W.location = inst().parent_dir || ''; W.preview = null; W.previewError = ''; render(); } }, '放弃修改') : null,
+                dirty ? h('button', { class: 'n-btn', type: 'button', onclick: () => { W.location = inst().parent_dir || ''; clearLocationPreview(); render(); } }, '放弃修改') : null,
                 dirty ? h('button', { class: 'n-btn n-btn--primary', type: 'button', disabled: W.savingLocation || !W.preview, onclick: saveLocation }, W.savingLocation ? '正在保存…' : '保存安装位置') : null),
               h('p', { class: 's-loc-help' }, '会在所选文件夹中创建 Nuwax-embodied-harness 子目录；选择同名目录时直接使用。' + (dirty ? '保存后才能进入下一步。' : '')),
               preview]
@@ -1172,16 +1185,26 @@ export function mountWizard(root, opts = {}) {
     const preview = h('div', { class: 's-dir-preview' });
     const up = h('button', { class: 'n-btn', type: 'button', html: icon('chevron-up', 'n-icon--sm') }, '上一级');
     let cur = null;
+    let directoryRequest = null;
     async function open(p) {
+      cur = null;
       list.replaceChildren(h('div', { class: 's-dir-empty' }, '正在读取设备目录…'));
+      preview.replaceChildren();
+      up.disabled = true;
+      const lookup = request('install-directories' + (p ? '?path=' + encodeURIComponent(p) : ''));
+      directoryRequest = lookup;
       try {
-        cur = await request('install-directories' + (p ? '?path=' + encodeURIComponent(p) : ''));
+        const directory = await lookup;
+        if (directoryRequest !== lookup) return;
+        cur = directory;
         path.value = cur.path; up.disabled = !cur.parent;
         list.replaceChildren(...(cur.directories.length
           ? cur.directories.map(d => h('button', { class: 'n-row', type: 'button', html: icon('folder', 'n-icon--sm'), onclick: () => open(d.path) }, h('span', { class: 'n-row-main' }, h('span', { class: 'n-row-title' }, d.name))))
           : [h('div', { class: 's-dir-empty' }, '这个文件夹里没有子文件夹，可以直接选择它。')]));
         preview.replaceChildren(...(cur.writable === false ? [h('span', { class: 's-bad' }, '当前用户不能写入这个文件夹，请选择可写的文件夹。')] : ['安装目标 ', h('code', {}, cur.install_dir)]));
-      } catch (error) { list.replaceChildren(h('div', { class: 's-dir-empty' }, '读取失败：' + error.message)); }
+      } catch (error) {
+        if (directoryRequest === lookup) list.replaceChildren(h('div', { class: 's-dir-empty' }, '读取失败：' + error.message));
+      }
     }
     up.addEventListener('click', () => cur?.parent && open(cur.parent));
     path.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); if (path.value.trim()) open(path.value.trim()); } });
@@ -1191,8 +1214,9 @@ export function mountWizard(root, opts = {}) {
       extra: h('div', { class: 's-dir' }, h('div', { class: 's-dir-bar' }, up, path), list, preview) });
     if (!ok || !cur) return;
     if (cur.writable === false) { toast('当前用户不能写入这个文件夹，安装位置没有改动', { tone: 'warn' }); return; }
+    clearLocationPreview();
     W.location = cur.selection_path || cur.path;
-    W.preview = cur.install_dir; W.previewError = '';
+    W.preview = cur.install_dir;
     render();
   }
 
@@ -1358,5 +1382,5 @@ export function mountWizard(root, opts = {}) {
   }
 
   void start();
-  return { destroy() { clearInterval(timer); } };
+  return { destroy() { clearInterval(timer); clearLocationPreview(); } };
 }

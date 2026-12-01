@@ -406,7 +406,7 @@ button.c-chipid:hover { background: var(--accent-soft); color: var(--accent-ink)
 
 /* 关系图视图 */
 .c-graph { background: var(--stage-bg); cursor: grab; touch-action: none; }
-.c-gedge { stroke: var(--line-strong); stroke-width: 1.4; vector-effect: non-scaling-stroke; }
+.c-gedge { stroke: var(--stage-graph-edge); stroke-width: 1.6; vector-effect: non-scaling-stroke; }
 .c-gedge[data-route="true"] { stroke: #4f8ccc; stroke-width: 3; }
 .c-gnode { cursor: pointer; }
 .c-gnode-shape { fill: var(--surface); stroke: var(--muted); stroke-width: 1.6; vector-effect: non-scaling-stroke; }

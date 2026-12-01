@@ -21,6 +21,7 @@ def build_detector_pipeline(config) -> DetectorPipeline:
     metadata_detector_name = "metadata_detector"
     detector_backends = [MetadataDrivenDetectorBackend(name=metadata_detector_name)]
     if config.yolo_world.enabled:
+        use_worker = config.yolo_world.use_worker_process
         detector_backends.insert(
             0,
             YoloWorldDetectorBackend(
@@ -34,7 +35,8 @@ def build_detector_pipeline(config) -> DetectorPipeline:
                 class_names=config.yolo_world.class_names,
                 class_aliases=config.yolo_world.class_aliases,
                 dynamic_class_metadata_keys=config.yolo_world.dynamic_class_metadata_keys,
-                use_worker_process=config.yolo_world.use_worker_process,
+                use_worker_process=use_worker,
+                supervised_worker=use_worker and not config.yolo_world.model_name.strip().lower().endswith(".engine"),
                 worker_retry_backoff_sec=config.stream_runtime.failure_backoff_sec,
             ),
         )

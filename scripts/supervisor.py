@@ -15,7 +15,7 @@ import sys
 import time
 
 
-STOP_ORDER = ("gateway", "video", "person_follow", "geometry", "nav_stack", "motion_guard")
+STOP_ORDER = ("gateway", "inference", "video", "person_follow", "geometry", "nav_stack", "motion_guard")
 READY_TIMEOUT = 60
 STOP_TIMEOUT = 15
 RESTART_DELAY = 3
@@ -118,11 +118,14 @@ class ComponentLog(RotatingFileHandler):
 
 def component_table(root, config):
     from core.config import binary_path, install_home, motion_guard_socket
+    from services.inference.client import SOCKET_NAME
     home = install_home()
     nav_ready = home / "runtime_data/navigation/nuwax_nav_stack.ready.runtime"
     geometry_ready = home / "runtime_data/geometry/nuwax_geometry_runtime.ready.runtime"
     follow_ready = home / "runtime_data/person-follow/nuwax_person_follow.ready.runtime"
     return {
+        "inference": Component([sys.executable, "-m", "services.inference.worker"],
+            ready=lambda: socket_ready(home / SOCKET_NAME), title="本地模型推理"),
         "motion_guard": Component([sys.executable, "-m", "services.navigation.motion_safety_guard"],
             ready=lambda: socket_ready(motion_guard_socket(home)), enabled=bool(config["motion_guard"]["backend"]),
             title="运动安全守卫"),

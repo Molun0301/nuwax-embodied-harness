@@ -2495,13 +2495,13 @@ advanced = true
 [geometry.raw_scan_directory]
 type = "string"
 default = ""
-description = "保存完成地图清理所需的原始扫描与最终位姿。留空使用运行数据根目录下的 scan_logs。相对路径按项目工作目录解析。已发布地图的完整副本单独保存在地图资产包内。仅在会话已保存完整副本且写入器关闭后，后续会话才回收该暂存。"
+description = "保存建图重放和诊断所需的原始扫描与最终位姿。留空使用运行数据根目录下的 scan_logs。相对路径按项目工作目录解析。已发布地图的完整副本单独保存在地图资产包内。仅在会话已保存完整副本且写入器关闭后，后续会话才回收该暂存。"
 consumers = [
     "services/nuwax-workspace/crates/nuwax-config/src/sections.rs:Geometry.raw_scan_directory",
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 advanced = true
 
 [geometry.raw_scan_interval_s]
@@ -2515,7 +2515,7 @@ consumers = [
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 advanced = true
 
 [geometry.raw_scan_max_mib]
@@ -2531,7 +2531,7 @@ consumers = [
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 
 [geometry.raw_scan_rotation_deg]
 type = "float"
@@ -2544,7 +2544,7 @@ consumers = [
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 advanced = true
 
 [geometry.raw_scan_translation_m]
@@ -2558,7 +2558,7 @@ consumers = [
 ]
 apply = "restart"
 panel = "建图与定位"
-category = "原始扫描（清除残影用）"
+category = "原始扫描"
 advanced = true
 
 [geometry.runtime_data_dir]

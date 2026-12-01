@@ -4,7 +4,6 @@ pub mod proto {
     tonic::include_proto!("nuwax.geometry.v3");
 }
 pub mod api;
-mod completed_cleanup;
 mod corrector;
 mod dense_cloud;
 mod dynamic_backend;
@@ -139,15 +138,6 @@ pub fn main() -> ExitCode {
     if let Err(reason) = cache.and_then(pointcloud::configure_fine_cloud_cache) {
         eprintln!("{reason}");
         return ExitCode::FAILURE;
-    }
-    if let Some(result) = completed_cleanup::run_requested() {
-        return match result {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(reason) => {
-                eprintln!("{reason}");
-                ExitCode::FAILURE
-            }
-        };
     }
     let runtime = match tokio::runtime::Runtime::new() {
         Ok(runtime) => runtime,

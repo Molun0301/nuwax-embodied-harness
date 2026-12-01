@@ -422,29 +422,6 @@ def build_http_router(runtime: Platform, access_manager: GatewayAccessManager) -
         return await run_in_threadpool(_invoke_capability, request, "save_map", payload, map_response=True)
 
 
-    @router.post("/api/maps/cleanup")
-    async def api_map_cleanup_preview(request: Request):
-        payload = await request.json()
-        return await run_in_threadpool(_invoke_capability, request, "preview_map_cleanup", payload)
-
-    @router.get("/api/maps/cleanup/{preview_id}")
-    def api_map_cleanup_status(preview_id: str, request: Request):
-        return _invoke_capability(request, "get_map_cleanup", {"preview_id": preview_id})
-
-    @router.get("/api/maps/cleanup/{preview_id}/points/{kind}")
-    def api_map_cleanup_points(preview_id: str, kind: str):
-        return FileResponse(runtime.map_cleanup.points(preview_id, kind), media_type="application/octet-stream")
-
-    @router.post("/api/maps/cleanup/{preview_id}/cancel")
-    def api_map_cleanup_cancel(preview_id: str, request: Request):
-        return _invoke_capability(request, "cancel_map_cleanup", {"preview_id": preview_id})
-
-    @router.post("/api/maps/cleanup/{preview_id}/apply")
-    async def api_map_cleanup_apply(preview_id: str, request: Request):
-        payload = await request.json()
-        return await run_in_threadpool(_invoke_capability, request, "apply_map_cleanup",
-            {**payload, "preview_id": preview_id})
-
     @router.get("/api/navigation/forbidden-zones")
     async def api_navigation_forbidden_zones_get(
         request: Request,

@@ -1109,21 +1109,18 @@ impl Simulation {
             return Ok(());
         }
         let started = Instant::now();
-        let route = if let Some(edge) = input.rejected_transition.as_ref() {
-            scene.config.planner.route_progressive_avoiding(
-                &scene.map, self.current, self.goal, self.options, &[],
-                scene.config.follower.body_to_support_z_m, Some(&CANCEL), Some(edge),
-            ).and_then(|route| {
-                if route.kind == nuwax_nav_runtime::RouteKind::Complete {
-                    Ok(route.poses)
-                } else {
-                    Err("PCT未找到满足已知占据与机体尺寸的完整路径".into())
-                }
-            })
-        } else {
-            scene.config.planner.route(&scene.map, self.current, self.goal, self.options, &[],
-                scene.config.follower.body_to_support_z_m, Some(&CANCEL))
-        };
+        let movement = scene.config.follower.planned_translation(&scene.map, self.options);
+        let route = scene.config.planner.route_progressive_avoiding(
+            &scene.map, self.current, self.goal, self.options, &[],
+            scene.config.follower.body_to_support_z_m, Some(&CANCEL), input.rejected_transition.as_ref(),
+            movement,
+        ).and_then(|route| {
+            if route.kind == nuwax_nav_runtime::RouteKind::Complete {
+                Ok(route.poses)
+            } else {
+                Err("PCT未找到满足已知占据与机体尺寸的完整路径".into())
+            }
+        });
         self.last_plan_ms = started.elapsed().as_secs_f64() * 1000.;
         self.plans += 1;
         self.path = route?;

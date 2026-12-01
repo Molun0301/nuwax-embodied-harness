@@ -339,9 +339,10 @@ fn body_path_progressive(surface: &SurfaceSnapshot, start: &PoseStamped, goal: &
     let p = start.pose.position;
     let q = start.pose.orientation;
     let boundary: Vec<_> = goal.boundary_points.iter().map(|point| [point[0], point[1]]).collect();
+    let movement = config.follower.planned_translation(surface, goal.options());
     let route = config.planner.route_progressive_avoiding(surface, ([p.x, p.y, p.z], [q.x, q.y, q.z, q.w]),
         (goal.goal.pose.position, goal.goal.pose.orientation_xyzw), goal.options(), &boundary,
-        config.follower.body_to_support_z_m, config.planning_cancelled.as_deref(), rejected_transition)
+        config.follower.body_to_support_z_m, config.planning_cancelled.as_deref(), rejected_transition, movement)
         .map_err(NavStackError::Planning)?;
     Ok(SurfacePlan { kind: route.kind, resolution: route.resolution, path: Path3D { poses: route.poses.into_iter().map(|(point, orientation)| PoseStamped {
         frame_id: start.frame_id.clone(), stamp: start.stamp,
@@ -672,11 +673,14 @@ async fn run_surface_planner_with_computer(
                 match result {
                     Ok(mut plan) => {
                         if plan.kind == nuwax_nav_runtime::RouteKind::Approach {
-                            let end = plan.path.poses.last().expect("原生非空路线").pose.position;
+                            let last = plan.path.poses.last().expect("原生非空路线");
+                            let end = last.pose.position;
+                            let options = planned_goal.options();
                             if nuwax_nav_runtime::surface_follower::position_within_tolerance(
                                 [end.x, end.y, end.z], planned_goal.goal.pose.position,
-                                planned_goal.options().position_tolerance_m,
-                                &input.source) {
+                                options.position_tolerance_m, &input.source)
+                                && nuwax_nav_runtime::surface_follower::orientation_within_tolerance(
+                                    last, &pose_from_schema(&planned_goal.goal)?, options) {
                                 plan.kind = nuwax_nav_runtime::RouteKind::Complete;
                             }
                         }

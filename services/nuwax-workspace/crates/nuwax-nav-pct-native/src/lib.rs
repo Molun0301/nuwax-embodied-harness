@@ -100,6 +100,8 @@ pub struct Route {
     pub kind: RouteKind,
     /// 与起终点相同的机体中心坐标。
     pub path: Vec<[f64; 3]>,
+    /// 单目标机身搜索返回每个位置对应的实际行进朝向。
+    pub headings: Option<Vec<f64>>,
     pub elapsed_ms: f64,
     pub expanded: usize,
 }
@@ -154,6 +156,25 @@ struct ResultRaw {
     expanded: usize,
     kind: i32,
 }
+/// 单目标执行所用的位姿、原目标容差和已声明的平移通道。
+#[repr(C)]
+pub struct PoseSearch {
+    pub start_yaw: f64,
+    /// 无目标朝向要求时传 NaN。
+    pub goal_yaw: f64,
+    pub position_tolerance: f64,
+    pub yaw_tolerance: f64,
+    pub lateral: bool,
+    pub reverse: bool,
+}
+
+#[derive(Default)]
+pub struct RouteConstraints<'a> {
+    pub rejected: Option<&'a [[f64; 3]; 2]>,
+    pub accept_start: Option<&'a dyn Fn([f64; 3]) -> bool>,
+    pub motion: Option<PoseSearch>,
+}
+
 type StartAllowed = extern "C" fn(*const c_void, f64, f64, f64) -> bool;
 
 extern "C" fn start_allowed(context: *const c_void, x: f64, y: f64, body_z: f64) -> bool {
@@ -217,6 +238,7 @@ unsafe extern "C" {
         evidence: *mut CollisionEvidence,
         accept_start: Option<StartAllowed>,
         start_context: *const c_void,
+        motion: *const PoseSearch,
     ) -> i32;
     #[cfg(test)]
     fn pct_retry_regression() -> bool;
@@ -431,7 +453,7 @@ impl Planner {
         (cells, bands)
     }
     pub fn plan(&mut self, start: impl Into<CollisionLogPose>, goal: impl Into<CollisionLogPose>) -> Result<Route, String> {
-        self.plan_inner(start.into(), goal.into(), std::ptr::null(), false, None, None)
+        self.plan_inner(start.into(), goal.into(), std::ptr::null(), false, RouteConstraints::default())
     }
     pub fn plan_cancellable(
         &mut self,
@@ -439,24 +461,23 @@ impl Planner {
         goal: impl Into<CollisionLogPose>,
         cancel: &AtomicBool,
     ) -> Result<Route, String> {
-        self.plan_inner(start.into(), goal.into(), (cancel as *const AtomicBool).cast(), false, None, None)
+        self.plan_inner(start.into(), goal.into(), (cancel as *const AtomicBool).cast(), false, RouteConstraints::default())
     }
     /// 完整路线优先；失败时返回本次搜索已展开区域内三维距离最近的可达格。
     pub fn plan_progressive(&mut self, start: impl Into<CollisionLogPose>, goal: impl Into<CollisionLogPose>,
         cancel: Option<&AtomicBool>) -> Result<Route, String> {
-        self.plan_progressive_avoiding(start, goal, cancel, None, None)
+        self.plan_progressive_constrained(start, goal, cancel, RouteConstraints::default())
     }
     /// 受阻边约束本次搜索；起点缺测时只从可接入的已测地面绑定起点。
-    pub fn plan_progressive_avoiding(
+    pub fn plan_progressive_constrained(
         &mut self,
         start: impl Into<CollisionLogPose>,
         goal: impl Into<CollisionLogPose>,
         cancel: Option<&AtomicBool>,
-        rejected: Option<&[[f64; 3]; 2]>,
-        accept_start: Option<&dyn Fn([f64; 3]) -> bool>,
+        constraints: RouteConstraints<'_>,
     ) -> Result<Route, String> {
         self.plan_inner(start.into(), goal.into(),
-            cancel.map_or(std::ptr::null(), |flag| (flag as *const AtomicBool).cast()), true, rejected, accept_start)
+            cancel.map_or(std::ptr::null(), |flag| (flag as *const AtomicBool).cast()), true, constraints)
     }
     fn plan_inner(
         &mut self,
@@ -464,9 +485,9 @@ impl Planner {
         goal: CollisionLogPose,
         cancel: *const c_void,
         progressive: bool,
-        rejected: Option<&[[f64; 3]; 2]>,
-        accept_start: Option<&dyn Fn([f64; 3]) -> bool>,
+        constraints: RouteConstraints<'_>,
     ) -> Result<Route, String> {
+        let RouteConstraints { rejected, accept_start, motion } = constraints;
         let mut result = ResultRaw::default();
         let mut error = [0; 512];
         let now = Instant::now();
@@ -488,13 +509,16 @@ impl Planner {
                 output,
                 accept_start.map(|_| start_allowed as StartAllowed),
                 accept_start.as_ref().map_or(std::ptr::null(), |check| std::ptr::from_ref(check).cast()),
+                motion.as_ref().map_or(std::ptr::null(), std::ptr::from_ref),
             )
         };
         let route = if status == 0 && result.length > 0 {
-            let values = unsafe { std::slice::from_raw_parts(result.points, result.length * 3) };
+            let stride = if motion.is_some() { 4 } else { 3 };
+            let values = unsafe { std::slice::from_raw_parts(result.points, result.length * stride) };
             Ok(Route {
                 kind: if result.kind == 0 { RouteKind::Complete } else { RouteKind::Approach },
-                path: values.chunks_exact(3).map(|v| [v[0], v[1], v[2]]).collect(),
+                path: values.chunks_exact(stride).map(|v| [v[0], v[1], v[2]]).collect(),
+                headings: motion.map(|_| values.chunks_exact(4).map(|v| v[3]).collect()),
                 elapsed_ms: result.elapsed_ms,
                 expanded: result.expanded,
             })
@@ -546,6 +570,61 @@ mod tests {
         })).collect()
     }
     #[test]
+    fn occupied_start_can_leave_a_shallow_contact_but_not_a_forbidden_column() {
+        let mut cfg = config();
+        cfg.resolution = 0.05;
+        cfg.footprint = vec![[-0.18,-0.10],[0.18,-0.10],[0.18,0.10],[-0.18,0.10]];
+        let cells = flat_cells(-5..22, -5..3);
+        let wall: Vec<_> = (-8..26).map(|x| Band { x, y:3, low:0., high:1. }).collect();
+        let start = [0.025,0.055,0.4];
+        let goal = [0.825,0.025,0.4];
+        let plan = |bands: &[Band]| {
+            Planner::from_cells(cfg.clone(), &cells, bands).unwrap().plan_progressive_constrained(
+                start, goal, None, RouteConstraints {
+                    motion:Some(PoseSearch {start_yaw:0.,goal_yaw:0.,position_tolerance:0.015,
+                        yaw_tolerance:0.1,lateral:true,reverse:false}),
+                    ..Default::default()
+                },
+            )
+        };
+        let route = plan(&wall).unwrap();
+        assert_eq!(route.kind, RouteKind::Complete);
+        assert_eq!(route.path[0],start);
+        // 出发时机身上边在0.155米，压入位于0.15米处的墙五毫米；首边必须向外平移并完全离开。
+        assert_eq!(route.headings.as_ref().unwrap()[1],0.);
+        assert!(route.path[1][1]+0.10 <= 0.15);
+        let forbidden: Vec<_> = wall.into_iter().map(|b| Band {
+            low:f64::NEG_INFINITY,high:f64::INFINITY,..b
+        }).collect();
+        assert!(plan(&forbidden).is_err());
+    }
+
+    #[test]
+    fn wide_body_can_translate_sideways_through_a_passage_it_cannot_turn_in() {
+        let mut cfg = config();
+        cfg.resolution = 0.05;
+        cfg.footprint = vec![[-0.14,-0.275],[0.14,-0.275],[0.14,0.275],[-0.14,0.275]];
+        let cells = flat_cells(-10..35, -4..4);
+        let walls: Vec<_> = (-10..35).flat_map(|x| [-5,4].map(|y| Band { x,y,low:0.,high:1. })).collect();
+        let mut planner = Planner::from_cells(cfg, &cells, &walls).unwrap();
+        let sideways = std::f64::consts::FRAC_PI_2;
+        let start = [0.025,0.025,0.4];
+        let goal = [1.025,0.025,0.4];
+        let plan = |planner: &mut Planner, lateral| planner.plan_progressive_constrained(
+            start, goal, None, RouteConstraints {
+                motion: Some(PoseSearch { start_yaw:sideways, goal_yaw:sideways,
+                    position_tolerance:0.02, yaw_tolerance:0.05, lateral, reverse:false }),
+                ..Default::default()
+            },
+        ).unwrap();
+        let route = plan(&mut planner, true);
+        assert_eq!(route.kind, RouteKind::Complete);
+        assert!((route.path.last().unwrap()[0]-goal[0]).abs()<1e-8);
+        assert!(route.headings.unwrap().iter().all(|yaw| (yaw-sideways).abs()<1e-8));
+        assert_eq!(plan(&mut planner, false).kind, RouteKind::Approach);
+    }
+
+    #[test]
     fn missing_start_binds_a_supported_exit_on_the_way_to_the_goal() {
         let mut config = config();
         config.resolution = 0.05;
@@ -556,11 +635,11 @@ mod tests {
         let start = [0.025, 0.025, 0.4];
         let goal = [0.975, 0.025, 0.4];
         let footprint = |p: [f64; 3]| (p[0]-start[0]).abs() <= 0.34 && (p[1]-start[1]).abs() <= 0.164;
-        let route = planner.plan_progressive_avoiding(start, goal, None, None, Some(&footprint)).unwrap();
+        let route = planner.plan_progressive_constrained(start, goal, None, RouteConstraints { accept_start: Some(&footprint), ..Default::default() }).unwrap();
         assert_eq!(route.kind, RouteKind::Complete);
         assert!((route.path[0][0] - 0.325).abs() < 1e-8);
         assert!((route.path[0][1] - start[1]).abs() < 1e-8);
-        assert!(planner.plan_progressive_avoiding(start, goal, None, None, Some(&|_| false)).is_err());
+        assert!(planner.plan_progressive_constrained(start, goal, None, RouteConstraints { accept_start: Some(&|_| false), ..Default::default() }).is_err());
     }
 
     #[test]
@@ -587,10 +666,10 @@ mod tests {
         let goal = [3.65, 0.05, 0.4];
         let original = planner.plan_progressive(start, goal, None).unwrap();
         let edge = [original.path[5], original.path[6]];
-        let avoids = planner.plan_progressive_avoiding(start, goal, None, Some(&edge), None).unwrap();
+        let avoids = planner.plan_progressive_constrained(start, goal, None, RouteConstraints { rejected: Some(&edge), ..Default::default() }).unwrap();
         assert_eq!(avoids.kind, RouteKind::Complete);
         assert!(!avoids.path.windows(2).any(|pair| pair == edge));
-        let back = planner.plan_progressive_avoiding(edge[1], edge[0], None, Some(&edge), None).unwrap();
+        let back = planner.plan_progressive_constrained(edge[1], edge[0], None, RouteConstraints { rejected: Some(&edge), ..Default::default() }).unwrap();
         assert_eq!(back.path, vec![edge[1], edge[0]]);
         assert_eq!(planner.plan_progressive(start, goal, None).unwrap().path, original.path);
     }

@@ -26,6 +26,10 @@ struct PctConfig {
 };
 struct PctCell { int32_t x, y; double ground, ceiling; };
 struct PctBand { int32_t x, y; double low, high; };
+struct PctMotion {
+  double start_yaw, goal_yaw, position_tolerance, yaw_tolerance;
+  bool lateral, reverse;
+};
 struct PctResult { double* points; size_t length; double elapsed_ms; size_t expanded; int32_t kind; };
 struct PctCost { double cost, endpoint[3], yaw, elapsed_ms; size_t expanded; };
 struct PctSearchStats {
@@ -216,13 +220,21 @@ struct Planner {
     }
     dirty_buckets.clear();
   }
+  bool is_support(const PctBand& band, double ground) const {
+    if (band.high-band.low > cfg.point_resolution*1.5) return false;
+    for (const auto& surface : columns.at({band.x,band.y}).surfaces) {
+      if (surface.ground >= band.low-1e-8 && surface.ground <= band.high+1e-8 &&
+          std::abs(surface.ground-ground) <= cfg.point_resolution*1.5) return true;
+    }
+    return false;
+  }
   bool collision(double x, double y, double ground, double heading) const {
     const double co=std::cos(heading),si=std::sin(heading),q=cfg.resolution;
     if (!inside(boundary,x,y)) {
       recordForbiddenPoint(x,y,q);
       return true;
     }
-    std::vector<Point> shape;shape.reserve(footprint.size());
+    std::vector<Point> shape;
     double minx=INFINITY,miny=INFINITY,maxx=-INFINITY,maxy=-INFINITY;
     const surface_collision::Rectangle body(x,y,heading,center[0],center[1],half[0],half[1]);
     if (rectangular && boundary.empty()) {
@@ -249,16 +261,8 @@ struct Planner {
       for(;candidate!=block->second.end();++candidate) {
         const auto& b=*candidate;
         if(b.x<ix0||b.x>ix1||b.y<iy0||b.y>iy1||!surface_collision::overlaps(b.low,b.high,bottom,top))continue;
-        bool support=false;
-        if(b.high-b.low<=cfg.point_resolution*1.5) {
-          const auto& col=columns.at({b.x,b.y});
-          for(auto surface:col.surfaces) {
-            if(surface.ground>=b.low-1e-8&&surface.ground<=b.high+1e-8&&
-               std::abs(surface.ground-ground)<=cfg.point_resolution*1.5) {support=true;break;}
-          }
-        }
         // 真实薄地面带允许足端接触，较高实体和其它层仍检查原细列。
-        if(!support && (rectangular ? body.covers(b.x,b.y,q) : ((maxx==minx&&maxy==miny)||intersects(shape,b.x*q,b.y*q,q)))) {
+        if(!is_support(b,ground) && (rectangular ? body.covers(b.x,b.y,q) : ((maxx==minx&&maxy==miny)||intersects(shape,b.x*q,b.y*q,q)))) {
           // PCT 原生层用无界高度带表达禁止通过的整列。
           const bool forbidden=std::isinf(b.low)&&std::isinf(b.high);
           recordCollision((b.x+.5)*q,(b.y+.5)*q,b.low,b.high,
@@ -293,13 +297,7 @@ struct Planner {
               [](double low,const PctBand& b){return low<b.high;});
           for(;band!=block->second.end();++band) {
             if(!surface_collision::overlaps(band->low,band->high,bottom,top))continue;
-            bool support=false;
-            if(band->high-band->low<=cfg.point_resolution*1.5) {
-              for(auto surface:columns.at({band->x,band->y}).surfaces)
-                if(surface.ground>=band->low-1e-8&&surface.ground<=band->high+1e-8&&
-                    std::abs(surface.ground-ground)<=cfg.point_resolution*1.5){support=true;break;}
-            }
-            if(support)continue;
+            if (is_support(*band,ground)) continue;
             const double dx=std::max(0.,std::abs((band->x+.5)*q-x)-q/2.);
             const double dy=std::max(0.,std::abs((band->y+.5)*q-y)-q/2.);
             clearance=std::min(clearance,std::hypot(dx,dy)-radius);
@@ -402,9 +400,298 @@ struct Planner {
       for(size_t i=0;i+1<column.surfaces.size();++i) column.surfaces[i].ceiling=column.occupied[i+1].low;
     }
   }
+  // 每个地面格以偏航区分状态，展开前按真实机身扫过的距离取样。
+  using Pose = std::array<double,4>;
+
+  struct OrientedNode {
+    Pose pose;
+    double distance=INFINITY;
+    size_t parent;
+  };
+  struct OrientedEntry {
+    double estimate, distance;
+    size_t id;
+    bool operator<(const OrientedEntry& other) const { return estimate>other.estimate; }
+  };
+
+  static double angle_difference(double end,double start) {
+    return std::remainder(end-start,2.*std::acos(-1.));
+  }
+
+  bool sweep(const Pose& from,const Pose& to) const {
+    const double turn=angle_difference(to[3],from[3]);
+    const double length=std::hypot(to[0]-from[0],to[1]-from[1]);
+    const double dz=to[2]-from[2];
+    const double step=dz>=0?cfg.max_step:cfg.max_step_down;
+    if(std::abs(dz)>std::max(step,std::tan(cfg.max_slope)*length)+1e-8)return false;
+    const int count=std::max(1,int(std::ceil(2.*(length+std::abs(dz)+clearance_radius*std::abs(turn))/cfg.resolution)));
+    for(int i=0;i<=count;++i) {
+      const double t=double(i)/count;
+      if(collision(from[0]+t*(to[0]-from[0]),from[1]+t*(to[1]-from[1]),from[2]+t*dz,from[3]+t*turn))return false;
+    }
+    return true;
+  }
+  // 只有实际起点已接触时才使用这条首边。到相邻实测格保持真实偏航，
+  // 在整个平移区间证明每条原占据带不加深、其它带不新增接触，终点须完全脱离。
+  bool exit_translation(const Pose& from, const Pose& to) const {
+    const double q=cfg.resolution, vx=to[0]-from[0], vy=to[1]-from[1], dz=to[2]-from[2];
+    const double length=std::hypot(vx,vy);
+    const double step=dz>=0.?cfg.max_step:cfg.max_step_down;
+    if (from[3]!=to[3] || length==0. || std::abs(dz)>std::max(step,std::tan(cfg.max_slope)*length)+1e-8
+        || collision(to[0],to[1],to[2],to[3])) return false;
+    const surface_collision::Rectangle body(from[0],from[1],from[3],center[0],center[1],half[0],half[1]);
+    if (!boundary.empty()) {
+      const int samples=std::max(1,int(std::ceil(2.*length/q)));
+      for (int i=0;i<=samples;++i) {
+        const double t=double(i)/samples, x=from[0]+t*vx, y=from[1]+t*vy;
+        if (!inside(boundary,x,y)) return false;
+        for (auto corner : footprint) {
+          if (!inside(boundary,x+body.c*corner[0]-body.s*corner[1],
+                               y+body.s*corner[0]+body.c*corner[1])) return false;
+        }
+      }
+    }
+    const double bottom=from[2]+cfg.body_to_ground+surface_collision::lowerOffset(cfg.max_step,cfg.body_to_ground,cfg.body_z_min);
+    const double top=from[2]+cfg.body_to_ground+cfg.body_z_max;
+    const int x0=int(std::floor((body.x+std::min(0.,vx)-body.ex)/q));
+    const int x1=int(std::floor((body.x+std::max(0.,vx)+body.ex)/q));
+    const int y0=int(std::floor((body.y+std::min(0.,vy)-body.ey)/q));
+    const int y1=int(std::floor((body.y+std::max(0.,vy)+body.ey)/q));
+    for (int x=x0;x<=x1;++x) for (int y=y0;y<=y1;++y) {
+      const auto col=columns.find({x,y});
+      if (col==columns.end()) continue;
+      const double initial_depth=body.depth(x,y,q);
+      for (const PctBand& band : col->second.occupied) {
+        double begin=0.,end=1.;
+        const bool initial_height=surface_collision::overlaps(band.low,band.high,bottom,top);
+        if (dz==0.) {
+          if (!initial_height) continue;
+        } else {
+          const double ta=(band.low+1e-8-top)/dz, tb=(band.high-1e-8-bottom)/dz;
+          begin=std::max(begin,std::min(ta,tb));end=std::min(end,std::max(ta,tb));
+          if (begin>=end) continue;
+        }
+        const bool forbidden=std::isinf(band.low)&&std::isinf(band.high);
+        const bool initial=!forbidden && initial_depth>1e-9 && initial_height && !is_support(band,from[2]);
+        const double limit=initial?initial_depth+64.*std::numeric_limits<double>::epsilon():1e-9;
+        if (!body.deeper_during_translation(x,y,q,vx,vy,limit,begin,end)) continue;
+        // 同一薄带的支撑高度区间连续；冲突时段两端都是支撑时整段成立。
+        if (!is_support(band,from[2]+begin*dz) || !is_support(band,from[2]+end*dz)) return false;
+      }
+    }
+    return true;
+  }
+  void write_poses(const std::vector<Pose>& path,PctResult& result,bool found) const {
+    result.kind=found?0:1;
+    result.length=path.size();
+    result.points=new double[4*path.size()];
+    for(size_t i=0;i<path.size();++i) {
+      std::copy(path[i].begin(),path[i].end(),result.points+4*i);
+      result.points[4*i+2]+=cfg.body_to_ground;
+    }
+  }
+  static bool translation_allowed(double bearing, double yaw, const PctMotion& motion) {
+    const double angle = angle_difference(bearing, yaw);
+    return (motion.lateral || std::abs(std::sin(angle)) < 1e-8)
+        && (motion.reverse || std::cos(angle) >= -1e-8);
+  }
+
+  bool orient_path(const std::vector<PathPoint>& path, double sx, double sy, double gx, double gy,
+                   int minx, int miny, const PctMotion& motion, PctResult& result) const {
+    if (path.empty()) return false;
+    const double q = cfg.resolution;
+    std::vector<Pose> centers;
+    centers.reserve(path.size()+1);
+    for (const auto& point : path) {
+      centers.push_back({(point.x+minx+.5)*q,(point.y+miny+.5)*q,point.height,0.});
+    }
+    centers.front()[0] = sx;
+    centers.front()[1] = sy;
+    if (centers.size()==1 && (sx!=gx || sy!=gy)) centers.push_back(centers.front());
+    centers.back()[0] = gx;
+    centers.back()[1] = gy;
+    // 普通跟随已经能执行的前向路线按边切线交付；只在机身转接受限时使用独立朝向。
+    std::vector<Pose> forward{{sx,sy,path.front().height,motion.start_yaw}};
+    for (size_t i=1; i<centers.size(); ++i) {
+      const Pose& previous=forward.back();
+      Pose next=centers[i];
+      next[3]=std::atan2(next[1]-previous[1],next[0]-previous[0]);
+      if (!translation_allowed(next[3],previous[3],motion) || !sweep(previous,next)) break;
+      forward.push_back(next);
+    }
+    if (forward.size()==centers.size()) {
+      Pose terminal=forward.back();
+      if (std::isfinite(motion.goal_yaw)) terminal[3]=motion.goal_yaw;
+      if (sweep(forward.back(),terminal)) {
+        if (terminal!=forward.back()) forward.push_back(terminal);
+        write_poses(forward,result,true);
+        return true;
+      }
+    }
+    const auto planar_distance = [&](size_t a, size_t b) {
+      return std::hypot(centers[b][0]-centers[a][0],centers[b][1]-centers[a][1]);
+    };
+    std::vector<Pose> poses{{sx,sy,path.front().height,motion.start_yaw}};
+    for (size_t i=1; i<centers.size(); ++i) {
+      const Pose previous = poses.back();
+      Pose next = centers[i];
+      const double bearing = std::atan2(next[1]-previous[1],next[0]-previous[0]);
+      size_t first=i-1, last=i;
+      // 全向机身按覆盖长度内的弦向取姿态，连续斜行不会因八邻域折线逐格左右摆。
+      if (motion.lateral) {
+        for (double d=0.; first>0 && d<clearance_radius; --first) d+=planar_distance(first-1,first);
+        for (double d=0.; last+1<centers.size() && d<clearance_radius; ++last) d+=planar_distance(last,last+1);
+      }
+      next[3] = std::atan2(centers[last][1]-centers[first][1],centers[last][0]-centers[first][0]);
+      if (!translation_allowed(bearing,next[3],motion)) next[3]=bearing;
+      if (!translation_allowed(bearing,previous[3],motion) || !sweep(previous,next)) {
+        const Pose aligned{previous[0],previous[1],previous[2],next[3]};
+        if (!sweep(previous,aligned) || !sweep(aligned,next)) return false;
+        if (aligned!=previous) poses.push_back(aligned);
+      }
+      poses.push_back(next);
+    }
+    Pose stop=poses.back();
+    if (std::isfinite(motion.goal_yaw)) stop[3]=motion.goal_yaw;
+    if (!sweep(poses.back(),stop)) return false;
+    if (stop!=poses.back()) poses.push_back(stop);
+    write_poses(poses,result,true);
+    return true;
+  }
+
+  bool search_oriented(int nx,int ny,int layers,int minx,int miny,int sl,int sx,int sy,int gl,int gx,int gy,
+      double start_x,double start_y,double goal_x,double goal_y,double goal_z,double real_start_ground,
+      const PctMotion& motion,
+      const std::function<bool(const Edge&)>& allowed,CancelFn cancel,const void* user,bool allow_partial,PctResult& result) const {
+    const double q=cfg.resolution, pi=std::acos(-1.);
+    const int directions=motion.lateral?16:8;
+    const double increment=2.*pi/directions;
+    const int heading_count=directions+1;
+    const auto cell_id=[&](int l,int x,int y,int h) {
+      return ((static_cast<size_t>(l)*ny+y)*nx+x)*heading_count+h;
+    };
+    const size_t start_id=cell_id(sl,sx,sy,directions);
+    Pose start{start_x,start_y,heights(sl*ny+sy,sx),motion.start_yaw};
+    bool overlap=collision(start[0],start[1],start[2],start[3]);
+    if (overlap) {
+      if (!rectangular || !std::isfinite(real_start_ground)) return false;
+      start[2]=real_start_ground;
+      overlap=collision(start[0],start[1],start[2],start[3]);
+    }
+    std::unordered_map<size_t,OrientedNode> nodes{{start_id,{start,0.,start_id}}};
+    std::priority_queue<OrientedEntry> queue;
+    const auto heuristic=[&](const Pose& p) {return std::hypot(p[0]-goal_x,p[1]-goal_y);};
+    queue.push({heuristic(start),0.,start_id});
+    size_t closest=start_id;
+    double best=INFINITY, best_yaw=INFINITY;
+    bool reached=false;
+    Pose end{};
+    const bool exact_stance = gl>=0 && (!std::isfinite(motion.goal_yaw)
+        || !collision(goal_x,goal_y,heights(gl*ny+gy,gx),motion.goal_yaw));
+    size_t alternative=start_id;
+    Pose alternative_pose{};
+    double alternative_error=INFINITY;
+    auto relax=[&](const OrientedEntry& current,const Pose& a,int layer,int x,int y,int heading,bool rotate) {
+      const bool start_cell=x==sx&&y==sy&&layer==sl;
+      const bool goal_cell=x==gx&&y==gy&&layer==gl;
+      const Pose b{rotate?a[0]:(goal_cell?goal_x:start_cell?start_x:(x+minx+.5)*q),
+        rotate?a[1]:(goal_cell?goal_y:start_cell?start_y:(y+miny+.5)*q),
+        heights(layer*ny+y,x),heading==directions?motion.start_yaw:heading*increment};
+      const double linear=std::hypot(b[0]-a[0],b[1]-a[1]);
+      const double turning=std::abs(angle_difference(b[3],a[3]));
+      const double direction = angle_difference(std::atan2(b[1]-a[1], b[0]-a[0]), a[3]);
+      const double lateral = std::abs(std::sin(direction)) * linear;
+      const double backward = -std::cos(direction) * linear;
+      if (!rotate) {
+        const double bearing=std::atan2(b[1]-a[1],b[0]-a[0]);
+        if (!translation_allowed(bearing,a[3],motion) || !translation_allowed(bearing,b[3],motion)) return;
+        if (!allowed({a[0],a[1],a[2],b[0],b[1],b[2]})) return;
+      }
+      // 同等安全的转接优先沿机身前向行进，侧移量按真实长度计费。
+      const double distance=current.distance+linear*(1.+cost(layer*ny+y,x)/20.)+
+          lateral+std::max(0.,backward)+std::abs(b[2]-a[2])+clearance_radius*turning;
+      const size_t id=cell_id(layer,x,y,heading);
+      auto old=nodes.find(id);
+      if(old!=nodes.end()&&old->second.distance<=distance)return;
+      if (overlap && current.id==start_id) {
+        if (rotate || !exit_translation(a,b)) return;
+      } else if (!sweep(a,b)) {
+        return;
+      }
+      nodes.insert_or_assign(id,OrientedNode{b,distance,current.id});
+      queue.push({distance+heuristic(b),distance,id});
+    };
+    while(!queue.empty()) {
+      if(cancel&&cancel(user))return false;
+      const auto current=queue.top(); queue.pop();
+      const auto node=nodes.at(current.id);
+      if(node.distance!=current.distance)continue;
+      ++result.expanded;
+      const Pose a=node.pose;
+      const double point_error=std::hypot(heuristic(a),a[2]-goal_z);
+      const double yaw_error=std::isfinite(motion.goal_yaw)?std::abs(angle_difference(motion.goal_yaw,a[3])):0.;
+      if ((!overlap || current.id!=start_id) && (point_error<best || (point_error==best && yaw_error<best_yaw))) {
+        best=point_error;best_yaw=yaw_error;closest=current.id;
+      }
+      const size_t index=current.id/heading_count;
+      const int x=index%nx,y=(index/nx)%ny,layer=index/(nx*ny);
+      const int heading=current.id%heading_count;
+      const bool exact = x==gx && y==gy && layer==gl;
+      const bool in_tolerance = heuristic(a)<motion.position_tolerance &&
+          std::abs(a[2]-goal_z)<=std::max({cfg.max_step,cfg.max_step_down,motion.position_tolerance});
+      if ((exact || in_tolerance) && (!overlap || current.id!=start_id)) {
+        // 在业务位置容差内仍须能够停到目标朝向。逐边验证转向，不在近端原地绕圈。
+        Pose stop{exact?goal_x:a[0],exact?goal_y:a[1],a[2],
+                  std::isfinite(motion.goal_yaw)?motion.goal_yaw:a[3]};
+        const double bearing=std::atan2(stop[1]-a[1],stop[0]-a[0]);
+        const bool rotates_only=a[0]==stop[0] && a[1]==stop[1];
+        bool feasible=(rotates_only || (translation_allowed(bearing,a[3],motion)
+            && translation_allowed(bearing,stop[3],motion))) && sweep(a,stop);
+        if (!feasible && in_tolerance && yaw_error<motion.yaw_tolerance) {
+          stop=a;
+          feasible=true;
+        }
+        if (feasible) {
+          if (exact || !exact_stance) {closest=current.id;end=stop;reached=true;break;}
+          // 精确目标可容纳机身时继续找它。只有精确路线耗尽才交付已验证的容差内停点。
+          if (point_error<alternative_error) {
+            alternative_error=point_error;alternative=current.id;alternative_pose=stop;
+          }
+        }
+      }
+      if (heading==directions) {
+        // 实际起步方向可保持到任意相邻格；转向时接到它两侧的离散朝向。
+        const int lower=int(std::floor(motion.start_yaw/increment));
+        for (int bin : {lower,lower+1}) relax(current,a,layer,x,y,(bin+directions)%directions,true);
+      } else {
+        for(int turn:{-1,1}) relax(current,a,layer,x,y,(heading+turn+directions)%directions,true);
+      }
+      for(int dx=-1;dx<=1;++dx)for(int dy=-1;dy<=1;++dy) {
+        if((dx==0&&dy==0)||x+dx<0||x+dx>=nx||y+dy<0||y+dy>=ny)continue;
+        for(int next=0;next<layers;++next) {
+          if(cost(next*ny+y+dy,x+dx)>20.)continue;
+          relax(current,a,next,x+dx,y+dy,heading,false);
+        }
+      }
+    }
+    if (!reached && allow_partial && std::isfinite(alternative_error)) {
+      reached=true;closest=alternative;end=alternative_pose;
+    }
+    if(!reached && (!allow_partial || !std::isfinite(best))) return false;
+    std::vector<Pose> path;
+    for(size_t id=closest;;id=nodes.at(id).parent) {
+      path.push_back(nodes.at(id).pose);
+      if(id==start_id)break;
+    }
+    std::reverse(path.begin(),path.end());
+    if(reached&&end!=path.back())path.push_back(end);
+    write_poses(path,result,reached);
+    return true;
+  }
   bool plan_region(const double* start,const double* goal,double margin,PctResult& result,
                    CancelFn cancel,const void* user,bool progressive=false,bool allow_partial=false,
-                   const double* rejected=nullptr, StartAllowed accept_start=nullptr, const void* start_context=nullptr) {
+                   const double* rejected=nullptr, StartAllowed accept_start=nullptr,
+                   const void* start_context=nullptr,const PctMotion* motion=nullptr) {
     astar.Reset();
     const double q=cfg.resolution,sg=start[2]-cfg.body_to_ground,gg=goal[2]-cfg.body_to_ground;
     int minx=static_cast<int>(std::floor((std::min(start[0],goal[0])-margin)/q));
@@ -507,12 +794,16 @@ struct Planner {
         goal[1]<(gy+miny)*q || goal[1]>(gy+miny+1)*q)) {
       gx=original_gx;gy=original_gy;gl=-1;
     }
-    const double start_x=sx==original_sx&&sy==original_sy?start[0]:(sx+minx+0.5)*q;
-    const double start_y=sx==original_sx&&sy==original_sy?start[1]:(sy+miny+0.5)*q;
-    const double goal_x=gx==original_gx&&gy==original_gy?goal[0]:(gx+minx+0.5)*q;
-    const double goal_y=gx==original_gx&&gy==original_gy?goal[1]:(gy+miny+0.5)*q;
+    const bool start_within_cell=(sx==original_sx&&sy==original_sy)||(motion&&!accept_start&&
+        start[0]>=(sx+minx)*q&&start[0]<=(sx+minx+1)*q&&start[1]>=(sy+miny)*q&&start[1]<=(sy+miny+1)*q);
+    const double start_x=start_within_cell?start[0]:(sx+minx+0.5)*q;
+    const double start_y=start_within_cell?start[1]:(sy+miny+0.5)*q;
+    const bool goal_within_cell=(gx==original_gx&&gy==original_gy)||(motion&&gl>=0&&
+        goal[0]>=(gx+minx)*q&&goal[0]<=(gx+minx+1)*q&&goal[1]>=(gy+miny)*q&&goal[1]<=(gy+miny+1)*q);
+    const double goal_x=goal_within_cell?goal[0]:(gx+minx+0.5)*q;
+    const double goal_y=goal_within_cell?goal[1]:(gy+miny+0.5)*q;
 
-    if(sx==gx&&sy==gy&&sl==gl) {
+    if(!motion&&sx==gx&&sy==gy&&sl==gl) {
       const double yaw=std::atan2(dy,dx);
       if(collision(start_x,start_y,heights(sl*ny+sy,sx),yaw)||
          collision(goal_x,goal_y,heights(gl*ny+gy,gx),yaw))return false;
@@ -526,20 +817,25 @@ struct Planner {
       if(node->parent==nullptr && collision(start_x,start_y,node->height,std::atan2(dy,dx)))return INFINITY;
       return std::hypot(std::hypot(x-goal[0],y-goal[1]),node->height+cfg.body_to_ground-goal[2]);
     }) : std::function<double(const Node*)>());
-    astar.SetTransition([&](const Node* a,const Node* b){
-      const bool first=a->layer==sl&&a->idx[2]==sx&&a->idx[1]==sy;
-      const bool last=b->layer==gl&&b->idx[2]==gx&&b->idx[1]==gy;
-      const double ax=first?start_x:(a->idx[2]+minx+0.5)*q,ay=first?start_y:(a->idx[1]+miny+0.5)*q;
-      const double bx=last?goal_x:(b->idx[2]+minx+0.5)*q,by=last?goal_y:(b->idx[1]+miny+0.5)*q;
+    const auto allowed=[&](const Edge& edge) {
+      const double ax=edge[0],ay=edge[1],bx=edge[3],by=edge[4];
       if(rejected) {
         const auto cell=[q](double coordinate){return std::floor(coordinate/q);};
         const auto matches=[&](double x,double y,double height,const double* endpoint){
           return cell(x)==cell(endpoint[0]) && cell(y)==cell(endpoint[1])
               && std::abs(height+cfg.body_to_ground-endpoint[2])<=cfg.point_resolution;
         };
-        if(matches(ax,ay,a->height,rejected) && matches(bx,by,b->height,rejected+3))return false;
+        if(matches(ax,ay,edge[2],rejected) && matches(bx,by,edge[5],rejected+3))return false;
       }
-      return transition({ax,ay,a->height,bx,by,b->height});
+      return true;
+    };
+    astar.SetTransition([&](const Node* a,const Node* b){
+      const bool first=a->layer==sl&&a->idx[2]==sx&&a->idx[1]==sy;
+      const bool last=b->layer==gl&&b->idx[2]==gx&&b->idx[1]==gy;
+      const double ax=first?start_x:(a->idx[2]+minx+0.5)*q,ay=first?start_y:(a->idx[1]+miny+0.5)*q;
+      const double bx=last?goal_x:(b->idx[2]+minx+0.5)*q,by=last?goal_y:(b->idx[1]+miny+0.5)*q;
+      const Edge edge{ax,ay,a->height,bx,by,b->height};
+      return allowed(edge)&&transition(edge);
     });
     astar.SetTraversalCost([&](const Node* a,const Node* b){
       const bool first=a->layer==sl&&a->idx[2]==sx&&a->idx[1]==sy;
@@ -550,6 +846,13 @@ struct Planner {
     });
     const bool found=astar.Search({sl,sx,sy},{gl,gx,gy});result.expanded+=astar.Expanded();
     if(shared){++shared->stats.exact_searches;shared->stats.exact_expanded+=astar.Expanded();}
+    if(motion) {
+      if(found&&orient_path(astar.GetPathPoints(),start_x,start_y,goal_x,goal_y,minx,miny,*motion,result))return true;
+      if(astar.Cancelled())return false;
+      return search_oriented(nx,ny,layers,minx,miny,sl,sx,sy,gl,gx,gy,start_x,start_y,goal_x,goal_y,
+          gg,(!accept_start && start_x==start[0] && start_y==start[1])?sg:NAN,
+          *motion,allowed,cancel,user,allow_partial,result);
+    }
     if(!found && (!allow_partial || astar.Cancelled()))return false;
     const auto path=astar.GetPathPoints();
     if(path.empty())return false;
@@ -620,7 +923,8 @@ extern "C" void pct_destroy(void* planner){delete static_cast<Planner*>(planner)
 extern "C" void pct_result_free(PctResult* result){delete[] result->points;result->points=nullptr;}
 extern "C" int pct_plan(void* planner,const double* start,const double* goal,PctResult* result,
                          CancelFn cancel,const void* user,bool progressive,const double* rejected,char* err,size_t cap,
-                         CollisionEvidence* evidence, StartAllowed accept_start=nullptr,const void* start_context=nullptr){
+                         CollisionEvidence* evidence,StartAllowed accept_start=nullptr,
+                         const void* start_context=nullptr,const PctMotion* motion=nullptr) {
   const CollisionEvidenceScope capture(evidence);
   const auto begin=std::chrono::steady_clock::now();
   try {
@@ -638,7 +942,8 @@ extern "C" int pct_plan(void* planner,const double* start,const double* goal,Pct
     }
     for(;;){
       if(cancel&&cancel(user)){error(err,cap,"PCT规划已取消");return 2;}
-      if(p.plan_region(start,goal,margin,*result,cancel,user,progressive,progressive && margin>=full,rejected,accept_start,start_context)){
+      if(p.plan_region(start,goal,margin,*result,cancel,user,progressive,progressive && margin>=full,
+                       rejected,accept_start,start_context,motion)){
         result->elapsed_ms=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();return 0;
       }
       if(p.astar.Cancelled()||(cancel&&cancel(user))){error(err,cap,"PCT规划已取消");return 2;}

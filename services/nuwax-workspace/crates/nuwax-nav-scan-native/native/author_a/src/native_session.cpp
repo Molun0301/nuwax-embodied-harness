@@ -392,16 +392,8 @@ extern "C" void nuwax_scan_sample_poses(const void* snapshot,const ScanConfig* c
   const double r=c->resolution, hx=c->body_length/2., hy=c->body_width/2.;
   const double low_offset=std::max(c->max_step_up,r)-c->body_to_ground;
   const auto horizontalDepth=[&](const double* pose) {
-    const double cs=std::cos(pose[3]), sn=std::sin(pose[3]), ac=std::abs(cs), as=std::abs(sn);
-    const double x=pose[0]+cs*c->body_center_x-sn*c->body_center_y;
-    const double y=pose[1]+sn*c->body_center_x+cs*c->body_center_y;
-    return [=](const GridMap::BodyCell& cell) {
-      const double dx=(cell.x+.5)*r-x, dy=(cell.y+.5)*r-y;
-      return std::min({
-        ac*hx+as*hy+r/2.-std::abs(dx), as*hx+ac*hy+r/2.-std::abs(dy),
-        hx+r/2.*(ac+as)-std::abs(cs*dx+sn*dy), hy+r/2.*(ac+as)-std::abs(-sn*dx+cs*dy),
-      });
-    };
+    const surface_collision::Rectangle body(pose[0],pose[1],pose[3],c->body_center_x,c->body_center_y,hx,hy);
+    return [=](const GridMap::BodyCell& cell) { return body.depth(cell.x,cell.y,r); };
   };
   std::map<GridMap::BodyCell,double> initial_depths;
   if(overlap_start && map.bodyContacts(

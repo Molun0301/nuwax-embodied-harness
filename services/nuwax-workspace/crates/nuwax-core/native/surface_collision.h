@@ -21,6 +21,32 @@ struct Rectangle {
     ex = std::abs(c) * hx + std::abs(s) * hy;
     ey = std::abs(s) * hx + std::abs(c) * hy;
   }
+  double depth(int ix, int iy, double q) const {
+    const double dx = (ix + .5) * q - x, dy = (iy + .5) * q - y;
+    const double spread = q * .5 * (std::abs(c) + std::abs(s));
+    return std::min({ex + q * .5 - std::abs(dx), ey + q * .5 - std::abs(dy),
+                     hx + spread - std::abs(c*dx+s*dy), hy + spread - std::abs(-s*dx+c*dy)});
+  }
+
+  // 固定偏航平移时，四轴上重叠都超过给定深度的时段是四个开区间的交集。
+  bool deeper_during_translation(int ix, int iy, double q, double vx, double vy,
+                                 double limit, double& begin, double& end) const {
+    const auto clip = [&](double offset, double velocity, double half_extent) {
+      const double reach = half_extent - limit;
+      if (reach <= 0.) return false;
+      if (velocity == 0.) return std::abs(offset) < reach;
+      const double enter = (offset-reach)/velocity, leave = (offset+reach)/velocity;
+      begin = std::max(begin, std::min(enter, leave));
+      end = std::min(end, std::max(enter, leave));
+      return begin < end;
+    };
+    const double dx=(ix+.5)*q-x, dy=(iy+.5)*q-y;
+    const double spread=q*.5*(std::abs(c)+std::abs(s));
+    return clip(dx,vx,ex+q*.5) && clip(dy,vy,ey+q*.5)
+        && clip(c*dx+s*dy,c*vx+s*vy,hx+spread)
+        && clip(-s*dx+c*dy,-s*vx+c*vy,hy+spread);
+  }
+
   bool covers(int ix, int iy, double q, double overlap=1e-9) const {
     const double dx = (ix + .5) * q - x, dy = (iy + .5) * q - y;
     const double spread = q * .5 * (std::abs(c) + std::abs(s));

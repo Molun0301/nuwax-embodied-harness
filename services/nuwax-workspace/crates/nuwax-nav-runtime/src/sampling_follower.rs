@@ -55,6 +55,7 @@ pub(crate) struct SamplingFollower {
     options: GoalOptions,
     boundary: Arc<Vec<[f64; 2]>>,
     reference: Vec<[f64; 3]>,
+    reference_headings: Vec<f64>,
     origin_yaw: f64,
     route: Route,
     stop: Option<([f64; 3], nuwax_nav_scan_native::CollisionSnapshot)>,
@@ -88,6 +89,7 @@ impl SamplingFollower {
             options: GoalOptions::default(),
             boundary: Arc::new(Vec::new()),
             reference: Vec::new(),
+            reference_headings: Vec::new(),
             origin_yaw: 0.,
             route: Route::default(),
             stop: None,
@@ -164,6 +166,7 @@ impl SamplingFollower {
         self.epoch += 1;
         self.map_worker.retire(self.epoch, false);
         self.reference.clear();
+        self.reference_headings.clear();
         self.route = Route::default();
         self.stop = None;
         self.prediction = None;
@@ -192,11 +195,14 @@ impl SamplingFollower {
             )
             .stop;
         if self.stop.as_ref().is_none_or(|(old, _)| *old != stop) {
-            self.route = Route::new(SurfaceFollower::reference_to_stop(
-                &self.reference,
-                stop,
-                config.body_width / 2.,
-            ));
+            let points = SurfaceFollower::reference_to_stop(&self.reference, stop, config.body_width / 2.);
+            if self.reference_headings.is_empty() {
+                self.route = Route::new(points);
+            } else {
+                let mut headings = self.reference_headings[..points.len()-1].to_vec();
+                headings.push(goal.pose.orientation.yaw());
+                self.route = Route::with_headings(points, headings);
+            }
             self.progress.remaining = None;
         }
         self.stop = Some((stop, map.snapshot.clone()));
@@ -303,7 +309,9 @@ impl NavPlanner for SamplingFollower {
         self.retire_route();
         self.origin_yaw = path.poses[0].pose.orientation.yaw();
         self.reference = path.poses.iter().map(Self::position).collect();
-        self.route = Route::new(self.reference.clone());
+        let headings = path.poses.iter().map(|pose| pose.pose.orientation.yaw()).collect();
+        self.route = Route::with_headings(self.reference.clone(), headings);
+        self.reference_headings.clone_from(&self.route.headings);
         self.progress.remaining = None;
         self.progress
             .last_progress
@@ -495,6 +503,8 @@ impl NavPlanner for SamplingFollower {
         }
         let remaining = if self.route.is_empty() {
             0.
+        } else if let Some(map) = &map {
+            self.route.remaining_motion(position, yaw, &map.config)
         } else {
             self.route.length() - self.route.nearest(position).0
         };

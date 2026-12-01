@@ -3,11 +3,35 @@ from __future__ import annotations
 import logging
 import queue
 import threading
+
+import numpy as np
+
+from services.inference.client import call
 from services.memory.store import MODELS
-from services.memory.vectorizer import build_text_embedder, build_vision_language_embedder, embedding_model_identity
+from services.memory.vectorizer import (
+    VisionLanguageEmbedder, build_text_embedder, build_vision_language_embedder, embedding_model_identity,
+)
 from services.model_providers import resolve_text_embedding_provider_spec, resolve_vision_language_provider_spec
 
 LOGGER = logging.getLogger(__name__)
+
+
+class LocalEmbedder(VisionLanguageEmbedder):
+    def __init__(self, modality, model_name, dimension):
+        self._modality = modality
+        self.model_name = model_name
+        self.dimension = dimension
+        self._call("load")
+
+    def _call(self, method, **arguments):
+        return call("embedding", modality=self._modality, model=self.model_name,
+                    dimension=self.dimension, method=method, **arguments)
+
+    def embed_text(self, text):
+        return np.asarray(self._call("text", text=str(text or "")), dtype=np.float32)
+
+    def embed_image_bytes(self, image_bytes):
+        return np.asarray(self._call("image", data=image_bytes), dtype=np.float32)
 
 
 class Embeddings:
@@ -24,7 +48,7 @@ class Embeddings:
         ):
             if spec.is_enabled() and getattr(self, name) is None:
                 model, dimension = embedding_model_identity(spec, dimension)
-                self._configured[name] = (build, spec.model_name, model, dimension)
+                self._configured[name] = (build, spec.model_name, model, dimension, spec.provider_kind)
         self._initialization_errors = {}
         self._queue = queue.Queue()
         self._pending = set()
@@ -45,7 +69,7 @@ class Embeddings:
             if provider is not None:
                 model, dimension = provider.model_name, provider.dimension
             elif name in self._configured and name not in self._initialization_errors:
-                _, _, model, dimension = self._configured[name]
+                _, _, model, dimension, _ = self._configured[name]
             else:
                 continue
             existing = snapshot.vectors.get((kind, identity, name))
@@ -87,11 +111,14 @@ class Embeddings:
             provider = getattr(self, name)
             if provider is not None or name not in self._configured or name in self._initialization_errors:
                 return provider
-            build, requested_model, _, dimension = self._configured[name]
+            build, requested_model, model, dimension, provider_kind = self._configured[name]
             service = self.service
             try:
-                provider = build(requested_model, dimension, api_key=service._embedding_api_key,
-                                 base_url=service._embedding_base_url, timeout_sec=service._embedding_timeout_sec)
+                if provider_kind == "local":
+                    provider = LocalEmbedder(name, model, dimension)
+                else:
+                    provider = build(requested_model, dimension, api_key=service._embedding_api_key,
+                                     base_url=service._embedding_base_url, timeout_sec=service._embedding_timeout_sec)
                 setattr(self, name, provider)
             except Exception as error:
                 LOGGER.exception("%s嵌入模型初始化失败，继续使用词法检索", "文本" if name == "text" else "图像")

@@ -874,6 +874,7 @@ class YoloWorldDetectorBackend(_YoloWorldRuntimeBackend):
         dynamic_class_metadata_keys: Tuple[str, ...] = (),
         use_worker_process: bool = True,
         worker_retry_backoff_sec: float = 2.0,
+        supervised_worker: bool = False,
     ) -> None:
         super().__init__(
             name=name,
@@ -887,6 +888,7 @@ class YoloWorldDetectorBackend(_YoloWorldRuntimeBackend):
             worker_retry_backoff_sec=worker_retry_backoff_sec,
         )
         self._configured_class_names = self._normalize_class_names(class_names)
+        self._supervised_worker = supervised_worker
         self._dynamic_class_metadata_keys = tuple(
             str(item).strip()
             for item in dynamic_class_metadata_keys
@@ -959,45 +961,30 @@ class YoloWorldDetectorBackend(_YoloWorldRuntimeBackend):
                 "runtime": "tensorrt" if self._use_tensorrt else "pytorch",
                 "device": self._device or "auto",
             }
-            image_bgr = decode_image_frame_to_bgr(image_frame)
-            if not class_names:
-                try:
-                    results = self._predict_with_classes(image_bgr, ())
-                except Exception as exc:
-                    return DetectionBundle(
-                        metadata={
-                            **base_metadata,
-                            "raw_detection_count": 0,
-                            "stage_status": "not_ready",
-                            "availability": "unavailable",
-                            "reason": "model_not_loaded_or_prediction_failed",
-                            "fallback_reason": "model_not_loaded_or_prediction_failed",
-                            "error": str(exc),
-                            "model_loaded": self._model is not None,
-                            "worker_fallback_used": bool(self._worker_fallback_reason) and self._last_inference_execution == "in_process",
-                            "worker_fallback_reason": self._worker_fallback_reason,
-                            **self._worker_status_metadata(),
-                        }
-                    )
-            else:
-                try:
+            image_bgr = None if self._supervised_worker else decode_image_frame_to_bgr(image_frame)
+            try:
+                if self._supervised_worker:
+                    results = self._predict_in_worker(image_frame, class_names)
+                else:
                     results = self._predict_with_classes(image_bgr, class_names)
-                except Exception as exc:
-                    return DetectionBundle(
-                        metadata={
-                            **base_metadata,
-                            "raw_detection_count": 0,
-                            "stage_status": "not_ready",
-                            "availability": "unavailable",
-                            "reason": "model_not_loaded_or_prediction_failed",
-                            "fallback_reason": "model_not_loaded_or_prediction_failed",
-                            "error": str(exc),
-                            "model_loaded": self._model is not None,
-                            "worker_fallback_used": bool(self._worker_fallback_reason) and self._last_inference_execution == "in_process",
-                            "worker_fallback_reason": self._worker_fallback_reason,
-                            **self._worker_status_metadata(),
-                        }
-                    )
+            except GatewayError:
+                raise
+            except Exception as exc:
+                return DetectionBundle(
+                    metadata={
+                        **base_metadata,
+                        "raw_detection_count": 0,
+                        "stage_status": "not_ready",
+                        "availability": "unavailable",
+                        "reason": "model_not_loaded_or_prediction_failed",
+                        "fallback_reason": "model_not_loaded_or_prediction_failed",
+                        "error": str(exc),
+                        "model_loaded": self._model is not None,
+                        "worker_fallback_used": bool(self._worker_fallback_reason) and self._last_inference_execution == "in_process",
+                        "worker_fallback_reason": self._worker_fallback_reason,
+                        **self._worker_status_metadata(),
+                    }
+                )
             first_result = results[0] if results else None
             requested_classes = class_names
             if self._use_tensorrt or not class_names:
@@ -1053,6 +1040,10 @@ class YoloWorldDetectorBackend(_YoloWorldRuntimeBackend):
 
     def unload(self, timeout=5.0) -> bool:
         with self._detection_lock:
+            if self._supervised_worker:
+                from services.inference.client import call
+
+                call("unload_detection", start=False, timeout=timeout)
             if not super().unload(timeout):
                 return False
             self._last_class_names = ()
@@ -1061,8 +1052,13 @@ class YoloWorldDetectorBackend(_YoloWorldRuntimeBackend):
 
     @property
     def supports_worker_process(self) -> bool:
-        """动态词表在当前进程设置；仅固定引擎使用既有工作进程协议。"""
+        """固定引擎可用这个后端自行持有的工作进程。"""
         return self._use_worker_process and self._use_tensorrt
+
+    def _worker_status_metadata(self):
+        if self._supervised_worker:
+            return {"use_worker_process": True, "supports_worker_process": True}
+        return super()._worker_status_metadata()
 
     def _get_model(self):
         if self._model is not None:
@@ -1093,9 +1089,21 @@ class YoloWorldDetectorBackend(_YoloWorldRuntimeBackend):
         )
         return self._model
 
-    def _predict_with_classes(self, image_bgr, class_names: Tuple[str, ...]) -> List[Any]:
-        # vis-three-fixes 任务 3.9：TensorRT engine 的类别已固化进引擎，set_classes 不可用，
-        # 此路径可走 worker 子进程（释放 GIL）。.pt 需主线程 set_classes，故仍走主线程。
+    def _predict_in_worker(self, frame, class_names):
+        from services.inference.client import call
+
+        started = time.perf_counter()
+        header = frame.model_dump(mode="json", exclude={"data", "metadata"})
+        raw = call("detect", data=frame.data or b"", frame=header, class_names=class_names,
+                   model={"weights": self._weights, "device": self._device, "image_size": self._image_size},
+                   thresholds={"confidence_threshold": self._confidence_threshold,
+                               "iou_threshold": self._iou_threshold, "max_detections": self._max_detections})
+        self._last_worker_inference_ms = round((time.perf_counter() - started) * 1000, 3)
+        self._last_inference_execution = "worker_process"
+        self._resolved_model_source = self._weights
+        return [_WorkerResult(*raw)]
+
+    def _predict_with_classes(self, image_bgr, class_names: Tuple[str, ...], *, text_only=False) -> List[Any]:
         self._last_worker_inference_ms = None
         if self._use_tensorrt:
             return self._predict(image_bgr)
@@ -1115,7 +1123,7 @@ class YoloWorldDetectorBackend(_YoloWorldRuntimeBackend):
         if class_names != self._last_class_names:
             if not callable(getattr(model, "set_classes", None)):
                 raise RuntimeError("当前检测模型不支持设置动态类别词表。")
-            model.set_classes(list(class_names))
+            self._set_model_classes(model, class_names, text_only=text_only)
             self._last_class_names = class_names
         kwargs = {
             "conf": self._confidence_threshold,
@@ -1129,6 +1137,22 @@ class YoloWorldDetectorBackend(_YoloWorldRuntimeBackend):
         first_result = next(iter(model.predict(image_bgr, **kwargs)), None)
         self._last_inference_execution = "in_process"
         return [first_result] if first_result is not None else []
+
+    @staticmethod
+    def _set_model_classes(model, class_names, *, text_only):
+        model.set_classes(list(class_names))
+        if text_only:
+            import torch
+
+            # Ultralytics 的 CLIP 文本编码只借 visual.conv1.weight 读取 dtype。
+            # 保留这一个卷积，使首次预测时的设备和精度转换仍走原模型路径。
+            clip = model.model.clip_model.model
+            if type(clip.visual) is not torch.nn.Module:
+                visual = torch.nn.Module()
+                visual.conv1 = clip.visual.conv1
+                clip.visual = visual
+                if torch.cuda.is_initialized():
+                    torch.cuda.empty_cache()
 
     def _ensure_local_model_source_available(self) -> None:
         # 校验本地模型文件存在（仅校验带目录的绝对/相对路径，纯文件名交给 ultralytics 自动下载）。

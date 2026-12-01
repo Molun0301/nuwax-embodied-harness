@@ -172,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ManagerError("origin_denied", "拒绝跨站请求。", 403)
         elif required:
             raise ManagerError("origin_required", "该请求必须携带同源Origin。", 403)
-        document_navigation = (self.command in ("GET", "HEAD") and urllib.parse.urlsplit(self.path).path == "/"
+        document_navigation = (self.command in ("GET", "HEAD") and urllib.parse.urlsplit(self.path).path in ("/", "/console", "/console/")
                                and self.headers.get("Sec-Fetch-Mode") == "navigate")
         if self.headers.get("Sec-Fetch-Site") == "cross-site" and not document_navigation:
             raise ManagerError("origin_denied", "拒绝跨站请求。", 403)

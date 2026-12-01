@@ -102,7 +102,7 @@ function watchDisposals(resources) {
   for (const item of new Set(resources)) { counts.set(item, 0); item.addEventListener('dispose', () => counts.set(item, counts.get(item) + 1)); }
   return { counts, assertOnce() { for (const count of counts.values()) assert.equal(count, 1); } };
 }
-const original = Object.fromEntries(['setTimeout', 'clearTimeout', 'fetch', 'window', 'document', 'WebSocket', 'CustomEvent'].map(key => [key, globalThis[key]]));
+const original = Object.fromEntries(['setTimeout', 'clearTimeout', 'fetch', 'window', 'document', 'getComputedStyle', 'WebSocket', 'CustomEvent'].map(key => [key, globalThis[key]]));
 let timerId = 0;
 const timers = new Map();
 const fakeSetTimeout = (fn, ms) => { const id = ++timerId; timers.set(id, { fn, ms }); return id; };
@@ -137,7 +137,8 @@ try {
   globalThis.WebSocket = Socket;
   globalThis.window = new EventTarget();
   Object.assign(window, { location: { href: 'https://robot.example/console' }, setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout });
-  globalThis.document = { getElementById: () => null };
+  globalThis.getComputedStyle = () => ({getPropertyValue: () => ''});
+  globalThis.document = { addEventListener() {}, getElementById: () => null };
   if (!globalThis.CustomEvent) globalThis.CustomEvent = class extends Event { constructor(type, options = {}) { super(type); this.detail = options.detail; } };
   const protocol = await load('pointcloud-incremental.js');
   const { parsePointCloudPagePacket, PointCloudPageAssembler } = protocol;

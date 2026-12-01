@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 const repo = path.resolve(process.argv[2] || path.join(path.dirname(fileURLToPath(import.meta.url)), '..'));
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'neh-semantic-overlay-'));
-for (const name of ['pointcloud3d', 'pointcloud-incremental', 'pointcloud-pages', 'three.module.min',
+for (const name of ['robot-model3d', 'pointcloud3d', 'pointcloud-incremental', 'pointcloud-pages', 'three.module.min',
   'semantic-regions3d', 'scene-graph3d', 'OrbitControls', 'pointcloud-processing', 'dense-pointcloud']) {
   fs.copyFileSync(path.join(repo, 'gateways/http/static/js', `${name}.js`), path.join(temp, `${name}.js`));
 }
@@ -32,7 +32,9 @@ globalThis.CustomEvent = class extends Event {
   constructor(name, options) { super(name); this.detail = options?.detail; }
 };
 let canvases = 0, missingContext = false;
+globalThis.getComputedStyle = () => ({getPropertyValue: () => ''});
 globalThis.document = {
+  addEventListener() {},
   getElementById: () => null,
   createElement(name) {
     assert.equal(name, 'canvas'); canvases++;

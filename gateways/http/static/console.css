@@ -413,7 +413,6 @@ button{font-family:inherit;cursor:pointer}
 #live-map .map-manager-status{font-size:var(--fs-sm);color:var(--strong);overflow-wrap:anywhere}
 #live-map .map-manager-status[data-level="error"]{color:var(--bad)}
 #live-map #mapManagerEditor .msb-input{width:180px}
-#live-map .map-cleanup-intro{margin:0 0 2px;color:var(--strong)}
 #live-map .map-manager-item{display:flex;align-items:center;justify-content:space-between;gap:10px;min-height:38px;padding:4px 6px 4px 10px;
   border:1px solid var(--line);border-radius:var(--r-sm);background:var(--surface)}
 #live-map .map-manager-item[data-current="true"]{border-color:var(--info);background:var(--info-w);box-shadow:inset 3px 0 0 var(--info)}

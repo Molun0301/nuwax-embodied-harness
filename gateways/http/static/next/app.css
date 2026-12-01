@@ -473,7 +473,6 @@ button.c-chipid:hover { background: var(--accent-soft); color: var(--accent-ink)
 .c-panel-seg { margin-bottom: 16px; }
 .c-nav-running:not(:empty) { margin-top: 18px; }
 .c-range { width: 100%; accent-color: var(--accent); margin: 6px 0 2px; }
-.c-range-ends { display: flex; justify-content: space-between; font-size: var(--fs-11); color: var(--faint); }
 .c-row-icon { display: flex; color: var(--faint); flex: none; }
 .c-row-icon[data-quality="located"] { color: #D98A0B; }
 .n-row-title.c-unnamed { color: var(--muted); font-weight: 400; }
@@ -493,9 +492,6 @@ button.c-chipid:hover { background: var(--accent-soft); color: var(--accent-ink)
 .c-zones-overlay { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 2; pointer-events: none; overflow: visible; }
 .c-zone-swatch { background: color-mix(in srgb, var(--bad) 24%, transparent); box-shadow: inset 0 0 0 1.5px var(--bad); }
 .c-zone-swatch[data-mode="outside"] { background: repeating-linear-gradient(135deg, color-mix(in srgb, var(--bad) 30%, transparent) 0 2px, transparent 2px 4px); }
-.c-cleanup-canvas { display: block; width: 100%; height: 240px; border-radius: 8px; margin-top: 8px; cursor: grab; touch-action: none; }
-.c-cleanup-legend { display: flex; gap: 14px; flex-wrap: wrap; font-size: var(--fs-12); margin-top: 4px; }
-.c-cleanup-details { max-height: 180px; overflow: auto; white-space: pre-wrap; margin-top: 8px; font-size: 11px; }
 .c-card-title--sm { font-size: var(--fs-14); }
 .c-gnode[data-dimmed="true"] { opacity: .22; }
 .c-graph-search { width: 132px; height: 28px; margin-left: 8px; font-size: var(--fs-12); }

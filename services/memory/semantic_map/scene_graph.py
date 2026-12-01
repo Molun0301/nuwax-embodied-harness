@@ -74,15 +74,17 @@ class SceneGraphService:
 
     def _capture(self):
         with self._lock:
+            if self._index is not None and self._within_deadline(self._index.valid_until):
+                capture = self.memory.capture_scene_partition(segmenter=self._segmenter)
+                if self._source_key(capture) == self._index_key:
+                    capture["valid_until"] = self._index.valid_until
+                    self._assert_capture(capture)
+                    return capture, self._index
+
+            # 未命中时用同一次完整捕获的记录和分区构图，查询期间仍检查分区和到期时刻。
             capture = self.memory.capture_scene_graph_state(segmenter=self._segmenter)
             binding = capture["binding"]
             self._library_name = capture["library_name"]
-            records = capture["memory_snapshot"].records
-            source_key = (binding_value(binding), tuple(space.scene_space_id for space in capture["spaces"]),
-                          *(records[kind] for kind in ("scene_space", "memory", "instance")))
-            if self._index is not None and source_key == self._index_key and self._within_deadline(self._index.valid_until):
-                self._assert_capture(capture)
-                return capture, self._index
             spaces = sorted((space for space in capture["spaces"]
                 if same_scope(space.metadata.get("map_binding", {}), binding)
                 and str(space.review_status.value) not in ("stale", "rejected")), key=lambda value: value.scene_space_id)
@@ -96,9 +98,15 @@ class SceneGraphService:
             index = self._build(capture, spaces, geometry, graph_revision=revision)
             self._assert_capture(capture)
             self._geometry, self._geometry_key = geometry, geometry_key
-            self._index, self._index_key = index, source_key
+            self._index, self._index_key = index, self._source_key(capture)
             self._publication_sequence = sequence
             return capture, index
+
+    @staticmethod
+    def _source_key(capture):
+        records = capture["memory_snapshot"].records
+        return (binding_value(capture["binding"]), tuple(space.scene_space_id for space in capture["spaces"]),
+                *(records[kind] for kind in ("scene_space", "memory", "instance")))
 
     @staticmethod
     def _within_deadline(valid_until):

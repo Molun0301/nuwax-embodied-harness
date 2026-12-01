@@ -4,7 +4,9 @@ use super::{
     global_search::{GlobalTarget, SeedRegion},
     nearest::NearestPointIndex,
 };
-use nalgebra::{Isometry3, Matrix3, Point3, Translation3, UnitQuaternion, Vector3};
+use nalgebra::{
+    Isometry3, Matrix3, Point3, SMatrix, SVector, Translation3, UnitQuaternion, Vector3,
+};
 
 use super::features::{estimate_normals, voxel_downsample};
 use rayon::prelude::*;
@@ -211,6 +213,8 @@ pub const WALL_NORMAL_Z_MAX: f64 = 0.7;
 
 // Go2 办公室录制针对零错误接受选出的冲突比例。
 const CONFLICT_RATIO_MAX: f64 = 15.0 / 323.0;
+const SEED_CONFLICT_MAX: f64 = 0.0025;
+const SEED_WALL_RANGE_M: f64 = 2.0;
 const GLOBAL_VOXEL_M: f64 = 0.2;
 
 /// 计算变换相对 world z-up 的倾斜角（度）。
@@ -375,7 +379,7 @@ impl SourceCloud {
 pub struct RelocalizationScore {
     /// 墙面源点中0.15米内有目标点的比例。
     pub wall_fitness: f64,
-    /// 射线中段穿过地图竖向结构体素且终点无地图对应的比例。
+    /// 射线中段穿过地图竖向结构体素且终点无对应的比例，人工近域以近距失配加权。
     pub penetration: f64,
     /// 墙面内点均方根误差。
     pub rmse: f64,
@@ -386,8 +390,12 @@ pub struct RelocalizationScore {
 impl RelocalizationScore {
     /// 按任务规定的四个条件判断结果。
     pub fn accepts(&self, transform: &Isometry3<f64>) -> bool {
+        self.accepts_with_conflict_limit(transform, CONFLICT_RATIO_MAX)
+    }
+
+    fn accepts_with_conflict_limit(&self, transform: &Isometry3<f64>, limit: f64) -> bool {
         self.wall_fitness >= 0.45
-            && self.penetration <= CONFLICT_RATIO_MAX
+            && self.penetration <= limit
             && is_upright(transform, GRAVITY_TILT_MAX_DEG)
             && self.rmse.is_finite()
     }
@@ -398,12 +406,20 @@ impl RelocalizationScore {
 
     /// 只用于日志，逐项说明原接受条件未通过的原因。
     pub fn rejection_reason(&self, transform: &Isometry3<f64>) -> String {
+        self.rejection_reason_with_conflict_limit(transform, CONFLICT_RATIO_MAX)
+    }
+
+    fn rejection_reason_with_conflict_limit(
+        &self,
+        transform: &Isometry3<f64>,
+        limit: f64,
+    ) -> String {
         let mut reasons = Vec::new();
         if !(self.wall_fitness >= 0.45) {
             reasons.push("墙面适配度未达到0.45".to_owned());
         }
-        if !(self.penetration <= CONFLICT_RATIO_MAX) {
-            reasons.push(format!("射线穿透比例未满足不高于{CONFLICT_RATIO_MAX}"));
+        if !(self.penetration <= limit) {
+            reasons.push(format!("射线穿透比例未满足不高于{limit}"));
         }
         if !is_upright(transform, GRAVITY_TILT_MAX_DEG) {
             reasons.push("竖直偏角未满足不大于10度".to_owned());
@@ -430,6 +446,17 @@ pub fn score_relocalization(
     transform: Isometry3<f64>,
     target: &TargetCache,
 ) -> RelocalizationScore {
+    score_alignment(source, transform, target, false)
+}
+
+fn score_alignment(
+    source: &SourceCloud,
+    transform: Isometry3<f64>,
+    target: &TargetCache,
+    caller_seed: bool,
+) -> RelocalizationScore {
+    let mut near_walls = 0_usize;
+    let mut near_misses = 0_usize;
     let mut walls = 0_usize;
     let mut inliers = 0_usize;
     let mut squared_error = 0.0;
@@ -463,6 +490,10 @@ pub fn score_relocalization(
         let origin = transform * origin;
         let direction = point - origin;
         let length = direction.norm();
+        if caller_seed && length < SEED_WALL_RANGE_M {
+            near_walls += 1;
+            near_misses += usize::from(matched.is_none());
+        }
         let direction = direction / length;
         let endpoint_exclusion = 0.3_f64.max(2.0 * 0.1 / direction.dot(&normal).abs());
         let sample_end = length - endpoint_exclusion;
@@ -488,9 +519,18 @@ pub fn score_relocalization(
     }
     // 2×2 对称矩阵的较小特征值。
     let smaller = (xx + yy) / 2.0 - (((xx - yy) / 2.0).powi(2) + xy * xy).sqrt();
+    let penetration = penetrated as f64 / rays.max(1) as f64;
+    let penetration = if caller_seed {
+        // 同时看全窗的射线冲突与短射线的墙面失配。补计一次失配，防止少量近点
+        // 偶然对上时把远处的冲突清零；没有近墙时失配比例为 1。
+        let near_miss = (near_misses + 1) as f64 / (near_walls + 1) as f64;
+        penetration * near_miss
+    } else {
+        penetration
+    };
     RelocalizationScore {
         wall_fitness: inliers as f64 / walls.max(1) as f64,
-        penetration: penetrated as f64 / rays.max(1) as f64,
+        penetration,
         rmse: if inliers == 0 {
             f64::INFINITY
         } else {
@@ -646,6 +686,52 @@ fn sort_candidates(candidates: &mut [(Isometry3<f64>, RelocalizationScore, usize
     });
 }
 
+fn refine_seed_alignment(
+    source: &SourceCloud,
+    target: &TargetCache,
+    initial: Isometry3<f64>,
+    odom: Isometry3<f64>,
+) -> (Isometry3<f64>, usize) {
+    let mut transform = initial;
+    for iteration in 0..40 {
+        let pivot = (transform * odom).translation.vector;
+        let mut system = SMatrix::<f64, 6, 6>::zeros();
+        let mut rhs = SVector::<f64, 6>::zeros();
+        for (point, normal) in source.points.iter().zip(&source.normals) {
+            let point = transform * point;
+            let Some((index, distance_squared)) = target.index.nearest(&point) else {
+                continue;
+            };
+            if distance_squared > 0.4_f64.powi(2) {
+                continue;
+            }
+            // 远离对应平面的点对解的影响更小，避免变动家具把近处墙面对齐拉偏。
+            let weight = (1.0 + distance_squared / 0.1_f64.powi(2)).recip();
+            let normal = transform.rotation * normal;
+            let axis = (point.coords - pivot).cross(&normal);
+            let row = SVector::<f64, 6>::new(normal.x, normal.y, normal.z, axis.x, axis.y, axis.z)
+                * weight;
+            system += row * row.transpose();
+            rhs += row * (normal.dot(&(target.points[index] - point)) * weight);
+        }
+        let svd = system.svd(true, true);
+        let tolerance = f64::EPSILON * 6.0 * svd.singular_values.max();
+        let step = svd.solve(&rhs, tolerance).expect("求解加权平面残差");
+        let translation = Vector3::new(step[0], step[1], step[2]);
+        let axis = Vector3::new(step[3], step[4], step[5]);
+        if translation.norm_squared().max(axis.norm_squared()) < 1e-10 {
+            return (transform, iteration);
+        }
+        let rotation = UnitQuaternion::from_scaled_axis(axis);
+        let delta = Isometry3::from_parts(
+            Translation3::from(pivot + translation - rotation * pivot),
+            rotation,
+        );
+        transform = delta * transform;
+    }
+    (transform, 40)
+}
+
 fn finish_global_candidates(
     source: &SourceCloud,
     target: &TargetCache,
@@ -661,7 +747,16 @@ fn finish_global_candidates(
     };
     let registrations: Vec<_> = candidates
         .par_iter()
-        .map(|&initial| local_registration(source, target, initial, odom))
+        .map(|&initial| {
+            let registration = local_registration(source, target, initial, odom)?;
+            let (transform, iterations) = if automatic {
+                (registration.transformation, 0)
+            } else {
+                refine_seed_alignment(source, target, registration.transformation, odom)
+            };
+            let score = score_alignment(source, transform, target, !automatic);
+            Ok::<_, String>((transform, score, registration.iterations + iterations))
+        })
         .collect();
     let mut result = RelocalizationResult {
         registration: IcpResult {
@@ -679,14 +774,9 @@ fn finish_global_candidates(
     for (index, registration) in registrations.into_iter().enumerate() {
         let number = index + 1;
         match registration {
-            Ok(registration) => {
-                let transform = registration.transformation;
-                result.registration.iterations += registration.iterations;
-                refined.push((
-                    transform,
-                    score_relocalization(source, transform, target),
-                    number,
-                ));
+            Ok((transform, score, iterations)) => {
+                result.registration.iterations += iterations;
+                refined.push((transform, score, number));
             }
             Err(error) => result.attempts.push(format!(
                 "来源={origin}第{number}候选（精配准），拒绝：局部配准出错：{error}"
@@ -705,13 +795,18 @@ fn finish_global_candidates(
     result.fitness = score.wall_fitness;
     let agrees_with_local = confirmed_local
         .is_some_and(|pose| !different_positions(&(transformation * odom), &(pose * odom)));
-    if score.accepts(&transformation) {
+    let conflict_limit = if automatic {
+        CONFLICT_RATIO_MAX
+    } else {
+        SEED_CONFLICT_MAX
+    };
+    if score.accepts_with_conflict_limit(&transformation, conflict_limit) {
         if automatic && !score.constrained() {
             result.one_direction = true;
         } else if !agrees_with_local
             && refined.get(1).is_some_and(|(second, runner_up, _)| {
                 different_positions(&(transformation * odom), &(*second * odom))
-                    && runner_up.accepts(second)
+                    && runner_up.accepts_with_conflict_limit(second, conflict_limit)
                     && runner_up.wall_fitness >= score.wall_fitness * 0.9
             })
         {
@@ -729,8 +824,9 @@ fn finish_global_candidates(
             } else {
                 "接受".to_owned()
             }
-        } else if !score.accepts(transform) {
-            format!("拒绝：{}", score.rejection_reason(transform))
+        } else if !score.accepts_with_conflict_limit(transform, conflict_limit) {
+            let reason = score.rejection_reason_with_conflict_limit(transform, conflict_limit);
+            format!("拒绝：{reason}")
         } else if rank == 0 && result.one_direction {
             "拒绝：水平约束度未达到0.05".into()
         } else if result.ambiguous {

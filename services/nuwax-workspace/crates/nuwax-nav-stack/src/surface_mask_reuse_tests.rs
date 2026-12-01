@@ -217,7 +217,8 @@ fn mask_cells_presence_extent_and_layout_bits_use_cold_current_message_geometry(
                 _ => unreachable!(),
             }
         }
-        schema::validate_navigation_map_3d(&FineFixtureSource::new(config().geometry).message(&next)).unwrap();
+        let next = cache.source.message(&next);
+        schema::validate_navigation_map_3d(&next).unwrap();
         let current = cache.build(&next).unwrap();
         assert!(Arc::ptr_eq(&physical, &crate::surface_map::tests::physical_snapshot(&cache).unwrap()), "{variant}");
         assert!(!old.same_geometry(&current), "{variant} must not reuse the old derived graph");

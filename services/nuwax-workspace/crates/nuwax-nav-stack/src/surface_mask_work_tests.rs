@@ -8,6 +8,7 @@ fn invalid_new_mask_never_reuses_or_replaces_the_complete_baseline() {
         let mut cache=SurfaceGeometryCache::new(config().geometry);
         let original=cache.build(&message).unwrap();
         advance_mask(&mut message,false);
+        let message=cache.source.message(&message);
         let mut invalid=message.clone();
         let mask=invalid.virtual_obstacles.as_mut().unwrap();
         match variant {
@@ -17,7 +18,10 @@ fn invalid_new_mask_never_reuses_or_replaces_the_complete_baseline() {
         }
         assert!(cache.build(&invalid).is_err(),"{variant} returned a stale success");
         let recovered=cache.build(&message).unwrap();
-        assert!(Arc::ptr_eq(&original,&recovered),"{variant} advanced failed metadata");
+        assert!(nuwax_nav_runtime::native_map::same_source_geometry(&original,&recovered),"{variant} changed baseline geometry");
+        assert_eq!(original.collision_revision(),Some(1));
+        assert_eq!(recovered.collision_revision(),Some(2));
+        assert!(Arc::ptr_eq(&recovered,&cache.build(&message).unwrap()));
     }
 }
 

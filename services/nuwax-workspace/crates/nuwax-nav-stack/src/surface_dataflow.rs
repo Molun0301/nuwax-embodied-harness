@@ -1495,7 +1495,9 @@ goal: schema::PoseStamped {
         assert_eq!(cache.last_build_stats().unwrap().kind, SurfaceBuildKind::Full);
         let next = prepare_surface_map(map_message(2, "map"), Instant::now(), &configured, &mut cache)
             .snapshot.unwrap();
-        assert!(Arc::ptr_eq(&first, &next));
+        assert!(nuwax_nav_runtime::native_map::same_source_geometry(&first, &next));
+        assert_eq!(first.collision_revision(), Some(1));
+        assert_eq!(next.collision_revision(), Some(2));
         assert_eq!(cache.last_build_stats().unwrap().kind, SurfaceBuildKind::Reused);
         let mut changed = map_message(3, "map");
         for value in [3.55_f32, 0.55, 2.35] { changed.cloud.data.extend_from_slice(&value.to_le_bytes()); }
@@ -1534,6 +1536,7 @@ goal: schema::PoseStamped {
         let physical = crate::surface_map::tests::physical_snapshot(&cache).unwrap();
         let mut message = map_message(2, "map");
         message.virtual_obstacles = Some(virtual_mask(&message, true));
+        let mut message = cache.source.message(&message);
         let constrained =
             prepare_surface_map(message.clone(), Instant::now(), &configured, &mut cache);
         assert!(native_ground_route(plain.snapshot.as_ref().unwrap(),[0.55,1.55,2.1],[3.05,1.55,2.1]));
@@ -1559,9 +1562,12 @@ goal: schema::PoseStamped {
         let mut second = map_message(2, "mask-revision");
         second.revision = 2;
         second.virtual_obstacles = Some(virtual_mask(&second, true));
+        let second = cache.source.message(&second);
         let repeated_mask = cache.build(&second).unwrap();
         assert!(Arc::ptr_eq(&physical, &crate::surface_map::tests::physical_snapshot(&cache).unwrap()));
-        assert!(Arc::ptr_eq(&old, &repeated_mask));
+        assert!(nuwax_nav_runtime::native_map::same_source_geometry(&old, &repeated_mask));
+        assert_eq!(old.collision_revision(), Some(1));
+        assert_eq!(repeated_mask.collision_revision(), Some(2));
         assert!(Arc::ptr_eq(&repeated_mask, &cache.build(&second).unwrap()));
         let mut third = map_message(3, "mask-revision");
         third.revision = 3;

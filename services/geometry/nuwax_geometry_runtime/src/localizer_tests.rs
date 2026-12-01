@@ -396,6 +396,9 @@ fn l6_write_permission_uses_both_existing_limits() {
     }
 }
 
+// 地面是机体下方的实测层，两个平行墙面用于已知初值的续建测试。
+const L6_GROUND_Z: f64 = -0.025;
+
 // 沿用 G6 的两墙和地面，3,200 个采样点均落在精细体素中心。
 fn l6_surfaces() -> Vec<Point3<f64>> {
     let mut points = Vec::new();
@@ -415,7 +418,7 @@ fn l6_surfaces() -> Vec<Point3<f64>> {
             points.push(Point3::new(
                 -1.975 + i as f64 * 0.1,
                 -1.975 + j as f64 * 0.1,
-                0.025,
+                L6_GROUND_Z,
             ));
         }
     }
@@ -791,7 +794,7 @@ async fn l6_sparse_floor_accumulates_frame_hits_in_coarse_cells() {
                     let p = Point3::new(
                         f64::from(x * 4 + (slot % 4) as i32) * 0.05 + 0.025,
                         f64::from(y * 4 + (slot / 4) as i32) * 0.05 + 0.025,
-                        0.025,
+                        L6_GROUND_Z,
                     );
                     let (x, y, z) = voxel_key((map_from_odom * p).into(), VOXEL_SIZE).unwrap();
                     let key = [x, y, z];

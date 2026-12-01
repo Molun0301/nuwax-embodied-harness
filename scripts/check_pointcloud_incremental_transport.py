@@ -1,5 +1,6 @@
 """离线验证分页 WS 编码、精确基线、慢客户端和不可变事务。"""
 import asyncio
+from contextlib import nullcontext
 import importlib.util
 import json
 import os
@@ -133,10 +134,13 @@ class StreamBus:
 class SocketLifecycle(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.bus=StreamBus();self.current=snapshot(total=1024*5)
-        self.runtime=NS(streams=NS(stream_bus=self.bus,get_pointcloud_map_snapshot=lambda:self.current))
+        self.runtime=NS(
+            streams=NS(stream_bus=self.bus, get_pointcloud_map_snapshot=lambda: self.current),
+            perception=NS(point_cloud_consumer=nullcontext),
+        )
         self.router=Router();cloud.install_pointcloud_stream(self.router,self.runtime)
         self.socket=Socket();self.task=asyncio.create_task(self.router.endpoint(self.socket))
-        self.assertEqual(await self.socket.sent.get(),{'type':'pointcloud.ready','version':2})
+        self.assertEqual(await asyncio.wait_for(self.socket.sent.get(), 1), {'type':'pointcloud.ready','version':2})
     async def asyncTearDown(self):
         await self.socket.incoming.put({'type':'websocket.disconnect'})
         await asyncio.wait_for(self.task,1)

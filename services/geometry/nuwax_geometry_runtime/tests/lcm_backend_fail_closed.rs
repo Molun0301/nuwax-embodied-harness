@@ -397,10 +397,17 @@ const OBSTACLE_X: f32 = 0.6;
 
 fn points(stamp: u64) -> PublishPointCloudRequest {
     let mut points = Vec::new();
+    // 与配置的站立地面高度一致，实测地面覆盖机体所在位置。
+    for x in 0..70 {
+        for y in 0..30 {
+            for value in [-1.0 + x as f32 * 0.05, -1.0 + y as f32 * 0.05, -0.2] {
+                points.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+    }
     for x in 0..30 {
         for y in 0..30 {
             for p in [
-                [1.0 + x as f32 * 0.05, -1.0 + y as f32 * 0.05, 0.0],
                 [2.5, -1.0 + y as f32 * 0.05, x as f32 * 0.05],
                 [1.0 + x as f32 * 0.05, 0.5, y as f32 * 0.05],
             ] {

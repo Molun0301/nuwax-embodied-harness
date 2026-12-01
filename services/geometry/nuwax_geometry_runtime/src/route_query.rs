@@ -31,14 +31,14 @@ pub(crate) fn plan_routes(
         return Err(Status::failed_precondition("规划地图已切换"));
     }
     let meta = grid.meta.as_ref().unwrap();
-    let options = GoalOptions {
-        position_tolerance_m: request.position_tolerance_m,
-        yaw_tolerance_rad: request.yaw_tolerance_rad,
-        ..GoalOptions::default()
-    };
-    options.validate().map_err(Status::invalid_argument)?;
-    let pairs = request.routes.iter().map(|RouteEndpoints { start, goal }| {
-        Ok((endpoint(start.as_ref(), &meta.frame_id)?, endpoint(goal.as_ref(), &meta.frame_id)?))
+    let pairs = request.routes.iter().map(|RouteEndpoints { start, goal, position_tolerance_m }| {
+        let options = GoalOptions {
+            position_tolerance_m: *position_tolerance_m,
+            yaw_tolerance_rad: request.yaw_tolerance_rad,
+            ..GoalOptions::default()
+        };
+        options.validate().map_err(Status::invalid_argument)?;
+        Ok((endpoint(start.as_ref(), &meta.frame_id)?, endpoint(goal.as_ref(), &meta.frame_id)?, options))
     }).collect::<Result<Vec<_>, Status>>()?;
     let mut result = PlanRoutesResponse {
         map_timestamp_ns: meta.timestamp_ns,
@@ -51,7 +51,7 @@ pub(crate) fn plan_routes(
         let mut builder = SurfaceInputBuilder::new().map_err(Status::failed_precondition)?;
         let physical = builder.build(sealed).map_err(Status::failed_precondition)?;
         let map = apply_forbidden(physical, publication.forbidden).map_err(Status::failed_precondition)?;
-        for (start, goal) in pairs {
+        for (start, goal, options) in pairs {
             let start = place_surface_start(&map, &start, &config.body_envelope);
             let body = |p: PoseStamped| {
                 let v = p.pose.position;
@@ -82,7 +82,7 @@ pub(crate) fn plan_routes(
             f64::from(meta.resolution), meta.width, meta.height,
             grid.data.into_iter().map(|value| simple_occupancy_cell(value as i8)).collect());
         planner.update_occupancy(occupancy).map_err(|e| Status::failed_precondition(e.to_string()))?;
-        for (start, goal) in pairs {
+        for (start, goal, options) in pairs {
             let z = start.pose.position.z;
             let route = planner.clone().query_route(start.pose, goal.pose, options)
                 .map(|path| PlannedRoute {

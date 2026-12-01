@@ -253,10 +253,11 @@ class GeometryClient:
             request.seed.CopyFrom(pb.PlanarSeed(x=seed[0], y=seed[1], yaw=seed[2]))
         return _relocalization(self._call("Relocalize", request, timeout_sec))
 
-    def plan_routes(self, map_name, session_id, pairs, *, position_tolerance_m, yaw_tolerance_rad):
+    def plan_routes(self, map_name, session_id, pairs, *, yaw_tolerance_rad):
         request = pb.PlanRoutesRequest(map_name=map_name, session_id=session_id,
-            position_tolerance_m=position_tolerance_m, yaw_tolerance_rad=yaw_tolerance_rad,
-            routes=[pb.RouteEndpoints(start=_pose_message(start), goal=_pose_message(goal)) for start, goal in pairs])
+            yaw_tolerance_rad=yaw_tolerance_rad,
+            routes=[pb.RouteEndpoints(start=_pose_message(start), goal=_pose_message(goal), position_tolerance_m=tolerance)
+                    for start, goal, tolerance in pairs])
         reply = self._call("PlanRoutes", request, None)
         return {"planner": reply.planner, "map_revision": str(reply.map_timestamp_ns),
                 "routes": [{"path": [(p.x, p.y, p.z) for p in route.path], "reason": route.reason,

@@ -7,12 +7,19 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from typing import Optional, Union
 
+import numpy as np
+
 from contracts.geometry import Pose as MemoryPose, Quaternion, Vector3
 from contracts.memory import SemanticMemoryEntry, TaggedLocation
 from contracts.spatial_memory import NavigationCandidate, SceneSpace, SceneSpaceReviewStatus
 from core.errors import GatewayError
 from services.geometry.state import Pose
-from services.memory.semantic_map.room_segmentation import pose_in_scene_space
+from services.memory.semantic_map.room_passages import clearance
+from services.memory.semantic_map.room_segmentation import _local, _world, pose_in_scene_space
+
+
+REGION_POSITION_TOLERANCE_M = 0.35
+REGION_YAW_TOLERANCE_RAD = 0.3
 
 
 @dataclass(frozen=True)
@@ -21,6 +28,7 @@ class MemoryTarget:
     target_name: str
     region: Optional[SceneSpace] = None
     candidate: Optional[Union[NavigationCandidate, SemanticMemoryEntry, TaggedLocation, SceneSpace]] = None
+    position_tolerance_m: float = REGION_POSITION_TOLERANCE_M
 
 
 def _new_pose(pose: MemoryPose) -> Pose:
@@ -29,17 +37,41 @@ def _new_pose(pose: MemoryPose) -> Pose:
                 pose.frame_id, round(pose.timestamp.timestamp() * 1e9))
 
 
-REGION_POSITION_TOLERANCE_M = 0.35
-REGION_YAW_TOLERANCE_RAD = 0.3
-
-
 def region_navigation_pose(memory, space):
-    """查询和按名导航都以同一巡检或入口位姿为目标，只要求地图平面朝向。"""
+    """查询与按名导航共用区内目标和位置容差，以原巡检或入口位姿为参考。"""
     target = memory._scene_space_navigation_pose(space)
     if target is None:
         return None
     pose = _new_pose(target)
-    return replace(pose, qx=0.0, qy=0.0, qz=math.sin(pose.yaw / 2), qw=math.cos(pose.yaw / 2))
+    pose = replace(pose, qx=0.0, qy=0.0, qz=math.sin(pose.yaw / 2), qw=math.cos(pose.yaw / 2))
+    tolerance = REGION_POSITION_TOLERANCE_M
+    geometry = space.boundary.metadata.get("room_geometry") if space.boundary else None
+    if not geometry:
+        return pose, tolerance
+    resolution, origin = geometry["resolution_m"], geometry["origin"]
+    runs = geometry["row_runs"]
+    bottom, top = runs[0][0], runs[-1][0] + 1
+    left = min(begin for _, begin, _ in runs)
+    right = max(end for _, _, end in runs)
+    region = np.zeros((top - bottom, right - left), dtype=np.uint8)
+    for row, begin, end in runs:
+        region[row - bottom, begin - left:end - left] = 1
+    free = clearance(region)
+    x, y = _local(pose.x, pose.y, origin, resolution)
+    col, row = math.floor(x) - left, math.floor(y) - bottom
+    # 从格中心距扣掉格的外接半径。该余量覆盖相邻非区域格的所有点。
+    cell_radius = math.sqrt(0.5)
+    if 0 <= col < region.shape[1] and 0 <= row < region.shape[0]:
+        offset = math.hypot(x - math.floor(x) - .5, y - math.floor(y) - .5)
+        if (free[row, col] - cell_radius - offset) * resolution >= tolerance:
+            return pose, tolerance
+    # 尽量保留原位置容差。在能容纳它的位置中，优先选离原巡检点最近的格。
+    best_clearance = min(float(free.max()), tolerance / resolution + cell_radius)
+    rows, cols = np.where(free >= best_clearance)
+    best = np.argmin((cols + left + .5 - x) ** 2 + (rows + bottom + .5 - y) ** 2)
+    goal_x, goal_y = _world(cols[best] + left + .5, rows[best] + bottom + .5, origin, resolution)
+    tolerance = min(tolerance, (float(free[rows[best], cols[best]]) - cell_radius) * resolution)
+    return replace(pose, x=goal_x, y=goal_y), tolerance
 
 
 def _memory_pose(pose: Pose) -> MemoryPose:
@@ -90,11 +122,12 @@ class NavigationMemory:
         space = explicit or numbered or next((s for s in active_spaces if normalized in {
             normalize(v) for v in self._memory._scene_space_label_texts(s)}), None)
         if space is not None:
-            pose = region_navigation_pose(self._memory, space)
-            if pose is None:
+            destination = region_navigation_pose(self._memory, space)
+            if destination is None:
                 raise GatewayError(f"场景空间 {target_name} 没有可导航位姿",
                                    error_code="memory_target_pose_missing", http_status=409)
-            return MemoryTarget(pose, space.primary_label or target_name, space, space)
+            pose, tolerance = destination
+            return MemoryTarget(pose, space.primary_label or target_name, space, space, tolerance)
         for memory in reversed(memories):
             if memory.map_name != map_name:
                 continue

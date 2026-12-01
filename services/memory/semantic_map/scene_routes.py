@@ -6,7 +6,7 @@ from core.errors import GatewayError
 from services.geometry.client import GeometryError
 from services.memory.semantic_map.room_segmentation import _local
 from services.navigation.memory_targets import (
-    REGION_POSITION_TOLERANCE_M, REGION_YAW_TOLERANCE_RAD, region_navigation_pose,
+    REGION_YAW_TOLERANCE_RAD, region_navigation_pose,
 )
 
 
@@ -57,7 +57,8 @@ def plan_region_routes(memory, capture, index, pair=None):
         pairs = {pair}
     results, endpoints = {}, {}
     for a, b in sorted(pairs):
-        start = live if a == current else goals[a]
+        source_goal = goals[a]
+        start = live if a == current else (source_goal[0] if source_goal else None)
         goal = goals[b]
         result = {"from_region_id": a, "to_region_id": b,
                   "start_kind": "robot_pose" if a == current else "region_pose",
@@ -67,12 +68,12 @@ def plan_region_routes(memory, capture, index, pair=None):
         if start is None or goal is None:
             result["reason"] = "起点区域缺少导航位姿" if start is None else "终点区域缺少导航位姿"
         else:
-            endpoints[a, b] = (start, goal)
+            endpoints[a, b] = (start, *goal)
     source = None
     if endpoints:
         try:
             reply = memory.geometry.plan_routes(capture["library_name"], state.session_id, endpoints.values(),
-                position_tolerance_m=REGION_POSITION_TOLERANCE_M, yaw_tolerance_rad=REGION_YAW_TOLERANCE_RAD)
+                yaw_tolerance_rad=REGION_YAW_TOLERANCE_RAD)
         except GeometryError as error:
             for key in endpoints:
                 results[key]["reason"] = error.message

@@ -281,31 +281,35 @@ struct Planner {
     if(std::isnan(found->second.soft))found->second.soft=compute_clearance_cost(edge);
     return found->second.soft;
   }
-  double compute_clearance_cost(const Edge& edge) const {
-    const double q=cfg.resolution,margin=std::max(0.05,q);
-    const double radius=clearance_radius,range=2.*margin,reach=radius+range;
+  double clearance_ratio(double x,double y,double ground) const {
+    const double q=cfg.resolution,range=2.*std::max(0.05,q),reach=clearance_radius+range;
     double clearance=range;
-    for(int i=0;i<=2;++i) {
-      const double t=i*.5,ground=edge[2]+t*(edge[5]-edge[2]);
-      const double x=edge[0]+t*(edge[3]-edge[0]),y=edge[1]+t*(edge[4]-edge[1]);
-      const double bottom=ground+cfg.body_to_ground+surface_collision::lowerOffset(cfg.max_step,cfg.body_to_ground,cfg.body_z_min);
-      const double top=ground+cfg.body_to_ground+cfg.body_z_max;
-      for(int bx=bucket(int(std::floor((x-reach)/q)));bx<=bucket(int(std::floor((x+reach)/q)));++bx)
-        for(int by=bucket(int(std::floor((y-reach)/q)));by<=bucket(int(std::floor((y+reach)/q)));++by) {
-          auto block=collision_buckets.find({bx,by});if(block==collision_buckets.end())continue;
-          auto band=std::upper_bound(block->second.begin(),block->second.end(),bottom+1e-8,
-              [](double low,const PctBand& b){return low<b.high;});
-          for(;band!=block->second.end();++band) {
-            if(!surface_collision::overlaps(band->low,band->high,bottom,top))continue;
-            if (is_support(*band,ground)) continue;
-            const double dx=std::max(0.,std::abs((band->x+.5)*q-x)-q/2.);
-            const double dy=std::max(0.,std::abs((band->y+.5)*q-y)-q/2.);
-            clearance=std::min(clearance,std::hypot(dx,dy)-radius);
-          }
+    const double bottom=ground+cfg.body_to_ground+surface_collision::lowerOffset(cfg.max_step,cfg.body_to_ground,cfg.body_z_min);
+    const double top=ground+cfg.body_to_ground+cfg.body_z_max;
+    for(int bx=bucket(int(std::floor((x-reach)/q)));bx<=bucket(int(std::floor((x+reach)/q)));++bx)
+      for(int by=bucket(int(std::floor((y-reach)/q)));by<=bucket(int(std::floor((y+reach)/q)));++by) {
+        auto block=collision_buckets.find({bx,by});if(block==collision_buckets.end())continue;
+        auto band=std::upper_bound(block->second.begin(),block->second.end(),bottom+1e-8,
+            [](double low,const PctBand& b){return low<b.high;});
+        for(;band!=block->second.end();++band) {
+          if(!surface_collision::overlaps(band->low,band->high,bottom,top))continue;
+          if (is_support(*band,ground)) continue;
+          const double dx=std::max(0.,std::abs((band->x+.5)*q-x)-q/2.);
+          const double dy=std::max(0.,std::abs((band->y+.5)*q-y)-q/2.);
+          clearance=std::min(clearance,std::hypot(dx,dy)-clearance_radius);
         }
+      }
+    // 外包圆在窄门可以有负净距，只作路线排序。硬碰撞用真实机身矩形。
+    return 1.-clearance/range;
+  }
+  double compute_clearance_cost(const Edge& edge) const {
+    double ratio=0.;
+    for(int i=0;i<=2;++i) {
+      const double t=i*.5;
+      ratio=std::max(ratio,clearance_ratio(edge[0]+t*(edge[3]-edge[0]),edge[1]+t*(edge[4]-edge[1]),
+                                          edge[2]+t*(edge[5]-edge[2])));
     }
-    // 包络在窄门处可有负净距，软代价仍连续；原真实多边形硬判定保留通行能力。
-    return 20.*(1.-clearance/range)*std::hypot(edge[3]-edge[0],edge[4]-edge[1])/q;
+    return 20.*ratio*std::hypot(edge[3]-edge[0],edge[4]-edge[1])/cfg.resolution;
   }
   // 用机身半宽内的实测高度拟合平面；各高度须能由同一连续面在原测量精度内描述。
   double grade_sq(XY key,double height) const {
@@ -591,6 +595,8 @@ struct Planner {
     size_t alternative=start_id;
     Pose alternative_pose{};
     double alternative_error=INFINITY;
+    // 同一实测格的各朝向可复用转身软代价；碰撞仍按每段实际姿态扫掠。
+    std::unordered_map<size_t,double> turn_clearance;
     auto relax=[&](const OrientedEntry& current,const Pose& a,int layer,int x,int y,int heading,bool rotate) {
       const bool start_cell=x==sx&&y==sy&&layer==sl;
       const bool goal_cell=x==gx&&y==gy&&layer==gl;
@@ -608,8 +614,15 @@ struct Planner {
         if (!allowed({a[0],a[1],a[2],b[0],b[1],b[2]})) return;
       }
       // 同等安全的转接优先沿机身前向行进，侧移量按真实长度计费。
+      double turning_cost=clearance_radius*turning;
+      if (rotate && turning>0.) {
+        const auto cell=current.id/heading_count;
+        auto [entry,added]=turn_clearance.try_emplace(cell);
+        if(added)entry->second=clearance_ratio(a[0],a[1],a[2]);
+        turning_cost*=1.+entry->second;
+      }
       const double distance=current.distance+linear*(1.+cost(layer*ny+y,x)/20.)+
-          lateral+std::max(0.,backward)+std::abs(b[2]-a[2])+clearance_radius*turning;
+          lateral+std::max(0.,backward)+std::abs(b[2]-a[2])+turning_cost;
       const size_t id=cell_id(layer,x,y,heading);
       auto old=nodes.find(id);
       if(old!=nodes.end()&&old->second.distance<=distance)return;

@@ -61,6 +61,7 @@
 .c-monitor { display: grid; grid-template-columns: minmax(0, 1fr) var(--side-w, 388px); height: 100%; }
 .c-monitor.is-collapsed { grid-template-columns: minmax(0, 1fr) 0px; }
 .c-stage { position: relative; overflow: hidden; background: var(--stage-bg); min-width: 0; }
+.c-stage[data-view="3d"] { background: var(--stage-cloud-bg); }
 .c-stage[data-tone="dark"] { background: var(--stage-video); }
 .c-maplayer { position: absolute; inset: 0; }
 .c-map2d, .c-map3d, .c-graph { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }

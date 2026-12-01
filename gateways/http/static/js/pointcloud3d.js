@@ -27,7 +27,7 @@ const COLORS = {
 
 // 舞台配色跟随主题：新控制台在 web/shared/neh-ui.css 定义舞台变量（背景与 2D 相同，亮暗两套）；
 // 旧控制台没有这些变量，保持深色背景与上面的原叠加色。
-const STAGE_COLOR_VARS = [['background', '--stage-bg'], ['robot', '--stage-robot'], ['frontier', '--stage-frontier'],
+const STAGE_COLOR_VARS = [['background', '--stage-cloud-bg'], ['robot', '--stage-robot'], ['frontier', '--stage-frontier'],
   ['trajectory', '--stage-trajectory'], ['navPath', '--stage-path'], ['localPath', '--stage-local-path'], ['retainedPath', '--stage-retained-path'],
   ['navGoal', '--stage-goal'], ['semantic', '--stage-item'], ['semanticFallback', '--stage-item'], ['semanticSelected', '--stage-item-selected']];
 function stageCss() {
@@ -58,23 +58,28 @@ function rgbToOklab(rgb) {
     1.9779984951 * l - 2.4285922050 * m + 0.4505937099 * s,
     0.0259040371 * l + 0.7827717662 * m - 0.8086757660 * s];
 }
-function oklabToRgb([L, a, b]) {
+function oklabToLinear([L, a, b]) {
   const l = (L + 0.3963377774 * a + 0.2158037573 * b) ** 3;
   const m = (L - 0.1055613458 * a - 0.0638541728 * b) ** 3;
   const s = (L - 0.0894841775 * a - 1.2914855480 * b) ** 3;
   return [4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
     -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
-    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s].map(linearToSrgb);
+    -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s];
 }
-// 高度色配置按暗色舞台取，色带从地面起算：地面最暗、越高越亮。默认是低彩度冷色系：地面蓝灰、家具钢青、
-// 墙浅青、顶端近白薄荷；明度单调升高，色相由蓝灰向青、薄荷单调变化。为让点云在舞台底色上清楚，每档对暗色底色
-// 不低于 7:1；地面到家具（第 0 到第 1 档）的明度步子最大，墙的几档步子小。
-// 浅色舞台上保持色相与彩度，把 OKLab 明度翻到深色一侧：L' = 0.965 − 0.78 × L。默认色在浅色底上地面档约 5.7:1、
-// 其余更高；最高两档仍是带色相的深青灰，不成纯黑（顶点色按 8 位线性存，明度低于约 0.2 就只剩黑色）。
+// 高度色配置按暗色舞台取，色带从地面起算，像地形图：地面蓝灰（最暗、彩度低，路线画在上面仍分得开）、家具青、
+// 墙下段绿、墙上段沙黄、顶端浅珊瑚白；明度单调升高，相邻两档在 OKLab 里相差约 0.12（原来的近灰色系只差 0.05 左右，
+// 高度之间分不出）。暗色舞台上地面档约 5.6:1，其余更高。
+// 浅色舞台上保持色相，把 OKLab 明度翻到深色一侧：L' = 0.97 − 0.74 × L，彩度放大 1.3 倍让深色一侧仍看得出色相，
+// 超出 sRGB 时逐步降低彩度（各通道直接截断会让色相偏移）。三维的浅色底色比二维浅一档（--stage-cloud-bg），
+// 地面档约 5:1，其余更高。
 function stageHeightColor(rgb) {
   if (!stageCss() || document.documentElement.dataset.theme === 'dark') return rgb;
   const [L, a, b] = rgbToOklab(rgb);
-  return oklabToRgb([0.965 - 0.78 * L, a, b]);
+  const lightness = 0.97 - 0.74 * L;
+  for (let gain = 1.3; ; gain = Math.max(0, gain - 0.02)) {
+    const linear = oklabToLinear([lightness, a * gain, b * gain]);
+    if (gain === 0 || linear.every(value => value >= -1e-4 && value <= 1 + 1e-4)) return linear.map(linearToSrgb);
+  }
 }
 // 点的顶点颜色按线性值参与显示，配置里的颜色是网页常用的 sRGB 写法：原样交给顶点会显示得比写的浅一截
 // （深色背景上不明显，浅色背景上整片发白）。换成线性值后，显示出来就是配置的颜色。
@@ -94,7 +99,7 @@ const DEFAULT_POINTCLOUD3D_CONFIG = Object.freeze({
   spacingM: 0.1,
   size: 1.35,
   color: '#cbd5e1',
-  heightColors: Object.freeze(['#94a2af', '#a7c3cf', '#bad8db', '#cfe7e3', '#e8f3ee']),
+  heightColors: Object.freeze(['#7c8ea5', '#36b8c5', '#88d1a2', '#eed193', '#fedcd3']),
   groundColor: '#38bdf8',
   structureColor: '#f8fafc',
   objectColor: '#fbbf24',

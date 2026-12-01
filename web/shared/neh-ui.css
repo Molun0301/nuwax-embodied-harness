@@ -30,6 +30,8 @@
   --stage-frontier: #D02E7A; --stage-goal: #6440D0; --stage-robot: #E07020; --stage-item: #4F6E80; --stage-item-selected: #1F6FAE;
   /* 关系图连线：对舞台底色约 4:1（原来用分隔线色，与底色几乎一样）。 */
   --stage-graph-edge: #56656F;
+  /* 三维点云底色比二维浅一档：深色点在浅底上更清楚，各高度档的色相也看得出（二维的未知区仍与舞台底色相同）。 */
+  --stage-cloud-bg: #E4E9EC;
   --robot: #E8833A;
 
   --font: "Barlow", "PingFang SC", "HarmonyOS Sans SC", "MiSans", "Noto Sans CJK SC", "Noto Sans SC", "Source Han Sans SC", "Microsoft YaHei", system-ui, sans-serif;
@@ -70,7 +72,7 @@
   /* 局部路线用较饱和的青色：与三维点云同明度的青灰墙面点也分得开。 */
   --stage-trajectory: #B2A0F8; --stage-path: #A5E27E; --stage-local-path: #38E0F0; --stage-retained-path: #FFBA78;
   --stage-frontier: #F472B6; --stage-goal: #A78BFA; --stage-robot: #FBBF24; --stage-item: #8AA7B8; --stage-item-selected: #BDD7E5;
-  --stage-graph-edge: #7F8E97;
+  --stage-graph-edge: #7F8E97; --stage-cloud-bg: #0D1418;
   --shadow-1: 0 1px 2px rgba(0,0,0,.4);
   --shadow-2: 0 1px 2px rgba(0,0,0,.4), 0 8px 22px -8px rgba(0,0,0,.7);
   --shadow-3: 0 2px 6px rgba(0,0,0,.45), 0 20px 44px -14px rgba(0,0,0,.8);

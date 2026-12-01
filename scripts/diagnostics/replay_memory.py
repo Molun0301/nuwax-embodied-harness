@@ -9,7 +9,6 @@ from itertools import combinations, permutations
 import json
 import os
 from pathlib import Path
-import resource
 import sys
 from tempfile import TemporaryDirectory
 from time import perf_counter
@@ -21,11 +20,12 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from contracts.artifacts import ArtifactRetentionPolicy
-from contracts.geometry import FrameTree, Pose, Transform, Vector3
+from contracts.geometry import FrameTree, Pose, Transform
 from contracts.image import CameraInfo, ImageFrame
 from contracts.naming import build_observation_id
 from contracts.perception import Detection2D, Detection3D, Observation
 from contracts.runtime_views import PerceptionContext, SceneSummary
+from contracts.spatial_memory import SemanticInstance
 from core.config import ConfigStore
 from core.state_store import StateStore
 from gateways.capabilities.memory_queries import get_memory_item, search_memory
@@ -142,7 +142,7 @@ def make_sample(frame, data, photos, depths, cloud):
 def score_checkpoint(platform, truth, source_ids, removed, controlled):
     memory = platform.memory
     snap = memory.snapshot()
-    # 用入库源帧和原框关联人工身份。持久化与重复独立于是否挤入查询前 20。
+    # 用入库源帧和原框对应照片标注的物品身份。持久化与重复独立于是否挤入查询前 20。
     records = snap.model_map("instance")
     votes = defaultdict(Counter)
     for event in snap.model_map("observation").values():
@@ -347,6 +347,69 @@ def summarize(scenes):
     return metrics
 
 
+def reopen_archive(name, directory):
+    """异于从空库关联，这里直接打开已经保存的实机或住宅物品，核对边表与查询。"""
+    with gzip.open(DATA / (name + "_instances.json.gz"), "rt", encoding="utf-8") as source:
+        records = [SemanticInstance.model_validate(entry) for entry in json.load(source)]
+
+    def open_memory():
+        return MemoryService(
+            geometry_state=None,
+            maps_root=directory / "maps",
+            default_root=directory / "library",
+            observation_service=None,
+            perception_service=None,
+            state_store=StateStore(),
+            embedding_model="disabled",
+            image_embedding_model="disabled",
+        )
+
+    memory = open_memory()
+    try:
+
+        def seed(store):
+            for record in records:
+                store.put("instance", record.model_copy(update={"map_name": store.name}))
+
+        memory.write(seed)
+    finally:
+        memory.close()
+    memory = open_memory()
+    try:
+        platform = SimpleNamespace(
+            memory=memory, geometry_state=SimpleNamespace(latest_map=lambda: None, snapshot=lambda: None)
+        )
+        items = {}
+        for label in sorted({r.label for r in records}):
+            result = search_memory(platform, {"query": label, "kind": "object", "limit": 20})
+            items.update((item["id"], item) for item in result["items"])
+        for iid, item in items.items():
+            detail = get_memory_item(platform, {"id": iid})
+            if item.get("relations") != detail.get("relations"):
+                raise ValueError("已有实例在两个查询入口的关系不一致")
+        edges = Counter(e.relation_kind.value for e in memory.records("relation"))
+        labels = json.loads((DATA / "存量物品关系标注.json").read_text())[name]
+        score = {}
+        for kind, pairs in labels.items():
+            cm = Counter()
+            for pair in pairs:
+                predicted = any(
+                    edge["kind"] == kind and edge["target_id"] == pair["target"]
+                    for edge in items.get(pair["source"], {}).get("relations", [])
+                )
+                cm[("tp" if pair["expected"] else "fp") if predicted else ("fn" if pair["expected"] else "tn")] += 1
+            score[kind] = cm
+        return {
+            "source_map": records[0].map_name,
+            "instances": len(records),
+            "retrieved": len(items),
+            "edges": edges,
+            "assessed_relations": score,
+        }
+    finally:
+        memory.close()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--scene", action="append", help="只回放指定场景，可重复")
@@ -362,8 +425,15 @@ def main():
             replay(name, Path(temp) / name, annotations)
             for name in (args.scene or [*annotations, "contact_calibration", "shelf_revisit"])
         ]
+        restored = {
+            name: reopen_archive(name, Path(temp) / ("saved-" + name))
+            for name in ("go2_office", "g1_living_room")
+            if not args.scene or name in args.scene
+        }
     summary = summarize(scenes)
-    summary["peak_rss_mib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    peak = next(line for line in Path("/proc/self/status").read_text().splitlines() if line.startswith("VmHWM:"))
+    summary["peak_rss_mib"] = int(peak.split()[1]) / 1024
+    summary["reopened"] = restored
     print(json.dumps(summary, ensure_ascii=False, indent=2))
     if args.output:
         args.output.write_text(json.dumps(dict(summary=summary, scenes=scenes), ensure_ascii=False, indent=2) + "\n")

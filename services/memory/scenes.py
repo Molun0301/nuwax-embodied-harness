@@ -19,6 +19,7 @@ import numpy as np
 import uuid
 from services.memory.instance_association_service import AssociationOutcome
 from services.memory.instance_evidence import ADMISSION_AUTOMATIC, ADMISSION_EXPLICIT
+from services.memory.object_relations import geometry_key, sync_object_relations
 from services.memory.semantic_map.observations import refresh_scene_spaces
 
 _AUTOMATIC_OBSERVATION_SOURCES = {"perception_video_runtime", "inspect_target"}
@@ -278,10 +279,13 @@ class ScenesMixin:
             store.delete("instance", identifier)
         # 观察关系和区域聚合也会追加实例字段，一并留到本批次末尾写入。
         instance_view = ChainMap(changes, store.model_map("instance"))
-        if admission == ADMISSION_AUTOMATIC and context.metadata.get("visible_memory_instances"):
+        proof = context.metadata.get("visible_memory_instances")
+        if proof and admission == ADMISSION_AUTOMATIC:
             from services.memory.presence import record_visible_misses
-            observed = {outcome.instance.instance_id for outcome in outcomes if outcome.instance is not None}
-            record_visible_misses(context, observed, changes, instance_view)
+            owner, seq = store.correction_progress()
+            if not owner or (owner, seq) == (proof["session_id"], proof["correction_seq"]):
+                observed = {outcome.instance.instance_id for outcome in outcomes if outcome.instance is not None}
+                record_visible_misses(context, observed, changes, instance_view)
         events = tuple(events)
         self._record_observation_graph_relations(
             observation_events=events, association_outcomes=outcomes, instance_view=instance_view)
@@ -290,6 +294,11 @@ class ScenesMixin:
                                              context=captured, semantic_instances=instance_view.values())
             for space in refreshed.scene_spaces:
                 self._record_scene_space_graph(space, instance_view=instance_view)
+        previous = instance_view.maps[1]
+        dirty = set(removed_ids)
+        dirty.update(iid for iid, record in changes.items()
+                     if geometry_key(record) != geometry_key(previous.get(iid)))
+        sync_object_relations(store, instance_view, dirty, self._build_semantic_graph_relation_id)
         for identifier, record in changes.items():
             metadata = {**record.metadata, "map_name": store.name}
             metadata.update(self._evaluate_navigation_metadata(metadata,

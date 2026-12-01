@@ -189,6 +189,7 @@ class InstancesMixin:
                 "metadata": {**current.metadata, "moved_by_robot": True,
                              "moved_by_robot_task_id": task_id, "moved_by_robot_at": timestamp.isoformat()}})
             store.put_live_instance(removed, persist=True)
+            self._refresh_stored_relations(store, {current.instance_id})
 
         self.write(mark)
 

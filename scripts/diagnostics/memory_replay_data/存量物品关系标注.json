@@ -1,0 +1,72 @@
+{
+  "go2_office": {
+    "nearby": [
+      {
+        "source": "ins_potted_plant_20261201T024321Z_af3da086",
+        "target": "ins_laptop_20261201T024318Z_019b36e7",
+        "expected": true,
+        "basis": "同一张靠窗桌面，盆栽紧邻显示器右侧"
+      },
+      {
+        "source": "ins_chair_20261201T024451Z_65a66e18",
+        "target": "ins_chair_20261201T024422Z_516cc53b",
+        "expected": true,
+        "basis": "最终画面并排的两把办公椅"
+      },
+      {
+        "source": "ins_potted_plant_20261201T023635Z_9189d161",
+        "target": "ins_chair_20261201T024251Z_a0c3babd",
+        "expected": false,
+        "basis": "走廊柜台盆栽与独立办公室窗边办公椅"
+      },
+      {
+        "source": "ins_potted_plant_20261201T023635Z_9189d161",
+        "target": "ins_box_20261201T024420Z_25ad2e17",
+        "expected": false,
+        "basis": "走廊柜台盆栽与大办公室桌下白箱"
+      },
+      {
+        "source": "ins_chair_20261201T023622Z_e615d218",
+        "target": "ins_potted_plant_20261201T023635Z_9189d161",
+        "expected": false,
+        "basis": "两扇门外相隔的办公椅与柜台盆栽"
+      }
+    ],
+    "on_top_of": [
+      {
+        "source": "ins_potted_plant_20261201T024321Z_af3da086",
+        "target": "ins_laptop_20261201T024318Z_019b36e7",
+        "expected": false,
+        "basis": "盆栽在桌面上，与显示器并排"
+      },
+      {
+        "source": "ins_monitor_20261201T024524Z_e372d4d6",
+        "target": "ins_chair_20261201T024525Z_b28ff589",
+        "expected": false,
+        "basis": "笔记本在桌面上，未落在旁边的椅子上"
+      },
+      {
+        "source": "ins_chair_20261201T024451Z_65a66e18",
+        "target": "ins_chair_20261201T024422Z_516cc53b",
+        "expected": false,
+        "basis": "相邻的两把椅子分别落地"
+      },
+      {
+        "source": "ins_potted_plant_20261201T023635Z_9189d161",
+        "target": "ins_refrigerator_20261201T024158Z_8926873d",
+        "expected": false,
+        "basis": "柜台盆栽，冰箱实例最后一帧的框为门板"
+      }
+    ]
+  },
+  "g1_living_room": {
+    "nearby": [
+      {
+        "source": "ins_cup_20261125T094155Z_b2736af0",
+        "target": "ins_apple_20261125T094638Z_f2d8fe1b",
+        "expected": false,
+        "basis": "客厅电视柜杯子与另一房间白球（原标签苹果）"
+      }
+    ]
+  }
+}

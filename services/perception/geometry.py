@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import timezone
+from dataclasses import dataclass
 from typing import Dict, Optional, Tuple
 
 import numpy as np
@@ -14,6 +15,44 @@ from services.localization.frame_tree_ops import resolve_frame_transform
 from services.perception.observation_geometry import ACCUMULATED_CLOUD_MAX_DEPTH_M
 from services.perception.self_body import SelfBodyRegion, is_self_body
 from services.perception.support_points import select_object_support
+
+
+@dataclass(frozen=True)
+class VisibilityProbe:
+    """本帧相机到记忆外廓的射线，只在投影期间保留。"""
+    instance_id: str
+    last_event: Optional[str]
+    bounds: tuple
+    object_axes: np.ndarray
+    camera_origin_in_object: np.ndarray
+    half_size: np.ndarray
+
+    def visible(self, pixels, camera_points, min_support, self_region):
+        left, top, right, bottom = self.bounds
+        u, v = (left + right) / 2, (top + bottom) / 2
+        if self_region is not None and self_region.contains_pixels(np.array([[u, v]]))[0]:
+            return False
+        x, y = pixels.T
+        inside = (x >= left) & (x <= right) & (y >= top) & (y <= bottom)
+        if np.count_nonzero(inside) < min_support:
+            return False
+        points = camera_points[inside]
+        depths = points[:, 2]
+        rays = (points / depths[:, None]) @ self.object_axes
+        origin = self.camera_origin_in_object
+        # 射线与有向盒三个轴的区间相交。画面外接矩形四角的背景点不能证明看到了物品。
+        with np.errstate(divide="ignore", invalid="ignore"):
+            a = (-self.half_size - origin) / rays
+            b = (self.half_size - origin) / rays
+        parallel = rays == 0
+        entry = np.where(parallel, -np.inf, np.minimum(a, b)).max(axis=1)
+        exit_depth = np.where(parallel, np.inf, np.maximum(a, b)).min(axis=1)
+        intersects = (entry <= exit_depth) & ~np.any(parallel & (np.abs(origin) > self.half_size), axis=1)
+        if np.count_nonzero(intersects) < min_support or np.any(depths[intersects] < entry[intersects]):
+            return False
+        probe_pixels = pixels[inside][intersects]
+        quadrants = (probe_pixels[:, 0] >= u).astype(np.int8) + 2 * (probe_pixels[:, 1] >= v)
+        return bool(np.all(np.bincount(quadrants, minlength=4)))
 
 
 def _projection_degraded(detections, metadata, reason):
@@ -101,23 +140,9 @@ class DetectionGeometryAugmentor:
 
         projected_pixels, camera_points, map_points, map_frame_id = prepared
         if visibility_probes:
-            visible = []
-            for probe in visibility_probes:
-                left, top, right, bottom = probe.bounds
-                u, v = (left + right) / 2, (top + bottom) / 2
-                if self._self_region_applies(self_region, image_frame) and self_region.contains_pixels(
-                        np.array([[u, v]]))[0]:
-                    continue
-                # 四个象限均有射线抵达旧物体前表面，且框内没有更近的遮挡。
-                x, y = projected_pixels.T
-                inside = (x >= left) & (x <= right) & (y >= top) & (y <= bottom)
-                if np.count_nonzero(inside) < self._min_support_points:
-                    continue
-                if camera_points[inside, 2].min() < probe.front_depth:
-                    continue
-                quadrants = (x[inside] >= u).astype(np.int8) + 2 * (y[inside] >= v)
-                if np.all(np.bincount(quadrants, minlength=4)):
-                    visible.append((probe.instance_id, probe.last_event))
+            mask = self_region if self._self_region_applies(self_region, image_frame) else None
+            visible = [(probe.instance_id, probe.last_event) for probe in visibility_probes
+                       if probe.visible(projected_pixels, camera_points, self._min_support_points, mask)]
             if visible:
                 metadata["visible_memory_instances"] = {
                     "instances": visible, "session_id": current_pose.session_id,

@@ -1,6 +1,6 @@
 """把独立关键帧中可证实的漏检与最后一次正观察分别记账。"""
 
-from dataclasses import dataclass
+from collections import defaultdict
 from itertools import product
 
 import numpy as np
@@ -9,20 +9,12 @@ from contracts.geometry import Quaternion
 from contracts.spatial_memory import InstanceConfirmationState, InstanceLifecycleState
 from services.localization.frame_tree_ops import _pose_rotation_matrix, resolve_frame_transform
 from services.memory.object_extent import resolve_object_extent
-from services.perception.geometry import DetectionGeometryAugmentor
+from services.perception.geometry import DetectionGeometryAugmentor, VisibilityProbe
 from services.perception.observation_geometry import ACCUMULATED_CLOUD_MAX_DEPTH_M
 
 # 归档住宅的同一只可见杯子连续漏检三帧后再次检出。
 MOVED_AFTER_MISSES = 4
 _SIGNS = np.array(list(product((-0.5, 0.5), repeat=3)))
-
-
-@dataclass(frozen=True)
-class VisibilityProbe:
-    instance_id: str
-    last_event: str
-    bounds: tuple
-    front_depth: float
 
 
 def expected_views(snapshot, context, inputs, map_name):
@@ -35,6 +27,7 @@ def expected_views(snapshot, context, inputs, map_name):
         or pose.mixed_correction
         or camera is None
         or reference.frame_tree is None
+        or image.metadata.get("frame_timestamp_unknown")
     ):
         return ()
     detector = context.metadata["detection_metadata"]
@@ -48,6 +41,10 @@ def expected_views(snapshot, context, inputs, map_name):
         return ()
     matrix = transform.matrix
     detections = [d.bbox for d in context.observation.detections_2d if d.camera_id in (None, camera.camera_id)]
+    located = defaultdict(list)
+    for detection in context.observation.detections_3d:
+        if detection.pose.frame_id == pose.frame_id:
+            located[detection.label].append(np.array([getattr(detection.pose.position, k) for k in "xyz"]))
     probes = []
     for record in snapshot.model_map("instance").values():
         if (
@@ -66,6 +63,8 @@ def expected_views(snapshot, context, inputs, map_name):
         center = np.array([getattr(record.pose.position, k) + extent["center_offset_m"][k] for k in "xyz"])
         size = np.array([extent["size_m"][k] for k in "xyz"])
         rotation = _pose_rotation_matrix(Quaternion(**extent["orientation"]))
+        if any(np.all(np.abs((point - center) @ rotation) <= size / 2) for point in located[record.label]):
+            continue
         corners = (_SIGNS * size) @ rotation.T + center
         camera_points = corners @ matrix[:3, :3].T + matrix[:3, 3]
         depths = camera_points[:, 2]
@@ -85,11 +84,10 @@ def expected_views(snapshot, context, inputs, map_name):
             box.x_px <= u <= box.x_px + box.width_px and box.y_px <= v <= box.y_px + box.height_px for box in detections
         ):
             continue
-        probes.append(
-            VisibilityProbe(
-                record.instance_id, record.last_observation_event_id, (left, top, right, bottom), float(depths.min())
-            )
-        )
+        axes = matrix[:3, :3] @ rotation
+        center_camera = matrix[:3, :3] @ center + matrix[:3, 3]
+        probes.append(VisibilityProbe(record.instance_id, record.last_observation_event_id,
+                                      (left, top, right, bottom), axes, -center_camera @ axes, size / 2))
     return tuple(probes)
 
 

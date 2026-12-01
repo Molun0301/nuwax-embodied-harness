@@ -57,8 +57,6 @@ _LOW_VALUE_HTTP_PATHS = frozenset(
         "/streams/sse",
         "/streams/video.mjpeg",
         "/ops",
-        "/debug",
-        "/debug/",
     )
 )
 _LOW_VALUE_HTTP_PREFIXES = ("/static/",)

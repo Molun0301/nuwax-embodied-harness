@@ -53,8 +53,6 @@ _LOW_VALUE_RELAY_PATHS = frozenset(
         "/events/stream",
         "/streams/sse",
         "/streams/video.mjpeg",
-        "/debug",
-        "/debug/",
     )
 )
 _LOW_VALUE_RELAY_PREFIXES = ("/static/",)

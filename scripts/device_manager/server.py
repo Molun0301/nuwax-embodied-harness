@@ -172,7 +172,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise ManagerError("origin_denied", "拒绝跨站请求。", 403)
         elif required:
             raise ManagerError("origin_required", "该请求必须携带同源Origin。", 403)
-        document_navigation = (self.command in ("GET", "HEAD") and urllib.parse.urlsplit(self.path).path in ("/", "/index.html")
+        document_navigation = (self.command in ("GET", "HEAD") and urllib.parse.urlsplit(self.path).path == "/"
                                and self.headers.get("Sec-Fetch-Mode") == "navigate")
         if self.headers.get("Sec-Fetch-Site") == "cross-site" and not document_navigation:
             raise ManagerError("origin_denied", "拒绝跨站请求。", 403)
@@ -283,24 +283,25 @@ class Handler(BaseHTTPRequestHandler):
             path = parsed.path
             if path.startswith("/api/manager/"):
                 self._manager(path[len("/api/manager/" ):], urllib.parse.parse_qs(parsed.query))
-            elif path in ("/", "/index.html", "/app.css", "/app.js", "/next") or path.startswith("/manager-assets/"):
+            elif path == "/" or path.startswith("/manager-assets/"):
                 if self.command not in ("GET", "HEAD"):
                     raise ManagerError("method_not_allowed", "不支持的请求方法。", 405)
-                if path == "/next" and self._business_ready():
-                    self._redirect("/console-next")
+                if path == "/" and self._business_ready():
+                    self._redirect("/console")
                     return
                 root = self.server.static_root
-                if path == "/next":
-                    filename = "next.html"
+                if path == "/":
+                    filename = "index.html"
                 elif path.startswith("/manager-assets/shared/"):
                     root, filename = self.server.shared_root, path[len("/manager-assets/shared/"):]
                 else:
-                    filename = "index.html" if path == "/" else path[len("/manager-assets/"): ] if path.startswith("/manager-assets/") else path[1:]
+                    filename = path[len("/manager-assets/"):]
                 target = (root / urllib.parse.unquote(filename)).resolve()
                 if root not in target.parents or not target.is_file():
                     raise ManagerError("not_found", "页面资源不存在。", 404)
                 self._send(200, target.read_bytes(), mimetypes.guess_type(str(target))[0] or "application/octet-stream")
-            else:
+            elif (path in ("/console", "/console/") or path.startswith(("/static/", "/api/", "/streams", "/artifacts/", "/mcp"))
+                  or (path.startswith("/ws") and self.headers.get("Upgrade", "").lower() == "websocket")):
                 self._authorize()
                 if not self.server.engine.runtime.has_owner():
                     raise ManagerError("gateway_unavailable", "本安装的业务拥有方未运行，请从管理台启动。", 503)
@@ -314,6 +315,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._websocket()
                 else:
                     self._proxy()
+            else:
+                raise ManagerError("not_found", "页面不存在。", 404)
         except ManagerError as exc:
             self._send(exc.status, {"error": exc.as_dict()})
         except (BrokenPipeError, ConnectionResetError, socket.timeout):
@@ -443,8 +446,6 @@ class Handler(BaseHTTPRequestHandler):
         return headers
 
     def _proxy(self):
-        if not self.path.startswith(("/console", "/static/", "/api/", "/streams", "/artifacts/", "/mcp", "/debug")):
-            raise ManagerError("not_found", "页面不存在。", 404)
         if self.headers.get("Transfer-Encoding"):
             raise ManagerError("invalid_body", "不支持分块上传。", 400)
         try:

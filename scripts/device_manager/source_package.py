@@ -35,7 +35,7 @@ SOURCE_FILES = (
     "scripts/systemd/check_lcm_multicast.sh",
 )
 REQUIRED_FILES = (
-    "scripts/device_manager/__main__.py", "scripts/device_manager/static/index.html", "scripts/device_manager/static/next.html",
+    "scripts/device_manager/__main__.py", "scripts/device_manager/static/index.html",
     "scripts/device_manager/common.py", "scripts/device_manager/source_package.py",
     "scripts/module_installer/catalog.py", "scripts/module_installer/builds.py",
     "scripts/module_installer/manager.py", "core/config.py", "core/config_schema.toml", "scripts/neh_bootstrap.py",

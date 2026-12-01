@@ -335,7 +335,7 @@ class BootstrapRecoveryChecks(unittest.TestCase):
         self.fail_launch = False
         self.assertEqual(bootstrap.install(self.args), 0)
         current = (self.home / "manager/current").resolve()
-        local_file = current / "scripts/device_manager/static/app.js"
+        local_file = current / "scripts/device_manager/static/recovery.js"
         local_file.write_text("// 已登记目录复用回归\n")
         self.assertEqual(bootstrap.install(self.args), 0)
         self.assertEqual((self.home / "manager/current").resolve(), current)

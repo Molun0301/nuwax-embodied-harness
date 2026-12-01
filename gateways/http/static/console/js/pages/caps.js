@@ -54,7 +54,7 @@ const titleOf = cap => String(cap.description || cap.name).split('\n')[0].replac
 const kindIcon = kind => h('span', { class: 'c-kind', dataset: { kind }, html: icon(KIND[kind]?.[1] || 'puzzle', 'n-icon--sm') });
 
 export function mount(root, ctx) {
-  ctx.loadCss('/static/next/pages.css');
+  ctx.loadCss('/static/console/pages.css');
   const st = { caps: [], selected: null, kind: 'all', query: '', openGroups: new Set(), fields: [], busy: false };
   const results = new Map();    // 能力名 → 最近一次执行记录（切回该能力时仍能看到，任务结束时更新）
 

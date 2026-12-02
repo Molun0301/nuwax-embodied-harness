@@ -201,7 +201,12 @@ impl SamplingFollower {
             } else {
                 let mut headings = self.reference_headings[..points.len()-1].to_vec();
                 headings.push(goal.pose.orientation.yaw());
+                // 重新选择停点只改最后一段，公共前缀上已经走过的掉头仍然有效。
+                let first_segment = self.route.first_segment.min(points.len().saturating_sub(2));
                 self.route = Route::with_headings(points, headings);
+                if !self.route.headings.is_empty() {
+                    self.route.first_segment = first_segment;
+                }
             }
             self.progress.remaining = None;
         }

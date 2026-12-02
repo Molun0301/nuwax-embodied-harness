@@ -21,6 +21,8 @@ pub(crate) struct Route {
     arc: Vec<f64>,
     pub(crate) headings: Vec<f64>,
     turns: Vec<f64>,
+    /// 同一条有向参考上，实际机身已经走到的最早可匹配段。
+    pub(super) first_segment: usize,
 }
 
 impl Route {
@@ -29,7 +31,7 @@ impl Route {
         for (index, pair) in points.windows(2).enumerate() {
             arc[index + 1] = arc[index] + (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
         }
-        Self { points, arc, headings: Vec::new(), turns: Vec::new() }
+        Self { points, arc, ..Self::default() }
     }
 
     /// 切线路线沿原前视方向跟踪。侧移、倒退和原地旋转携带独立的机身朝向。
@@ -61,8 +63,8 @@ impl Route {
     /// 位姿投影保留原地旋转的进度；偏航误差用机身最远点的弧长衡量。
     fn pose_projection(&self, position: [f64; 3], yaw: f64, radius: f64) -> (usize, f64) {
         let mut minimum = f64::INFINITY;
-        let mut closest = (0, 0.);
-        for (i, pair) in self.points.windows(2).enumerate() {
+        let mut closest = (self.first_segment, 0.);
+        for (i, pair) in self.points.windows(2).enumerate().skip(self.first_segment) {
             let from = pair[0];
             let delta = [0, 1, 2].map(|axis| pair[1][axis] - from[axis]);
             let turn = angle_delta(self.headings[i + 1], self.headings[i]);
@@ -99,10 +101,12 @@ impl Route {
         Some((*self.points.last().unwrap(), *self.headings.last().unwrap()))
     }
 
-    pub(crate) fn remaining_motion(&self, position: [f64; 3], yaw: f64, config: &Config) -> f64 {
+    pub(crate) fn remaining_motion(&mut self, position: [f64; 3], yaw: f64, config: &Config) -> f64 {
         if self.headings.is_empty() { return self.length() - self.nearest(position).0; }
         let radius = body_radius(config);
         let (i, fraction) = self.pose_projection(position, yaw, radius);
+        // 前视目标和预测候选只读这项进度；只有新实测位姿能推进它。
+        self.first_segment = i;
         let distance = |n: usize| self.arc[n] + radius * self.turns[n];
         distance(self.points.len()-1) - distance(i) - fraction * (distance(i+1)-distance(i))
     }
@@ -116,9 +120,9 @@ impl Route {
     }
 
     pub(crate) fn nearest(&self, position: [f64; 3]) -> (f64, [f64; 3]) {
-        let mut best = (0., self.points[0]);
+        let mut best = (self.arc[self.first_segment], self.points[self.first_segment]);
         let mut distance = squared_distance(best.1, position);
-        for (index, pair) in self.points.windows(2).enumerate() {
+        for (index, pair) in self.points.windows(2).enumerate().skip(self.first_segment) {
             let delta = std::array::from_fn::<_, 3, _>(|i| pair[1][i] - pair[0][i]);
             let norm = delta.iter().map(|v| v * v).sum::<f64>();
             if norm == 0. {
@@ -693,6 +697,29 @@ mod tests {
     }
 
     #[test]
+    fn returning_past_the_ingress_keeps_following_the_outgoing_leg() {
+        let (config, _) = fixture(&[]);
+        let height = START[2];
+        let pivot = [0.40, 0., height];
+        let back = std::f64::consts::PI;
+        let mut route = Route::with_headings(
+            vec![[0., 0., height], pivot, pivot, [0., 0., height], [-0.5, 0., height]],
+            vec![0., 0., back, back, back],
+        );
+        route.remaining_motion(pivot, 0., &config);
+        route.remaining_motion(pivot, back, &config);
+        route.remaining_motion([0.15, 0., height], back, &config);
+        // 走回同一位置时实际机身受扰偏转，不能重新认作驶入目标。
+        let at_ingress = [0.01, 0., height];
+        let yaw = 1.45;
+        let remaining = route.remaining_motion(at_ingress, yaw, &config);
+        let (target, heading) = route.pose_target(at_ingress, yaw, &config, 0.2).unwrap();
+        assert!(remaining < 0.55);
+        assert!(target[0] < 0.);
+        assert!((heading.abs() - back).abs() < 1e-8);
+    }
+
+    #[test]
     fn follows_a_sideways_staircase_without_stopping_at_each_grid_corner() {
         let (mut config, snapshot) = fixture(&[]);
         config.max_velocity = 0.3;
@@ -725,7 +752,7 @@ mod tests {
     fn measured_turn_advances_the_pose_route_while_the_center_is_stationary() {
         let (config, _) = fixture(&[]);
         let yaw = std::f64::consts::FRAC_PI_2;
-        let route = Route::with_headings(vec![START, START, [0.,1.,START[2]]], vec![0.,yaw,yaw]);
+        let mut route = Route::with_headings(vec![START, START, [0.,1.,START[2]]], vec![0.,yaw,yaw]);
         let before = route.remaining_motion(START, 0., &config);
         let turned = route.remaining_motion(START, yaw, &config);
         assert!((before - turned - body_radius(&config) * yaw).abs() < 1e-8);

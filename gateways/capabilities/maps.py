@@ -57,7 +57,6 @@ def save_map(platform, ctx, args):
     source_name = snap.map_name if snap is not None else ""
     source = platform.maps.get(source_name) if source_name else None
     meta = platform.maps.read_meta(source_name) if source_name else {}
-    zones = platform.maps.read_forbidden_zones(source_name) if source_name else []
     name = args.get("map_name", "") or source_name
     target = platform.maps.root / name
     if name != source_name and (target.exists() or target.is_symlink()):
@@ -75,8 +74,6 @@ def save_map(platform, ctx, args):
             platform.memory.clear_expected_rename(name)
         raise
     renamed = bool(source_name and source_name != saved.map_name)
-    if renamed:
-        platform.maps.write_forbidden_zones(saved.map_name, zones)
     if migrating:
         platform.memory.finish_rename(source_name, saved.map_name, migration)
     now = datetime.now(timezone.utc).isoformat()

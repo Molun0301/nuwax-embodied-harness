@@ -50,8 +50,20 @@ async fn map_directory_round_trip_and_atomic_replacement_follow_source_name() {
         fs::read_to_string(directory.0.join("源图/meta.json")).unwrap(),
         "网关元信息"
     );
+    let zones_path = directory.0.join("源图/forbidden_zones.json");
+    fs::create_dir(&zones_path).unwrap();
+    assert_eq!(store.save("另存图", Some("源图"), first.clone()).unwrap_err().code(),
+        tonic::Code::Internal);
+    assert!(!directory.0.join("另存图").exists());
+    fs::remove_dir(&zones_path).unwrap();
+    let zones = br#"[{"id":"door","shape":"circle","center":{"x":1.0,"y":2.0},"radius_m":0.4}]"#;
+    fs::write(&zones_path, zones).unwrap();
     assert!(!store.save("另存图", Some("源图"), first.clone()).unwrap());
     assert!(store.exists("源图") && store.exists("另存图"));
+    let inherited = directory.0.join("另存图/forbidden_zones.json");
+    assert_eq!(fs::read(&inherited).unwrap(), zones);
+    assert_eq!(crate::forbidden_zones::read(&inherited).unwrap()[0].mode,
+        crate::forbidden_zones::ZoneMode::Inside);
     let loaded = store.load("源图").unwrap();
     assert_eq!(loaded.planar_resume_unavailable_reason, None);
     assert_eq!(loaded.occupancy, first.occupancy);

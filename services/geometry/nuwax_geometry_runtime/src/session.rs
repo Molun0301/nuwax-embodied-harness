@@ -877,20 +877,26 @@ impl Session {
             }
         }
         let store = self.store.clone();
-        let source = self.save_sources.contains(&name).then(|| name.clone());
+        let source = if self.save_sources.contains(&name) {
+            Some(name.clone())
+        } else if name != self.state.map_name {
+            Some(self.state.map_name.clone())
+        } else {
+            None
+        };
         let saved_name = name.clone();
         let replaced = tokio::task::spawn_blocking(move || {
             store.save(&saved_name, source.as_deref(), snapshot)
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
-        mapper.set_map_name(name.clone());
         if let Err(reason) = mapper
             .set_forbidden_zones(self.store.root().join(&name).join("forbidden_zones.json"))
             .await
         {
             self.navigation_input_error(reason);
         }
+        mapper.set_map_name(name.clone());
         if let Some(explorer) = &mut self.explorer {
             explorer.set_map_name(name.clone());
         }

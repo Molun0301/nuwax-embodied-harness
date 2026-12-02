@@ -694,7 +694,7 @@ class Engine:
                         self.runtime.stop(candidate)
                 elif owner != previous:
                     raise ManagerError("owner_identity", "恢复时发现不属于本事务的业务拥有方，拒绝停止。", 409)
-            self._restore_profiles(journal)
+            self._restore_activation_files(journal)
             self._switch(previous)
         if journal.get("stop_intent") and journal.get("was_running") and previous and not self.runtime.status()["running"]:
             self.runtime.start(previous)
@@ -702,7 +702,7 @@ class Engine:
             shutil.rmtree(candidate)
         self._journal(job, restored=True, committed=True)
 
-    def _restore_profiles(self, journal):
+    def _restore_activation_files(self, journal):
         for item in journal.get("profiles", []):
             path = self.home / item["path"]
             if item["kind"] == "missing":
@@ -717,11 +717,11 @@ class Engine:
         selector = self.home / "config/active_profile"
         return selector.read_text().strip() if selector.exists() else "default"
 
-    def _snapshot_profiles(self, robot):
+    def _snapshot_activation_files(self, robot):
         result = []
         name = self._profile_name(robot)
         paths = [self.home / "config/active_profile", self.home / "config/profiles" / (name + ".toml"),
-                 self.home / "run/config.toml"]
+                 self.home / "run/config.toml", self.home / "config/history.json"]
         for path in paths:
             if path.is_symlink():
                 kind, value = "link", os.readlink(str(path))
@@ -777,8 +777,8 @@ class Engine:
         self._cancelled(job["id"])
         if plan.get("_fingerprint") and plan["_fingerprint"] != self._fingerprint():
             raise ManagerError("plan_stale", "准备期间设备配置发生变化，保留当前版本，请重新生成计划。", 409)
-        profiles = self._snapshot_profiles(plan["robot"])
-        self._journal(job, candidate=str(candidate), profiles=profiles)
+        activation_files = self._snapshot_activation_files(plan["robot"])
+        self._journal(job, candidate=str(candidate), profiles=activation_files)
         if action == "update":
             from .update_flow import wait_until_idle
             wait_until_idle(self, job)

@@ -88,37 +88,43 @@ def _create_webrtc_connection(
 def _encode_jpeg_frame(frame: Any, reformatter: Any) -> Tuple[bytes, int, int]:
     try:
         cv2 = importlib.import_module("cv2")
-        image = reformatter.reformat(frame, format="bgr24").to_ndarray()
-        if getattr(image, "ndim", 0) < 2:
-            raise ValueError("视频帧没有有效的二维尺寸")
+        # H.264 常见的偶数尺寸 BT.601 平面可直接编码，彩色矩阵不同的帧继续按其标记转换。
+        planar = (frame.format.name in ("yuv420p", "yuvj420p") and frame.colorspace in (2, 5, 6)
+                  and frame.width % 2 == 0 and frame.height % 2 == 0)
+        image = None
+        if not planar:
+            image = reformatter.reformat(frame, format="bgr24").to_ndarray()
 
         while True:
-            smallest_payload: Optional[bytes] = None
-            for quality in _JPEG_QUALITY_STEPS:
-                encoded_ok, encoded = cv2.imencode(
-                    ".jpg",
-                    image,
-                    (int(cv2.IMWRITE_JPEG_QUALITY), quality),
-                )
-                if not encoded_ok:
-                    continue
-                payload = encoded.tobytes()
-                if not payload.startswith(b"\xff\xd8") or not payload.endswith(b"\xff\xd9"):
-                    raise RuntimeError("WebRTC 视频帧编码结果不是完整 JPEG。")
-                if len(payload) <= _MAX_JPEG_PAYLOAD_BYTES:
-                    return payload, int(image.shape[1]), int(image.shape[0])
-                if smallest_payload is None or len(payload) < len(smallest_payload):
-                    smallest_payload = payload
+            if image is None:
+                from drivers.go2.planar_jpeg import encode_yuv420
+                payload, smallest_size = encode_yuv420(frame, _JPEG_QUALITY_STEPS, _MAX_JPEG_PAYLOAD_BYTES)
+                if payload is not None:
+                    return payload, frame.width, frame.height
+                image = reformatter.reformat(frame, format="bgr24").to_ndarray()
+            else:
+                smallest_size = None
+                for quality in _JPEG_QUALITY_STEPS:
+                    encoded_ok, encoded = cv2.imencode(
+                        ".jpg", image, (int(cv2.IMWRITE_JPEG_QUALITY), quality),
+                    )
+                    if not encoded_ok:
+                        continue
+                    payload = encoded.tobytes()
+                    if not payload.startswith(b"\xff\xd8") or not payload.endswith(b"\xff\xd9"):
+                        raise RuntimeError("WebRTC 视频帧编码结果不是完整 JPEG。")
+                    if len(payload) <= _MAX_JPEG_PAYLOAD_BYTES:
+                        return payload, int(image.shape[1]), int(image.shape[0])
+                    smallest_size = len(payload) if smallest_size is None else min(smallest_size, len(payload))
+                if smallest_size is None:
+                    raise RuntimeError("WebRTC 视频帧 JPEG 编码失败。")
 
-            if smallest_payload is None:
-                raise RuntimeError("WebRTC 视频帧 JPEG 编码失败。")
-
-            height, width = int(image.shape[0]), int(image.shape[1])
+            height, width = image.shape[:2]
             if height <= 1 and width <= 1:
                 raise RuntimeError(
                     "WebRTC 视频帧无法编码到 512 KiB 共享内存帧上限以内。"
                 )
-            ratio = math.sqrt(_MAX_JPEG_PAYLOAD_BYTES / float(len(smallest_payload)))
+            ratio = math.sqrt(_MAX_JPEG_PAYLOAD_BYTES / smallest_size)
             scale = min(0.85, max(0.10, ratio * 0.90))
             resized_width = max(1, int(width * scale))
             resized_height = max(1, int(height * scale))

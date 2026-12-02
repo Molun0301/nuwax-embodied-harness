@@ -146,7 +146,7 @@ impl MapperConfig {
 #[derive(Clone)]
 pub struct MapSnapshot {
     pub occupancy: Option<proto::OccupancyGrid>,
-    pub backend_checkpoint: Vec<u8>,
+    pub(crate) backend_checkpoint: Option<mapping_backend::BackendCheckpoint>,
     pub planar_checkpoint: Option<Vec<u8>>,
     pub planar_resume_unavailable_reason: Option<String>,
     pub map_from_odom: [f64; 16],
@@ -155,11 +155,54 @@ pub struct MapSnapshot {
     pub(crate) scans: Vec<(PathBuf, u64)>,
     pub(crate) final_poses: Vec<(u64, [f64; 16])>,
 }
+/// 建图与会话间共享物理栅格，第一次需要有效栅格时才叠加禁行格。
+#[derive(Debug)]
+pub(crate) struct GridSnapshot {
+    pub(crate) map_name: String,
+    pub(crate) meta: Option<proto::OccupancyGridMeta>,
+    pub(crate) raw_data: Vec<u8>,
+    blocked: Arc<[usize]>,
+    effective: std::sync::OnceLock<Vec<u8>>,
+}
+
+impl GridSnapshot {
+    pub(crate) fn new(raw: proto::OccupancyGrid, blocked: Arc<[usize]>) -> Self {
+        Self {
+            map_name: raw.map_name,
+            meta: raw.meta,
+            raw_data: raw.data,
+            blocked,
+            effective: std::sync::OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn effective(&self) -> &[u8] {
+        if self.blocked.is_empty() {
+            return &self.raw_data;
+        }
+        self.effective.get_or_init(|| {
+            let mut cells = self.raw_data.clone();
+            for &index in self.blocked.iter() {
+                cells[index] = 100;
+            }
+            cells
+        })
+    }
+
+    pub(crate) fn wire(&self) -> proto::MapUpdate {
+        proto::MapUpdate {
+            map_name: self.map_name.clone(),
+            meta: self.meta.clone(),
+            data: self.effective().to_vec(),
+            raw_data: self.raw_data.clone(),
+        }
+    }
+}
 #[derive(Clone)]
 pub struct MapPublication {
-    pub map: Option<proto::MapUpdate>,
+    pub(crate) map: Option<Arc<GridSnapshot>>,
     pub fine: Option<Arc<nuwax_map_chunks::SealedMap>>,
-    pub forbidden: Option<proto::OccupancyGrid>,
+    pub forbidden: Option<Arc<proto::OccupancyGrid>>,
 }
 #[derive(Clone, Debug)]
 pub(crate) struct CorrectedKeyframe {
@@ -188,7 +231,8 @@ pub struct Mapper {
     sender: mpsc::Sender<Command>,
     latest_input: Arc<parking_lot::Mutex<Option<Input>>>,
     poses: watch::Receiver<Option<proto::Pose>>,
-    maps: watch::Receiver<Option<proto::MapUpdate>>,
+    maps: watch::Receiver<Option<Arc<GridSnapshot>>>,
+    region_queries: Arc<tokio::sync::Semaphore>,
     fine_root: watch::Receiver<Option<Arc<nuwax_map_chunks::SealedMap>>>,
     errors: watch::Receiver<Option<String>>,
     correction_stopped: watch::Receiver<Option<String>>,
@@ -196,7 +240,7 @@ pub struct Mapper {
     transform: watch::Receiver<(Isometry3<f64>, u64)>,
     corrections: Arc<parking_lot::RwLock<Vec<proto::MapCorrection>>>,
     config: MapperConfig,
-    forbidden: watch::Receiver<Option<proto::OccupancyGrid>>,
+    forbidden: watch::Receiver<Option<Arc<proto::OccupancyGrid>>>,
     forbidden_status: watch::Receiver<Result<(), String>>,
     recent_cloud: watch::Receiver<Option<RecentPublication>>,
     worker: Arc<std::sync::Mutex<Option<std::thread::JoinHandle<()>>>>,
@@ -217,7 +261,7 @@ enum Command {
     ),
     DenseRegion(
         proto::DenseCloudRegionRequest,
-        oneshot::Sender<Result<proto::DenseCloudChunk, String>>,
+        oneshot::Sender<Result<Arc<crate::dense_cloud::DenseRegion>, String>>,
     ),
     Transform {
         correction: Option<Isometry3<f64>>,
@@ -338,6 +382,7 @@ impl Mapper {
             latest_input,
             poses,
             maps,
+            region_queries: Arc::new(tokio::sync::Semaphore::new(2)),
             fine_root,
             errors,
             correction_stopped,
@@ -378,7 +423,7 @@ impl Mapper {
     pub fn pose_rx(&self) -> watch::Receiver<Option<proto::Pose>> {
         self.poses.clone()
     }
-    pub fn map_rx(&self) -> watch::Receiver<Option<proto::MapUpdate>> {
+    pub(crate) fn map_rx(&self) -> watch::Receiver<Option<Arc<GridSnapshot>>> {
         self.maps.clone()
     }
     pub fn error_rx(&self) -> watch::Receiver<Option<String>> {
@@ -402,7 +447,7 @@ impl Mapper {
             map_name: map.map_name.clone(),
             meta: map.meta.clone(),
             data: if include_forbidden {
-                map.data.clone()
+                map.effective().to_vec()
             } else {
                 map.raw_data.clone()
             },
@@ -444,7 +489,7 @@ impl Mapper {
         self.recent_cloud.clone()
     }
     pub fn forbidden_mask(&self) -> Option<proto::OccupancyGrid> {
-        self.forbidden.borrow().clone()
+        self.forbidden.borrow().as_deref().cloned()
     }
     pub async fn set_map_from_odom(&self, transform: Isometry3<f64>) -> Result<(), String> {
         self.update_transform(Some(transform), None).await
@@ -520,11 +565,33 @@ impl Mapper {
         &self,
         request: proto::DenseCloudRegionRequest,
     ) -> Result<proto::DenseCloudChunk, String> {
+        // 并发读者等在查询入口，建图线程只负责捕获同一份不可变快照。
+        let permit = Arc::clone(&self.region_queries).acquire_owned().await.unwrap();
+        let offset = request.offset_points;
+        let max_points = request.max_points;
+        let frame_id = self.map_frame_id().to_owned();
+        let session_id = self.session_id();
         let (tx, rx) = oneshot::channel();
-        self.sender
-            .send(Command::DenseRegion(request, tx))
-            .map_err(|_| "建图任务已结束")?;
-        rx.await.map_err(|_| "建图任务已结束")?
+        self.sender.send(Command::DenseRegion(request, tx)).map_err(|_| "建图任务已结束")?;
+        let region = rx.await.map_err(|_| "建图任务已结束")??;
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let (total_points, xyz_f32_le) = region.read(offset, max_points)?;
+            let snapshot = &region.snapshot;
+            Ok(proto::DenseCloudChunk {
+                epoch: region.epoch.clone(),
+                source_timestamp_ns: snapshot.source_timestamp_ns,
+                frame_id,
+                total_points,
+                offset_points: offset,
+                xyz_f32_le,
+                bounds_min: snapshot.bounds_min.to_vec(),
+                bounds_max: snapshot.bounds_max.to_vec(),
+                session_id,
+                correction_seq: region.correction_seq,
+                ..Default::default()
+            })
+        }).await.map_err(|error| error.to_string())?
     }
     /// 读取当前精细根，不排入建图命令队列。
     pub fn fine_root(&self) -> Option<Arc<nuwax_map_chunks::SealedMap>> {
@@ -549,7 +616,7 @@ struct Worker {
     /// 在线去动态证据坐标 ← 里程计：会话开始为单位变换，每次采用重放地图后取这次校正的最新值。
     evidence_from_odom: Isometry3<f64>,
     poses: watch::Sender<Option<proto::Pose>>,
-    maps: watch::Sender<Option<proto::MapUpdate>>,
+    maps: watch::Sender<Option<Arc<GridSnapshot>>>,
     fine_root: watch::Sender<Option<Arc<nuwax_map_chunks::SealedMap>>>,
     transform: watch::Sender<(Isometry3<f64>, u64)>,
     corrections: Arc<parking_lot::RwLock<Vec<proto::MapCorrection>>>,
@@ -559,7 +626,7 @@ struct Worker {
     correction_receiver: Option<tokio::sync::mpsc::UnboundedReceiver<CorrectionEvent>>,
     sequence: u64,
     forbidden_path: Option<PathBuf>,
-    forbidden: watch::Sender<Option<proto::OccupancyGrid>>,
+    forbidden: watch::Sender<Option<Arc<proto::OccupancyGrid>>>,
     failure: Option<String>,
     anchored: bool,
     base_anchor: Isometry3<f64>,
@@ -584,10 +651,10 @@ impl Worker {
         snapshot: Option<MapSnapshot>,
         read_only: bool,
         poses: watch::Sender<Option<proto::Pose>>,
-        maps: watch::Sender<Option<proto::MapUpdate>>,
+        maps: watch::Sender<Option<Arc<GridSnapshot>>>,
         fine_root: watch::Sender<Option<Arc<nuwax_map_chunks::SealedMap>>>,
         transform: watch::Sender<(Isometry3<f64>, u64)>,
-        forbidden: watch::Sender<Option<proto::OccupancyGrid>>,
+        forbidden: watch::Sender<Option<Arc<proto::OccupancyGrid>>>,
         recent_cloud: watch::Sender<Option<RecentPublication>>,
         forbidden_status: watch::Sender<Result<(), String>>,
         attach_shared: bool,
@@ -596,16 +663,8 @@ impl Worker {
             None
         } else {
             Some(
-                if let Some(snapshot) = snapshot
-                    .as_ref()
-                    .filter(|s| !s.backend_checkpoint.is_empty())
-                {
-                    mapping_backend::restore_mapping_kernel_checkpoint(
-                        config.backend,
-                        config.compute,
-                        &snapshot.backend_checkpoint,
-                    )
-                    .map_err(Status::failed_precondition)?
+                if let Some(checkpoint) = snapshot.as_ref().and_then(|s| s.backend_checkpoint.as_ref()) {
+                    checkpoint.restore(config.backend, config.compute).map_err(Status::failed_precondition)?
                 } else {
                     config.backend.into_kernel(config.compute.window_capacity)
                 },
@@ -751,9 +810,7 @@ impl Worker {
             }
             Command::DenseRegion(request, reply) => {
                 let correction_seq = self.transform.borrow().1;
-                let _ = reply.send(self.cloud.dense_region(
-                    request, &self.config.map_frame_id, correction_seq,
-                ));
+                let _ = reply.send(self.cloud.dense_region(&request, correction_seq));
                 Ok(())
             }
             Command::Transform {
@@ -1140,9 +1197,8 @@ impl Worker {
             backend_checkpoint: self
                 .kernel
                 .as_ref()
-                .map(mapping_backend::export_mapping_kernel_checkpoint)
-                .transpose()?
-                .unwrap_or_default(),
+                .map(mapping_backend::BackendCheckpoint::capture)
+                .transpose()?,
             planar_checkpoint: None,
             planar_resume_unavailable_reason: self.planar_resume_unavailable_reason.clone(),
             map_from_odom: isometry_matrix(&self.map_from_odom),
@@ -1168,32 +1224,23 @@ impl Worker {
                 crate::forbidden_zones::overlay_zones(&self.forbidden_zones, &grid.grid, &mut mask)?;
             }
             let blocked = mask.iter().enumerate().filter(|(_, value)| **value == 100)
-                .map(|(index, _)| index).collect();
-            self.forbidden.send_replace(Some(proto::OccupancyGrid {
+                .map(|(index, _)| index).collect::<Arc<[usize]>>();
+            self.forbidden.send_replace(Some(Arc::new(proto::OccupancyGrid {
                 map_name: raw.map_name.clone(),
                 meta: raw.meta.clone(),
                 data: mask,
-            }));
+            })));
             self.forbidden_cells = Some(ForbiddenCells { layout, blocked });
         }
-        // 有效栅格 = 物理栅格的一份拷贝再叠加禁行格；没有禁行格时只有这一次拷贝。
-        let mut data = raw.data.clone();
-        for &index in &self.forbidden_cells.as_ref().unwrap().blocked {
-            data[index] = 100;
-        }
-        self.maps.send_replace(Some(proto::MapUpdate {
-            map_name: raw.map_name,
-            meta: raw.meta,
-            data,
-            raw_data: raw.data,
-        }));
+        let blocked = Arc::clone(&self.forbidden_cells.as_ref().unwrap().blocked);
+        self.maps.send_replace(Some(Arc::new(GridSnapshot::new(raw, blocked))));
         Ok(())
     }
 }
 /// 上次栅格化禁行掩码时的栅格原点与尺寸，以及掩码里的禁行格下标。
 struct ForbiddenCells {
     layout: (f64, f64, u32, u32),
-    blocked: Vec<usize>,
+    blocked: Arc<[usize]>,
 }
 impl Drop for Worker {
     fn drop(&mut self) { self.corrector.take(); }

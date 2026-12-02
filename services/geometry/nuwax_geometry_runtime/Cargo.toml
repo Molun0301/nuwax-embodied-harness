@@ -70,6 +70,7 @@ tonic = "0.12"
 prost = "0.13"
 prost-types = "0.13"
 memmap2 = "0.9"
+tempfile = "3"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 serde = { version = "1", features = ["derive"] }

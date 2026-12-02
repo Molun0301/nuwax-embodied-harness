@@ -152,6 +152,7 @@ struct Planner {
   Point center{}, half{};
   std::vector<XY> slope_pairs;
   std::unordered_map<XY,Column,XYHash> columns;
+  std::unordered_map<XY,std::vector<bool>,XYHash> steep_surfaces;
   std::unordered_set<XY,XYHash> overlay_columns;
   std::unordered_set<XY,XYHash> dirty_buckets;
   // 请求矩阵保留容量，搜索只覆盖本轮所用区域。
@@ -201,7 +202,16 @@ struct Planner {
     for(auto& block:collision_buckets)std::sort(block.second.begin(),block.second.end(),
         [](const PctBand& a,const PctBand& b){return a.high<b.high;});
   }
-  void dirty_column(XY key) { dirty_buckets.insert({bucket(key.first),bucket(key.second)}); }
+  void dirty_column(XY key) {
+    dirty_buckets.insert({bucket(key.first),bucket(key.second)});
+    if (steep_surfaces.empty()) return;
+    steep_surfaces.erase(key);
+    // 拟合平面的来源正是本列及 slope_pairs 指定的对称邻列。
+    for (auto [dx,dy] : slope_pairs) {
+      steep_surfaces.erase({key.first-dx,key.second-dy});
+      steep_surfaces.erase({key.first+dx,key.second+dy});
+    }
+  }
   void refresh_buckets() {
     for(auto key:dirty_buckets) {
       auto& bands=collision_buckets[key];bands.clear();
@@ -418,15 +428,19 @@ struct Planner {
     }
     // 请求矩形外的空哨兵不可能成为路径；保留实际地面与原端点，避免按远处单点向四周分配整块空地图。
     int known_minx=maxx,known_maxx=minx,known_miny=maxy,known_maxy=miny;
-    bool has_ground=false;
+    double low=std::min(sg,gg),high=std::max(sg,gg);
+    std::vector<const decltype(columns)::value_type*> window;
     for(const auto& entry:columns) {
       const auto key=entry.first;
       if(entry.second.surfaces.empty()||key.first<minx||key.first>maxx||key.second<miny||key.second>maxy)continue;
-      has_ground=true;
+      window.push_back(&entry);
+      for (const auto& layer : entry.second.surfaces) {
+        low=std::min(low,layer.ground); high=std::max(high,layer.ground);
+      }
       known_minx=std::min(known_minx,key.first);known_maxx=std::max(known_maxx,key.first);
       known_miny=std::min(known_miny,key.second);known_maxy=std::max(known_maxy,key.second);
     }
-    if(!has_ground)return false;
+    if(window.empty())return false;
     known_minx=std::min({known_minx,static_cast<int>(std::floor(start[0]/q)),static_cast<int>(std::floor(goal[0]/q))});
     known_maxx=std::max({known_maxx,static_cast<int>(std::floor(start[0]/q)),static_cast<int>(std::floor(goal[0]/q))});
     known_miny=std::min({known_miny,static_cast<int>(std::floor(start[1]/q)),static_cast<int>(std::floor(goal[1]/q))});
@@ -437,11 +451,6 @@ struct Planner {
     int sx=static_cast<int>(std::floor(start[0]/q))-minx,sy=static_cast<int>(std::floor(start[1]/q))-miny;
     int gx=static_cast<int>(std::floor(goal[0]/q))-minx,gy=static_cast<int>(std::floor(goal[1]/q))-miny;
     if(nx<=0||ny<=0||sx<0||sx>=nx||sy<0||sy>=ny||gx<0||gx>=nx||gy<0||gy>=ny)return false;
-    double low=std::min(sg,gg),high=std::max(sg,gg);
-    for(const auto& entry:columns) {
-      const auto key=entry.first;if(key.first<minx||key.first>maxx||key.second<miny||key.second>maxy)continue;
-      for(auto s:entry.second.surfaces){low=std::min(low,s.ground);high=std::max(high,s.ground);}
-    }
     // 每层至少容纳一个可站立净空；真正的实测高度仍逐格保存，层号不是高度值。
     const double spacing=std::max({cfg.robot_height,q,std::max(cfg.max_step,cfg.max_step_down)*2+1e-6});
     low=sg+std::floor((low-sg)/spacing)*spacing;
@@ -453,12 +462,22 @@ struct Planner {
     measured.assign(static_cast<size_t>(layers)*nx*ny,0);
     auto key_index=[&](int l,int y,int x){return (static_cast<size_t>(l)*ny+y)*nx+x;};
     const double dx=goal[0]-start[0],dy=goal[1]-start[1];
-    for(const auto& entry:columns){
+    for(const auto* column:window){
       if(cancel&&cancel(user))return false;
+      const auto& entry=*column;
       const int x=entry.first.first-minx,y=entry.first.second-miny;
-      if(x<0||x>=nx||y<0||y>=ny)continue;
       if(!inside(boundary,(entry.first.first+0.5)*q,(entry.first.second+0.5)*q))continue;
-      for(auto s:entry.second.surfaces){
+      const auto& surfaces = entry.second.surfaces;
+      auto [slope, inserted] = steep_surfaces.try_emplace(entry.first);
+      if (inserted) {
+        slope->second.reserve(surfaces.size());
+        const double max_grade_sq = std::pow(std::tan(cfg.max_slope),2)+1e-8;
+        for (const auto& surface : surfaces) {
+          slope->second.push_back(grade_sq(entry.first,surface.ground)>max_grade_sq);
+        }
+      }
+      for(size_t index_in_column=0;index_in_column<surfaces.size();++index_in_column){
+        const auto& s=surfaces[index_in_column];
         const int l=std::clamp(static_cast<int>(std::llround((s.ground-low)/spacing)),0,layers-1);
         const auto index=key_index(l,y,x);
         if(measured[index]) {
@@ -467,7 +486,7 @@ struct Planner {
         }
         measured[index]=1;heights(l*ny+y,x)=s.ground;
         // 完整平面梯度与行进方向无关，不能通过斜向走格绕过连续坡度上限。
-        const bool steep=grade_sq(entry.first,s.ground)>std::pow(std::tan(cfg.max_slope),2)+1e-8;
+        const bool steep=slope->second[index_in_column];
         cost(l*ny+y,x)=s.ceiling-s.ground+1e-8<cfg.robot_height||steep?100:0;
       }
     }
@@ -743,6 +762,25 @@ struct SourceSearch {
   // 只读取这些列的节点，不展开搜索。
   bool snap(const double* requested,double ground,Key& key,std::array<double,2>& endpoint) {
     const XY origin{static_cast<int>(std::floor(requested[0]/q)),static_cast<int>(std::floor(requested[1]/q))};
+    // 其它列的格心至少相隔下列一个轴向距离。严格更近时，所在列的结果就是原窗口的唯一最近列。
+    const auto [ox,oy] = origin;
+    const double other_lower_bound = std::min({
+        std::abs((ox-0.5)*q-requested[0]), std::abs((ox+1.5)*q-requested[0]),
+        std::abs((oy-0.5)*q-requested[1]), std::abs((oy+1.5)*q-requested[1])});
+    const double planar = std::hypot((ox+0.5)*q-requested[0], (oy+0.5)*q-requested[1]);
+    double local_best = other_lower_bound;
+    for (const auto& layer : column(origin)) {
+      if (!layer.valid) continue;
+      const double score = std::hypot(planar, layer.ground-ground);
+      if (score < local_best) {
+        local_best = score;
+        key = {ox,oy,layer.k};
+      }
+    }
+    if (local_best < other_lower_bound) {
+      endpoint = {requested[0],requested[1]};
+      return true;
+    }
     double best=INFINITY;bool found=false;
     for(int y=origin.second-10;y<=origin.second+10;++y)for(int x=origin.first-10;x<=origin.first+10;++x)
       for(const auto& layer:column({x,y})) {
@@ -800,14 +838,18 @@ struct SourceSearch {
       auto& layers=column({x,y});
       auto visit=[&](Layer& layer) {
         if(!layer.valid||std::abs(layer.ground-state.ground)>height_limit)return;
+        const Key key{x,y,layer.k};
+        const auto existing = states.find(key);
+        const double dz=(layer.ground-state.ground)/q;
+        const double base = state.g + std::sqrt(dz*dz+offset[0]*offset[0]+offset[1]*offset[1]);
+        // 净空与边缘代价非负，单靠几何路程就不能改善的入边也无需再查碰撞。
+        if (existing != states.end() && (existing->second.closed || base >= existing->second.g)) return;
         const double bx=(x+0.5)*q,by=(y+0.5)*q;
         if(!p.transition({ax,ay,state.ground,bx,by,layer.ground}))return;
-        const double dz=(layer.ground-state.ground)/q;
         const double step=soft(x,y,layer)+p.clearance_cost({ax,ay,state.ground,bx,by,layer.ground});
-        const double g=state.g+std::sqrt(dz*dz+offset[0]*offset[0]+offset[1]*offset[1])+step;
-        const Key key{x,y,layer.k};
+        const double g=base+step;
         auto& next=states[key];
-        if(next.closed||g>=next.g)return;
+        if(g>=next.g)return;
         next.g=g;next.ground=layer.ground;
         next.length=state.length+std::hypot(std::hypot(bx-ax,by-ay),layer.ground-state.ground);
         next.from_x=ax;next.from_y=ay;next.from_ground=state.ground;next.from_length=state.length;

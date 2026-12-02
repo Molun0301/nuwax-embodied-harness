@@ -24,13 +24,14 @@ PACKAGES = frozenset({
     "libgflags-dev", "libboost-dev", "libboost-serialization-dev",
     "libboost-filesystem-dev", "libboost-thread-dev", "libboost-system-dev",
     "libboost-chrono-dev", "libboost-atomic-dev", "python3-pyaudio",
-    "portaudio19-dev", "patch", "patchelf", "iproute2", "util-linux", "openssl",
+    "libturbojpeg0", "portaudio19-dev", "patch", "patchelf", "iproute2", "util-linux", "openssl",
 })
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
        "DEBIAN_FRONTEND": "noninteractive"}
 
 # 配方使用稳定逻辑名称，由本机适配为发行版包名；没有映射时明确失败。
 _COMMON_RPM = {
+    "libturbojpeg0": ("turbojpeg",),
     "python3-venv": ("python3",), "python3-dev": ("python3-devel",),
     "build-essential": ("gcc", "gcc-c++", "make"), "pkg-config": ("pkgconf-pkg-config",),
     "liblcm-dev": ("lcm-devel",), "liblcm-bin": ("lcm",), "libgl1": ("libglvnd-glx",),
@@ -40,6 +41,7 @@ _COMMON_RPM = {
     "portaudio19-dev": ("portaudio-devel",), "iproute2": ("iproute",),
 }
 _ARCH = {
+    "libturbojpeg0": ("libjpeg-turbo",),
     "python3": ("python",), "python3-venv": ("python",), "python3-dev": ("python",),
     "python3-pip": ("python-pip",), "build-essential": ("base-devel",), "pkg-config": ("pkgconf",),
     "liblcm-dev": ("lcm",), "liblcm-bin": ("lcm",), "libgl1": ("libglvnd",),
@@ -49,6 +51,7 @@ _ARCH = {
     "portaudio19-dev": ("portaudio",), "protobuf-compiler": ("protobuf",),
 }
 _ALPINE = {
+    "libturbojpeg0": ("libturbojpeg",),
     "python3-venv": ("python3",), "python3-dev": ("python3-dev",), "python3-pip": ("py3-pip",),
     "build-essential": ("build-base",), "pkg-config": ("pkgconf",), "liblcm-dev": ("lcm-dev",),
     "liblcm-bin": ("lcm",), "libgl1": ("mesa-gl",), "libglib2.0-0": ("glib",),
@@ -92,7 +95,7 @@ def package_mapping(manager, packages):
     if manager == "zypper":
         mapping.update({"libgl1": ("libGL1",), "libglib2.0-0": ("libglib-2_0-0",),
                         "libglib2.0-0t64": ("libglib-2_0-0",), "pkg-config": ("pkg-config",),
-                        "iproute2": ("iproute2",)})
+                        "iproute2": ("iproute2",), "libturbojpeg0": ("libturbojpeg0",)})
     result = []
     for package in packages:
         if package.startswith("libboost-"):

@@ -913,6 +913,29 @@ mod tests {
     }
 
     #[test]
+    fn unchanged_center_column_uses_new_cross_slope_after_neighbor_edits() {
+        let mut cfg = config();
+        cfg.max_slope = 18.0_f64.to_radians();
+        cfg.footprint = vec![[-0.2, -0.15], [0.2, -0.15], [0.2, 0.15], [-0.2, 0.15]];
+        let flat = flat_cells(0..60, -16..17);
+        let mut planner = Planner::from_cells(cfg, &flat, &[]).unwrap();
+        let start = [1.55, 0.05, 0.4];
+        let goal = [4.05, 0.05, 0.4];
+        let original = planner.plan(start, goal).unwrap().path;
+        // 中线高度不变，两侧地面变成超过机身允许角度的横坡。
+        let neighbors: Vec<_> = flat.iter().copied().filter(|cell| cell.y != 0).collect();
+        let keys: Vec<_> = neighbors.iter().map(|cell| [cell.x, cell.y]).collect();
+        let slope: Vec<_> = neighbors.iter().map(|cell| Cell {
+            ground: f64::from(cell.y) * 0.1 * 25.0_f64.to_radians().tan(),
+            ..*cell
+        }).collect();
+        planner.replace_columns(&keys, &slope, &[]);
+        assert!(planner.plan(start, goal).is_err());
+        planner.replace_columns(&keys, &neighbors, &[]);
+        assert_eq!(planner.plan(start, goal).unwrap().path, original);
+    }
+
+    #[test]
     fn continuous_measured_slope_is_not_misclassified_as_small_steps() {
         for (gradient, allowed) in [(0.2, true), (1.0, false)] {
             let mut cfg = config();

@@ -38,11 +38,15 @@ fn distances(
     let cap = limit(config);
     let ramp_jump = config.max_slope_deg.to_radians().tan() * size + size;
     let height_cells = (config.step_threshold_m.max(ramp_jump) / size).ceil() as i32;
-    let mut result: AHashMap<_, _> = domain.iter().map(|&id| (id, cap)).collect();
+    let ids: Vec<_> = domain.iter().copied().collect();
+    let indices: AHashMap<_, _> = ids.iter().enumerate().map(|(index, &id)| (id, index)).collect();
+    let coordinates: Vec<_> = ids.iter().map(|&id| cells.coord(id)).collect();
+    let mut result = vec![cap; ids.len()];
+    // 按局部计算域分配，墙边搜索只在首次到达某格时求其邻接。
+    let mut neighbors = vec![None; ids.len()];
+    let mut visited = vec![usize::MAX; ids.len()];
     let mut queue = VecDeque::new();
-    let mut seen = AHashSet::new();
-    for &id in domain {
-        let cell = cells.coord(id);
+    for (source, &cell) in coordinates.iter().enumerate() {
         let height = heights
             .get(&cell)
             .map_or((cell.2 as f32 + 1.0) * size, |b| b[1]);
@@ -78,43 +82,45 @@ fn distances(
             continue;
         }
         // 每个带墙边单元独立搜索，不按其它墙边的距离截断连通路径。
-        queue.clear();
-        seen.clear();
-        queue.push_back(id);
-        seen.insert(id);
-        while let Some(current_id) = queue.pop_front() {
-            let current = cells.coord(current_id);
-            let nearest = result.get_mut(&current_id).unwrap();
+        queue.push_back(source);
+        visited[source] = source;
+        while let Some(current) = queue.pop_front() {
+            let coord = coordinates[current];
             for edge in &edges {
-                *nearest = nearest.min(edge.distance(current, size));
+                result[current] = result[current].min(edge.distance(coord, size));
             }
-            for &(dx, dy) in &DIRECTIONS {
-                for &z in graph
-                    .surface_lookup
-                    .get(&(current.0 + dx, current.1 + dy))
-                    .into_iter()
-                    .flatten()
-                {
-                    if (z - current.2).abs() > height_cells {
-                        continue;
+            let next_indices = neighbors[current].get_or_insert_with(|| {
+                let mut neighbors = Vec::new();
+                for &(dx, dy) in &DIRECTIONS {
+                    let column = (coord.0 + dx, coord.1 + dy);
+                    for &z in graph.surface_lookup.get(&column).into_iter().flatten() {
+                        if (z - coord.2).abs() <= height_cells {
+                            if let Some(index) = cells.id((column.0, column.1, z))
+                                .and_then(|id| indices.get(&id))
+                            {
+                                neighbors.push(*index);
+                            }
+                        }
                     }
-                    let next = (current.0 + dx, current.1 + dy, z);
-                    let Some(next_id) = cells.id(next) else {
-                        continue;
-                    };
-                    let x = (next.0 - cell.0) as f32;
-                    let y = (next.1 - cell.1) as f32;
-                    if x.hypot(y) * size <= cap + size
-                        && domain.contains(&next_id)
-                        && seen.insert(next_id)
-                    {
-                        queue.push_back(next_id);
-                    }
+                }
+                neighbors
+            });
+            for &next in next_indices.iter() {
+                if visited[next] == source {
+                    continue;
+                }
+                let next_coord = coordinates[next];
+                let x = (next_coord.0 - cell.0) as f32;
+                let y = (next_coord.1 - cell.1) as f32;
+                if x.hypot(y) * size <= cap + size {
+                    visited[next] = source;
+                    queue.push_back(next);
                 }
             }
         }
     }
-    result
+    ids.into_iter().zip(result).collect()
+
 }
 /// Original occupied heights, independent of terrain graph connectivity.
 pub(super) fn column_obstructs(occupied:&ColumnIz,heights:&HeightBounds,

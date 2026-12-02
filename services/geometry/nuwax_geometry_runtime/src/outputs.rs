@@ -1,6 +1,6 @@
 //! 对外旁路输出：坐标树、导航地图与按配置发布的人物跟随点云。
 use nuwax_nav_types_messages::clock;
-use crate::{proto, session::SessionHandle};
+use crate::{mapper::GridSnapshot, proto, session::SessionHandle};
 use nuwax_codec::lcm::schema;
 use nuwax_protocol::{LcmMessageType, LcmTopic, RawLcmFrameBuilder};
 use nuwax_transport::LcmTransport;
@@ -19,7 +19,7 @@ struct MapOutput {
     frame_id: String,
     revision: i64,
     prior: Option<Arc<nuwax_map_chunks::Manifest>>,
-    mask: Option<proto::OccupancyGrid>,
+    mask: Option<Arc<proto::OccupancyGrid>>,
     mask_sent_at: Option<tokio::time::Instant>,
 }
 
@@ -30,12 +30,12 @@ const OCCUPANCY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1
 struct OccupancyRate {
     limited: bool,
     sent_at: Option<clock::Instant>,
-    pending: Option<proto::MapUpdate>,
+    pending: Option<Arc<GridSnapshot>>,
 }
 
 impl OccupancyRate {
     /// 返回现在要发的一张；间隔未到时替换待发的一张。
-    fn offer(&mut self, map: proto::MapUpdate, now: clock::Instant) -> Option<proto::MapUpdate> {
+    fn offer(&mut self, map: Arc<GridSnapshot>, now: clock::Instant) -> Option<Arc<GridSnapshot>> {
         if self.limited && self.sent_at.is_some_and(|sent| now < sent + OCCUPANCY_INTERVAL) {
             self.pending = Some(map);
             return None;
@@ -47,7 +47,7 @@ impl OccupancyRate {
     fn due_at(&self) -> Option<clock::Instant> {
         self.pending.as_ref().map(|_| self.sent_at.unwrap() + OCCUPANCY_INTERVAL)
     }
-    fn take_due(&mut self, now: clock::Instant) -> Option<proto::MapUpdate> {
+    fn take_due(&mut self, now: clock::Instant) -> Option<Arc<GridSnapshot>> {
         self.sent_at = Some(now);
         self.pending.take()
     }
@@ -59,7 +59,7 @@ impl MapOutput {
         let layout = |mask: &proto::OccupancyGrid| mask.meta.as_ref().map(|m|
             (m.origin_x, m.origin_y, m.resolution, m.width, m.height));
         let same = match (self.mask.as_ref(), mask) {
-            (Some(old), Some(next)) => layout(old) == layout(next) && old.data == next.data,
+            (Some(old), Some(next)) => std::ptr::eq(old.as_ref(), next) || (layout(old) == layout(next) && old.data == next.data),
             (None, None) => true,
             _ => false,
         };
@@ -258,20 +258,10 @@ async fn publish_map(
         1
     };
     // 新进程尚无本会话掩码，补发时要随地图携带。
-    let send_mask = replay || output.mask_due(id, publication.forbidden.as_ref(), tokio::time::Instant::now());
+    let send_mask = replay || output.mask_due(id, publication.forbidden.as_deref(), tokio::time::Instant::now());
     let mut virtual_obstacles = publication
         .forbidden.as_ref().filter(|_| send_mask)
-        .map(|mask| {
-            grid(
-                &proto::MapUpdate {
-                    map_name: mask.map_name.clone(),
-                    meta: mask.meta.clone(),
-                    data: mask.data.clone(),
-                    raw_data: Vec::new(),
-                },
-                true,
-            )
-        })
+        .map(|mask| grid(mask.meta.as_ref(), &mask.data))
         .transpose()?;
     if let Some(mask) = &mut virtual_obstacles {
         mask.header = header(stamp, &frame_id, root.revision);
@@ -303,12 +293,12 @@ async fn publish_map(
     Ok(Some((sealed, changed)))
 }
 
-async fn publish_occupancy(transport: &LcmTransport, map: &proto::MapUpdate) -> Result<(), String> {
+async fn publish_occupancy(transport: &LcmTransport, map: &GridSnapshot) -> Result<(), String> {
     publish(
         transport,
         "/map/occupancy",
         "nav_msgs.OccupancyGrid",
-        schema::encode_occupancy_grid_body(&grid(map, true)?).map_err(|e| e.to_string())?,
+        schema::encode_occupancy_grid_body(&grid(map.meta.as_ref(), map.effective())?).map_err(|e| e.to_string())?,
     )
     .await
 }
@@ -328,8 +318,8 @@ fn header(stamp: u64, frame: &str, revision: u64) -> schema::Header {
         frame_id: frame.into(),
     }
 }
-fn grid(map: &proto::MapUpdate, effective: bool) -> Result<schema::OccupancyGrid, String> {
-    let meta = map.meta.as_ref().ok_or("栅格缺少元数据")?;
+fn grid(meta: Option<&proto::OccupancyGridMeta>, data: &[u8]) -> Result<schema::OccupancyGrid, String> {
+    let meta = meta.ok_or("栅格缺少元数据")?;
     Ok(schema::OccupancyGrid {
         header: header(meta.timestamp_ns, &meta.frame_id, 0),
         info: schema::MapMetaData {
@@ -342,7 +332,7 @@ fn grid(map: &proto::MapUpdate, effective: bool) -> Result<schema::OccupancyGrid
             },
             ..Default::default()
         },
-        data: if effective { &map.data } else { &map.raw_data }
+        data: data
             .iter()
             .map(|v| *v as i8)
             .collect(),
@@ -508,7 +498,7 @@ mod mask_delivery_tests {
         }), data: vec![0;4], ..Default::default() };
         let mut output = MapOutput::default();
         assert!(output.mask_due(1,Some(&mask),now));
-        output.session_id=1;output.mask=Some(mask.clone());output.mask_sent_at=Some(now);
+        output.session_id=1;output.mask=Some(Arc::new(mask.clone()));output.mask_sent_at=Some(now);
         let mut clock_only=mask.clone();clock_only.meta.as_mut().unwrap().timestamp_ns=20;
         assert!(!output.mask_due(1,Some(&clock_only),now+std::time::Duration::from_millis(999)));
         assert!(output.mask_due(1,Some(&mask),now+std::time::Duration::from_secs(1)));
@@ -527,7 +517,7 @@ mod mask_delivery_tests {
         let mut output=MapOutput::default();output.session_id=1;
         // 变化包在0毫秒发布但丢失；发送端不感知丢包，下一秒主动补带。
         assert!(output.mask_due(1,Some(&mask),now));
-        output.mask=Some(mask.clone());output.mask_sent_at=Some(now);
+        output.mask=Some(Arc::new(mask.clone()));output.mask_sent_at=Some(now);
         for ms in (100..1000).step_by(100) {
             assert!(!output.mask_due(1,Some(&mask),now+std::time::Duration::from_millis(ms)));
         }

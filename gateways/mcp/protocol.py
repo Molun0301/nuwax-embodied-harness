@@ -7,7 +7,6 @@ from collections import OrderedDict
 from uuid import uuid4
 
 from fastapi import APIRouter, Request
-from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from core.errors import GatewayError, as_gateway_error
@@ -15,7 +14,7 @@ from gateways.agent.tools import resolve_agent_call, tool_catalog
 from gateways.arguments import strict_json_constant
 from gateways.feedback import build_mcp_tool_result, build_public_error_payload
 from gateways.feedback_stream import feedback_cursor, feedback_events, format_feedback_sse
-from gateways.invoke import invoke
+from gateways.invoke import invoke_async
 
 LOGGER = logging.getLogger("nuwax_robot_bridge.gateway.mcp")
 _SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18")
@@ -141,13 +140,10 @@ def build_mcp_router(platform, access_manager=None) -> APIRouter:
                 if not isinstance(name, str):
                     raise GatewayError("tools/call 缺少工具名。", error_code="invalid_params", http_status=400)
                 calling = True
-                def call_tool():
-                    target, arguments = resolve_agent_call(platform, name, params.get("arguments", {}))
-                    value = invoke(platform, target, arguments,
-                        "mcp:" + (request.headers.get("mcp-session-id") or "client"))
-                    return build_mcp_tool_result(value, platform=platform, tool_name=target)
-
-                result = await run_in_threadpool(call_tool)
+                target, arguments = resolve_agent_call(platform, name, params.get("arguments", {}))
+                value = await invoke_async(platform, target, arguments,
+                    "mcp:" + (request.headers.get("mcp-session-id") or "client"))
+                result = build_mcp_tool_result(value, platform=platform, tool_name=target)
             else:
                 raise GatewayError("不支持的 MCP 方法。", error_code="unsupported_mcp_method", http_status=400)
             return JSONResponse(_jsonrpc_result(request_id, result))

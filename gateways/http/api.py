@@ -17,7 +17,7 @@ from gateways.arguments import strict_json_constant
 from gateways.agent.tools import tool_catalog
 from gateways.auth import GatewayAccessManager
 from core.errors import GatewayError, as_gateway_error
-from gateways.invoke import invoke
+from gateways.invoke import invoke, invoke_async
 from gateways.health import summary as health_summary
 from services.geometry.client import GeometryError
 from typing import TYPE_CHECKING
@@ -350,7 +350,7 @@ def build_http_router(runtime: Platform, access_manager: GatewayAccessManager) -
             arguments = body.get("arguments", {})
         except (ValueError, AttributeError) as exc:
             raise GatewayError("能力调用请求必须是 JSON 对象。", error_code="invalid_params", http_status=400) from exc
-        return await run_in_threadpool(_invoke_capability, request, capability_name, arguments)
+        return to_jsonable(await invoke_async(runtime, capability_name, arguments, "http"))
 
     @router.get("/api/tasks")
     def api_tasks(

@@ -116,7 +116,17 @@ namespace scan_planner
             ++row;
           }
           const Eigen::MatrixXd fitted=weights.topRows(row).colPivHouseholderQr().solve(values.topRows(row));
-          for(int j=0;j<unknowns;++j)controls.col(transition_points[j])=fitted.row(j).transpose();
+          for (int j = 0; j < unknowns; ++j) {
+            const int index = transition_points[j];
+            const auto reference = original_controls.col(index);
+            // 定时只拟合局部端部过渡。以原控制多边形的相邻边约束位移，避免拟合与增时互相放大。
+            const double span = std::max((original_controls.col(index - 1) - reference).norm(),
+                (original_controls.col(index + 1) - reference).norm());
+            Eigen::Vector3d displacement = fitted.row(j).transpose() - reference;
+            const double distance = displacement.norm();
+            if (distance > span) displacement *= span / distance;
+            controls.col(index) = reference + displacement;
+          }
         }
       };
       auto derivatives=[&](Eigen::MatrixXd& velocities,Eigen::MatrixXd& accelerations) {

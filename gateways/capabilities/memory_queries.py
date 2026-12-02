@@ -3,10 +3,13 @@ import math
 
 from contracts.geometry import Pose
 from contracts.memory import MemoryPayloadFilter, MemoryRecordKind
+from contracts.spatial_memory import InstanceConfirmationState
 from core.capability import Capability
 from core.errors import GatewayError
 from gateways.capabilities.common import schema
 from services.memory.semantic_map.scene_graph_geometry import target_in_scene_spaces
+from services.memory.presence import item_presence
+from services.memory.object_relations import attach_item_relations
 
 
 KINDS = {
@@ -27,7 +30,20 @@ def waypoint(pose):
     return {**pose.position.model_dump(), "frame_id": pose.frame_id, "yaw_rad": yaw}
 
 
-def present_match(memory, match, rooms, navigation_frame):
+def object_evidence(snapshot, record, kind):
+    if kind == "instance":
+        instance = record
+    elif kind == "observation":
+        iid = next(iter(record.linked_instance_ids), record.metadata.get("short_term_instance_id"))
+        instance = snapshot.model_map("instance").get(iid)
+        if instance is None or instance.confirmation_state == InstanceConfirmationState.TENTATIVE:
+            return {"presence": {"status": "historical_observation"}}
+    else:
+        return {}
+    return {"instance_id": instance.instance_id, "presence": item_presence(instance)}
+
+
+def present_match(memory, match, rooms, navigation_frame, snapshot):
     kind = match.record_kind
     if match.semantic_instance is not None:
         record = match.semantic_instance
@@ -72,7 +88,8 @@ def present_match(memory, match, rooms, navigation_frame):
             "name": name, "room": (room.primary_label or room.scene_space_id) if room else None,
             "position_kind": position_kind, "position": {**pose.position.model_dump(), "frame_id": pose.frame_id} if pose else None,
             "last_seen": seen.isoformat(), "can_navigate": approach is not None, "approach_pose": approach,
-            "score": match.score, "photo_id": next(iter(images), None)}
+            "score": match.score, "photo_id": next(iter(images), None),
+            **object_evidence(snapshot, record, RECORD_TYPES.get(match.record_id.split("_", 1)[0]))}
 
 
 def first_photo(memory, library, photo_ids):
@@ -87,7 +104,8 @@ def first_photo(memory, library, photo_ids):
 
 def search_memory(platform, args):
     memory = platform.memory
-    library = memory.current_library
+    snapshot = memory.snapshot()
+    library = snapshot.name
     rooms = ()
     if args.get("room"):
         rooms = platform.scene_mapping.graph.resolve_regions(args["room"])
@@ -109,9 +127,11 @@ def search_memory(platform, args):
 
     kinds = KINDS[args["kind"]] if "kind" in args else tuple(kind for group in KINDS.values() for kind in group)
     result = memory.search_records(args["query"].strip(), kinds=kinds, limit=args.get("limit", 5),
-        payload_filter=MemoryPayloadFilter(map_name=library), position_filter=contains if near or args.get("room") else None)
+        payload_filter=MemoryPayloadFilter(map_name=library), position_filter=contains if near or args.get("room") else None,
+        snapshot=snapshot)
     navigation_frame = frame if state and state.map_name == library and state.can_navigate else None
-    items = [present_match(memory, match, rooms, navigation_frame) for match in result.matches]
+    items = [present_match(memory, match, rooms, navigation_frame, snapshot) for match in result.matches]
+    attach_item_relations(snapshot, items)
     images = first_photo(memory, library, (item["photo_id"] for item in items if item["photo_id"]))
     return {"map_name": library, "items": items, "images": images}
 
@@ -130,7 +150,9 @@ def get_memory_item(platform, args):
         photos = source.artifact_ids if source else []
     else:
         photos = getattr(record, "artifact_ids", record.metadata.get("artifact_ids", []))
-    return {"map_name": snapshot.name, "id": identity, "record": record,
+    evidence = object_evidence(snapshot, record, kind)
+    attach_item_relations(snapshot, [evidence])
+    return {"map_name": snapshot.name, "id": identity, "record": record, **evidence,
             "images": first_photo(platform.memory, snapshot.name, photos)}
 
 
@@ -142,7 +164,7 @@ QUERY_TOOLS = [
     Capability("get_map_overview", "概括当前地图、机器人所在区域、主要物品和区域连接。连接未经导航规划验证。",
         schema({"include_image": {"type": "boolean", "description": "是否附同编号地图图片。默认只返回短文本和区域表。"}}),
         "query", lambda p, a: p.scene_mapping.graph.overview(**a)),
-    Capability("search_memory", "在当前地图按名称、别名或描述查物品、地点、场景和区域。可用 approach_pose 前往检查；物品未命中可用 recall_keyframes 回查照片。",
+    Capability("search_memory", "在当前地图按名称、别名或描述查物品、地点、场景和区域。物品给出存在状态、支撑和邻近关系。可用 approach_pose 前往检查，未命中可用 recall_keyframes 回查照片。",
         schema({"query": {"type": "string", "pattern": r"\S", "description": "要找的名称或描述。"},
                 "kind": {"type": "string", "enum": list(KINDS), "description": "object 物品及观察、place 命名地点、scene 场景、room 区域；省略时混合检索。"},
                 "room": {"type": "string", "description": "限于该区域的名称、编号或标识。省略时不限区域。"},

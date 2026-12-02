@@ -202,7 +202,8 @@ class MemoryStore:
             if previous is not None:
                 record = record.model_copy(update={identity:previous[0]})
         identifier = getattr(record,identity)
-        old = self.get(kind,identifier)
+        # 单写线程内只比较旧值与照片引用，无需像公开读取那样深拷贝整条实例。
+        old = self._pending.get((kind, identifier), self._objects[kind].get(identifier))
         if old is None and SESSION_KEY not in record.metadata:
             record = self._record_session(record)
         if kind == "scene_space" and record.metadata.get("source") == "room_segmentation":

@@ -159,6 +159,7 @@ class SemanticGraphRelationKind(StrEnum):
     """长期语义图关系类型。"""
 
     CONTAINS = "contains"
+    ON_TOP_OF = "on_top_of"
     NEARBY = "nearby"
     OBSERVED_FROM = "observed_from"
     REACHABLE_FROM = "reachable_from"

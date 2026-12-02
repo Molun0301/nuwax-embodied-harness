@@ -126,14 +126,14 @@ def _capture_reference(image_frame, transforms, pose_samples):
     return ObservationGeometry(pose, tree, reason="")
 
 
-def project_accumulated_cloud(reference, image_frame, camera_info, geometry_client):
+def project_accumulated_cloud(reference, image_frame, camera_info, geometry_client, *, pixel_bounds=None):
     """用照片的相机坐标系确定地图取点区域，并核对这批点的校正版本。"""
     pose = reference.pose
     camera_to_map = resolve_frame_transform(
         reference.frame_tree, source_frame_id=camera_info.frame_id, target_frame_id=pose.frame_id,
     ).matrix
-    width, height = image_frame.width_px, image_frame.height_px
-    corners = np.array([(0, 0), (width, 0), (0, height), (width, height)], dtype=np.float64)
+    left, top, right, bottom = pixel_bounds or (0, 0, image_frame.width_px, image_frame.height_px)
+    corners = np.array([(left, top), (right, top), (left, bottom), (right, bottom)], dtype=np.float64)
     center = np.array([camera_info.cx, camera_info.cy])
     focal = np.array([camera_info.fx, camera_info.fy])
     model = (camera_info.distortion_model or "").strip().lower()

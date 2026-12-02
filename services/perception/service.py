@@ -881,24 +881,29 @@ class PerceptionService:
         return None
 
     def complete_observation_geometry(self, context, inputs, *, store_artifact=False,
-                                      stop_event=None):
+                                      stop_event=None, visibility_probes=()):
         """完成同帧几何与关键帧抓图，返回结果后结束感知操作。"""
         with self._operation():
             return self._complete_observation_geometry(
                 context, inputs, store_artifact=store_artifact,
-                stop_event=stop_event)
+                stop_event=stop_event, visibility_probes=visibility_probes)
 
     def _complete_observation_geometry(self, context, inputs, *, store_artifact=False,
-                                      stop_event=None):
+                                      stop_event=None, visibility_probes=()):
         """后台补几何与关键帧照片，复用本次检测结果，不再次抓拍或推理。"""
         if inputs is None:
             return context, None, None
         image_frame, camera_info, reference = inputs
         if stop_event is not None and stop_event.is_set():
             return context, None, None
+        self_region = region_from_detection_metadata(context.metadata.get("detection_metadata"))
+        if visibility_probes and not context.observation.detections_2d and self_region is None:
+            self_region = self._self_body_filter.apply((), image_frame=image_frame,
+                camera_info=camera_info, frame_tree=reference.frame_tree).region
         detections, metadata = self._augment_detection_geometry(
             tuple(context.observation.detections_2d), image_frame=image_frame, camera_info=camera_info,
-            reference=reference, self_region=region_from_detection_metadata(context.metadata.get("detection_metadata")),
+            reference=reference, self_region=self_region,
+            visibility_probes=visibility_probes,
         )
         artifact = context.image_artifact
         if store_artifact and artifact is None:
@@ -1593,20 +1598,27 @@ class PerceptionService:
         )
 
     def _augment_detection_geometry(
-        self, detections, *, image_frame, camera_info, reference, self_region,
+        self, detections, *, image_frame, camera_info, reference, self_region, visibility_probes=(),
     ):
-        if camera_info is None or not detections:
+        if camera_info is None or not (detections or visibility_probes):
             reason = "camera_info_missing" if detections else "no_detections"
             return detections, {"geometry_stage_status": "completed", "geometry_degraded_reason": reason,
                                 "geometry_projection_degradation_reason": reason}
 
         geometry = reference
         if reference.frame_tree is not None and not self._geometry_augmentor._camera_geometry_error(image_frame, camera_info):
-            geometry = project_accumulated_cloud(reference, image_frame, camera_info, self._geometry_client)
+            # 空检测帧只读待检查物品视线所占区域。有检测时沿用一次完整投影。
+            bounds = None
+            if not detections:
+                left, top, right, bottom = zip(*(probe.bounds for probe in visibility_probes))
+                bounds = (min(left), min(top), max(right), max(bottom))
+            geometry = project_accumulated_cloud(reference, image_frame, camera_info, self._geometry_client,
+                                                  pixel_bounds=bounds)
         cloud = geometry.point_cloud
         detections, metadata = self._geometry_augmentor.augment_detections(
             detections, image_frame=image_frame, camera_info=camera_info,
             point_cloud=cloud, frame_tree=geometry.frame_tree, current_pose=geometry.pose, self_region=self_region,
+            visibility_probes=visibility_probes,
         )
         reason = metadata.get("geometry_projection_degradation_reason", "")
         if reason == "point_cloud_unavailable" and geometry.reason:

@@ -1,0 +1,253 @@
+{
+  "go2_office": {
+    "objects": {
+      "plant": "potted plant",
+      "hall_chair": "chair",
+      "counter": "cabinet"
+    },
+    "forbidden": {
+      "fridge_error": "refrigerator",
+      "person_error": "person"
+    },
+    "relations": {
+      "on_top_of": [
+        [
+          "plant",
+          "counter"
+        ]
+      ],
+      "nearby": []
+    },
+    "assignments": {
+      "5": [
+        "hall_chair"
+      ],
+      "6": [
+        "hall_chair"
+      ],
+      "7": [
+        null,
+        "plant",
+        "hall_chair"
+      ],
+      "8": [
+        "plant",
+        "hall_chair"
+      ],
+      "9": [
+        "plant",
+        "hall_chair"
+      ],
+      "10": [
+        "hall_chair",
+        "plant"
+      ],
+      "12": [
+        "plant",
+        null,
+        "fridge_error",
+        "counter",
+        "hall_chair"
+      ],
+      "13": [
+        "plant",
+        null,
+        "fridge_error",
+        "counter",
+        "hall_chair"
+      ],
+      "14": [
+        "fridge_error",
+        "hall_chair",
+        "plant"
+      ],
+      "15": [
+        "fridge_error",
+        "hall_chair",
+        "plant"
+      ],
+      "16": [
+        "person_error",
+        "hall_chair",
+        "fridge_error",
+        "plant"
+      ],
+      "17": [
+        "plant"
+      ],
+      "18": [
+        "plant"
+      ],
+      "19": [
+        "plant"
+      ],
+      "20": [
+        null,
+        null,
+        null,
+        "plant"
+      ],
+      "21": [
+        "counter",
+        null,
+        "plant"
+      ]
+    },
+    "visibility_calibration": {
+      "plant": [
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        21
+      ],
+      "hall_chair": [
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13
+      ]
+    },
+    "note": "走廊门左办公椅、右侧柜台及其上的盆栽按照片对应。冰箱框落在柜台右面；第16帧人框落在台下。画面外但仍在房间的物品计入本段末场景清单。",
+    "assessed_pairs": {
+      "on_top_of": [
+        [
+          "plant",
+          "counter"
+        ],
+        [
+          "counter",
+          "plant"
+        ]
+      ],
+      "nearby": [
+        [
+          "plant",
+          "hall_chair"
+        ]
+      ]
+    }
+  },
+  "g1_living_room": {
+    "objects": {
+      "sofa": "sofa",
+      "cup": "cup",
+      "stand": "cabinet"
+    },
+    "forbidden": {
+      "poster": "person",
+      "stand_error": "bed",
+      "sofa_error": "bed"
+    },
+    "relations": {
+      "on_top_of": [
+        [
+          "cup",
+          "stand"
+        ]
+      ],
+      "nearby": []
+    },
+    "assignments": {
+      "67": [
+        "poster",
+        "stand_error",
+        null
+      ],
+      "68": [
+        "poster",
+        "sofa_error",
+        null,
+        "stand_error",
+        null
+      ],
+      "69": [
+        "poster",
+        "sofa_error",
+        null,
+        "cup"
+      ],
+      "70": [
+        "cup",
+        "poster",
+        "stand_error",
+        "sofa"
+      ],
+      "72": [
+        "sofa",
+        "stand_error"
+      ],
+      "74": [
+        "poster",
+        "cup"
+      ],
+      "75": [
+        "poster"
+      ]
+    },
+    "note": "电视柜上杯子、右侧沙发和海报。海报上的人像及误认成床的电视柜/沙发分别计错。",
+    "assessed_pairs": {
+      "on_top_of": [
+        [
+          "cup",
+          "stand"
+        ],
+        [
+          "stand",
+          "cup"
+        ]
+      ],
+      "nearby": []
+    },
+    "visibility_calibration": {
+      "cup": [
+        69,
+        70,
+        71,
+        72,
+        73,
+        74
+      ]
+    }
+  },
+  "g1_white_ball": {
+    "objects": {
+      "ball": "ball"
+    },
+    "forbidden": {
+      "apple_error": "apple"
+    },
+    "relations": {
+      "on_top_of": [],
+      "nearby": []
+    },
+    "assignments": {
+      "135": [
+        "apple_error"
+      ],
+      "136": [
+        "apple_error"
+      ],
+      "137": [
+        "apple_error",
+        null
+      ]
+    },
+    "note": "相机连续靠近沙发边的白球。住宅资产有 Ball_01。按相同白球在本段照片中的身份标注，苹果检测属于误检。"
+  }
+}

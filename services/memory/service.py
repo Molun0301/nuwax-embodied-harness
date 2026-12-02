@@ -33,6 +33,7 @@ from services.memory.vision_to_map_projection_service import VisionToMapProjecti
 from services.memory.semantic_map.semantic_map_builder import SemanticMapBuilder
 from services.memory.semantic_map.inputs import algorithm_grid
 from services.memory.map_correction import MapCorrection
+from services.memory.object_relations import sync_object_relations
 
 
 class MemoryService(PlacesMixin, ScenesMixin, InstancesMixin, QueryMixin, NavigationMixin):
@@ -123,6 +124,8 @@ class MemoryService(PlacesMixin, ScenesMixin, InstancesMixin, QueryMixin, Naviga
         for event_seq in range(applied + 1, seq + 1):
             self._correction(session_id, event_seq, frame).apply(store)
             store.set_correction_progress(session_id, event_seq)
+        if seq > applied:
+            self._refresh_stored_relations(store)
         return seq > applied
 
     def _prepare_map_sample(self, store, pose, projected=()):
@@ -220,9 +223,21 @@ class MemoryService(PlacesMixin, ScenesMixin, InstancesMixin, QueryMixin, Naviga
         return result
 
     def _library_opened(self, store):
+        if store is not None:
+            try:
+                with store.connection:
+                    self._refresh_stored_relations(store)
+            except BaseException:
+                store.rollback_cache()
+                raise
         with self._condition:
             self._library_error = None
             self._condition.notify_all()
+
+    def _refresh_stored_relations(self, store, instance_ids=None):
+        records = store.model_map("instance")
+        sync_object_relations(store, records, set(records) if instance_ids is None else instance_ids,
+                              self._build_semantic_graph_relation_id)
 
     def _library_failed(self, error):
         with self._condition:

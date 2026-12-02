@@ -476,18 +476,18 @@ class QueryMixin:
             return (MemoryRecordKind.SCENE_SPACE.value, candidate.scene_space.scene_space_id)
         return (candidate.record_kind.value, candidate.point.point_id)
 
-    def search_records(self, query, *, kinds, limit, payload_filter, position_filter=None):
+    def search_records(self, query, *, kinds, limit, payload_filter, position_filter=None, snapshot=None):
         return self._query_records(query, allowed_record_kinds=kinds, similarity_threshold=.25, limit=limit,
-            payload_filter=payload_filter, position_filter=position_filter, include_removed_instances=False)
+            payload_filter=payload_filter, position_filter=position_filter, include_removed_instances=False, snapshot=snapshot)
 
-    def _query_records(self, query, *, allowed_record_kinds, similarity_threshold, limit, payload_filter=None, query_scope='mixed', grounding_plan=None, include_non_direct_navigation_candidates=False, include_removed_instances=True, position_filter=None):
+    def _query_records(self, query, *, allowed_record_kinds, similarity_threshold, limit, payload_filter=None, query_scope='mixed', grounding_plan=None, include_non_direct_navigation_candidates=False, include_removed_instances=True, position_filter=None, snapshot=None):
         from types import SimpleNamespace
         from services.memory.store import MODELS
         normalized = self._normalize_text(query)
         allowed = set(allowed_record_kinds)
         kinds = tuple((kind for kind, values in {'location': {MemoryRecordKind.TAGGED_LOCATION}, 'memory': {MemoryRecordKind.SCENE, MemoryRecordKind.NOTE}, 'instance': {MemoryRecordKind.OBJECT_INSTANCE}, 'observation': {MemoryRecordKind.OBSERVATION_EVENT}, 'scene_space': {MemoryRecordKind.SCENE_SPACE}}.items() if values.intersection(allowed)))
         query_scope = str((grounding_plan.metadata if grounding_plan is not None else {}).get('query_scope') or query_scope)
-        snapshot = self.snapshot()
+        snapshot = self.snapshot() if snapshot is None else snapshot
         current_pose = self._as_memory_pose(self.current_pose())
         vectors = self._embeddings.query(query, snapshot)
         scalar, scored = {}, {}
@@ -580,10 +580,10 @@ class QueryMixin:
                         if len(recalled) >= limit:
                             break
                         continue
-                    row = connection.execute('SELECT payload FROM '+MODELS[kind][2]+' WHERE id=?',(identity,)).fetchone()
-                    if row is None:
+                    # 查询命中与物品关系取同一版快照，调用者得到独立记录副本。
+                    record = snapshot.get(kind, identity)
+                    if record is None:
                         continue
-                    record = MODELS[kind][0].model_validate_json(row[0])
                     linked = snapshot.get('location',record.linked_location_id) if kind == 'memory' and record.linked_location_id else None
                     payload = {**record.metadata,**self._record_payload(kind,record,
                         linked_location_name=linked.name if linked is not None else '')}

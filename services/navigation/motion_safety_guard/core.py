@@ -90,7 +90,7 @@ class MotionGuardCore:
         with self._state_lock:
             if self._velocity_deadline_ns is None or self._monotonic_ns() < self._velocity_deadline_ns:
                 return
-            self._velocity_deadline_ns = None
+            self._revoke()
             try:
                 self._zero()
             except Exception:

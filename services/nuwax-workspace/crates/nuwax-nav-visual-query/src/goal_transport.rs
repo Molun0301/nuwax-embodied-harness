@@ -222,6 +222,7 @@ fn adapt_observation(
         allow_reverse: admission.allow_reverse,
         position_tolerance_m: None,
         yaw_tolerance_rad: None,
+        goal_id: String::new(),
     })
 }
 

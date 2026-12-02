@@ -6,6 +6,9 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from scripts.neh_system_helper import dependency_plan
+
+from .catalog import module_system_packages
 from .manager import InstallError, _verify_prefix, check_prerequisites
 
 
@@ -27,20 +30,8 @@ def diagnose(request, hardware, current: dict) -> dict:
     if not shutil.which("apt-get") or not shutil.which("dpkg-query"):
         record("packages", "error", "找不到 apt-get/dpkg-query（系统软件包工具），请使用完整的 Debian 或 Ubuntu 环境。")
     else:
-        from .catalog import module_system_packages
-
-        missing = []
-        for package in module_system_packages(request.modules, request.robot):
-            names = (package, "libglib2.0-0t64") if package == "libglib2.0-0" else (package,)
-            installed = False
-            for name in names:
-                result = subprocess.run(["dpkg-query", "-W", "-f=${Status}", name],
-                                        capture_output=True, text=True, timeout=10, check=False)
-                if result.returncode == 0 and result.stdout.strip() == "install ok installed":
-                    installed = True
-                    break
-            if not installed:
-                missing.append(package)
+        packages = module_system_packages(request.modules, request.robot)
+        missing = dependency_plan({"packages": packages})["missing"]
         if missing:
             status = "warning" if shutil.which("sudo") else "error"
             record("packages", status, "安装时需要 sudo（管理员提权）补齐：" + ", ".join(missing))

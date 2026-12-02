@@ -19,9 +19,10 @@ pub enum ZoneShape {
     Polygon,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum ZoneMode {
+    #[default]
     Inside,
     Outside,
 }
@@ -30,6 +31,7 @@ pub enum ZoneMode {
 pub struct ForbiddenZone {
     pub id: String,
     pub shape: ZoneShape,
+    #[serde(default)]
     pub mode: ZoneMode,
     #[serde(default = "default_frame_id")]
     pub frame_id: String,

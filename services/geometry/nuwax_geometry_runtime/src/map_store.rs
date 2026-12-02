@@ -100,6 +100,39 @@ impl MapStore {
             ));
         }
         let map = self.root.join(name);
+        if let Some(source) = source.filter(|source| *source != name) {
+            if map.symlink_metadata().is_ok() {
+                return Err(Status::already_exists(format!("地图已存在：{name}")));
+            }
+            fs::create_dir_all(&self.root).map_err(write_error)?;
+            let temporary = self.root.join(format!(".map-{}.tmp", uuid::Uuid::new_v4()));
+            fs::create_dir(&temporary).map_err(write_error)?;
+            let _guard = TemporaryDirectory(temporary.clone());
+            let staged_map = temporary.join("map");
+            let geometry = staged_map.join("geometry");
+            fs::create_dir_all(&geometry).map_err(write_error)?;
+            let zones_path = staged_map.join("forbidden_zones.json");
+            match File::open(self.root.join(source).join("forbidden_zones.json")) {
+                Ok(mut zones) => {
+                    copy_file(&mut zones, &zones_path, None)?;
+                    crate::forbidden_zones::read(&zones_path).map_err(write_error)?;
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(write_error(error)),
+            }
+            self.write_snapshot(&geometry, &snapshot)?;
+            File::open(&geometry).and_then(|f| f.sync_all()).map_err(write_error)?;
+            File::open(&staged_map).and_then(|f| f.sync_all()).map_err(write_error)?;
+            rename_flags(&staged_map, &map, libc::RENAME_NOREPLACE).map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    Status::already_exists(format!("地图已存在：{name}"))
+                } else {
+                    write_error(error)
+                }
+            })?;
+            File::open(&self.root).and_then(|f| f.sync_all()).map_err(write_error)?;
+            return Ok(false);
+        }
         let target = map.join("geometry");
         let replaced = target.exists();
         if replaced && source != Some(name) {

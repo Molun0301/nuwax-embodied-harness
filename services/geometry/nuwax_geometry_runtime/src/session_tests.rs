@@ -91,7 +91,7 @@ async fn correction_event_moves_target_with_nearest_old_body_pose_and_resubmits_
     capture.inject_status("", 17, nuwax_codec::lcm::schema::NAVIGATION_GOAL_STATUS_PLANNING);
     let target = pose_from_isometry(Isometry3::translation(10.5, 1., 0.), "map", 100);
     let goal = NavigationGoal { pose: Some(target.clone()), motion_generation: 7,
-        allow_reverse: Some(true), position_tolerance_m: Some(0.2), yaw_tolerance_rad: Some(0.3) };
+        allow_reverse: Some(true), position_tolerance_m: Some(0.2), yaw_tolerance_rad: Some(0.3), ..Default::default() };
     session.state.navigation = Some(NavigationStatus { goal_id: "原目标号".into(),
         target: Some(target), status: GoalStatus::Executing as i32, ..Default::default() });
     session.navigation_goal = Some((goal.clone(), vec![[0., 0.], [20., 0.], [20., 20.]]));
@@ -1127,4 +1127,74 @@ async fn planar_localized_session_still_rejects_save() {
     session.end_current().await.unwrap();
     session.nav.shutdown().await;
     std::fs::remove_dir_all(root).unwrap();
+}
+
+
+#[tokio::test]
+async fn dropped_goal_reply_does_not_replace_an_existing_target() {
+    let mapper = Mapper::start(924, MapperConfig::default()).unwrap();
+    let mut session = actor(mapper, PathBuf::new()).await;
+    session.state.navigation = Some(NavigationStatus {
+        goal_id: "现有目标".into(),
+        status: GoalStatus::Executing as i32,
+        ..Default::default()
+    });
+    let (reply, receiver) = oneshot::channel();
+    drop(receiver);
+    session.queued_goal(NavigationGoal {
+        goal_id: "迟到目标".into(),
+        pose: Some(pose_from_isometry(nalgebra::Isometry3::identity(), "map", 0)),
+        motion_generation: 7,
+        ..Default::default()
+    }, reply).await;
+    assert_eq!(session.state.navigation.as_ref().unwrap().goal_id, "现有目标");
+    assert!(session.state.previous_navigation.is_none());
+    session.end_current().await.unwrap();
+    session.nav.shutdown().await;
+}
+
+#[tokio::test]
+async fn waiting_replacement_cancels_the_dispatched_old_target() {
+    use crate::nav_bridge::tests::Capture;
+    use nuwax_codec::lcm::schema;
+    let mapper = Mapper::start(925, MapperConfig::default()).unwrap();
+    let mut session = actor(mapper, PathBuf::new()).await;
+    session.nav.shutdown().await;
+    let capture = Arc::new(Capture::new());
+    let (tx, mut updates) = mpsc::unbounded_channel();
+    session.nav = NavBridge::with_transport(
+        nuwax_transport::LcmTransport::new(capture.clone()), tx,
+    ).await.unwrap();
+    capture.published.lock().unwrap().clear();
+    let target = NavigationGoal {
+        pose: Some(pose_from_isometry(nalgebra::Isometry3::identity(), "map", now_ns())),
+        motion_generation: 7,
+        ..Default::default()
+    };
+    session.nav.set_input_ready(Ok(()));
+    capture.inject_status("", 17, schema::NAVIGATION_GOAL_STATUS_PLANNING);
+    session.nav.submit("仍在执行".into(), target.clone(), false).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while updates.recv().await.unwrap().status != GoalStatus::Planning as i32 {}
+    }).await.unwrap();
+    session.state.navigation = Some(NavigationStatus {
+        goal_id: "仍在执行".into(),
+        status: GoalStatus::Executing as i32,
+        ..Default::default()
+    });
+
+    let (reply, response) = oneshot::channel();
+    session.queued_goal(NavigationGoal { motion_generation: 8, ..target }, reply).await;
+    let replacement = response.await.unwrap().unwrap();
+    session.cancel("仍在执行", GoalStatus::Cancelled).await.unwrap();
+    assert_eq!(session.state.navigation.as_ref().unwrap().goal_id, replacement.goal_id);
+    assert_eq!(session.state.navigation.as_ref().unwrap().status, GoalStatus::WaitingInput as i32);
+    assert_eq!(capture.goals().len(), 1);
+    let cancelled = capture.published.lock().unwrap().iter()
+        .filter(|frame| frame.topic.channel() == "/nav/cancel")
+        .map(|frame| schema::decode_cancel_navigation_body(&frame.payload).unwrap().session_id)
+        .collect::<Vec<_>>();
+    session.end_current().await.unwrap();
+    session.nav.shutdown().await;
+    assert_eq!(cancelled, vec!["仍在执行"], "缺输入时旧目标仍未收到停车通知");
 }

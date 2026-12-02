@@ -187,11 +187,14 @@ class MemoryService(PlacesMixin, ScenesMixin, InstancesMixin, QueryMixin, Naviga
     def expect_rename(self, old, new):
         return self._writer.call(lambda store: self._writer.expect_rename(old, new), transaction=False, publish=False)
 
-    def clear_expected_rename(self):
-        return self._writer.call(lambda store: self._writer.clear_expected_rename(), transaction=False, publish=False)
+    def clear_expected_rename(self, new):
+        return self._writer.call(lambda store: self._writer.clear_expected_rename(new), transaction=False, publish=False)
 
-    def rename_library(self, old, new):
-        return self._writer.call(lambda store: self._writer.rename(old, new), transaction=False)
+    def finish_rename(self, old, new, completion):
+        try:
+            self._writer.call(lambda store: self._writer.finish_rename(old, new, completion), transaction=False)
+        except OSError as error:
+            raise GatewayError(str(error), error_code="memory_library_rename_failed", http_status=409) from error
 
     def delete_library(self, name, *, recreate_active=True):
         import shutil

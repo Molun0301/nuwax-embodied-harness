@@ -137,10 +137,13 @@ class MotionClient:
             if exc.code != MotionErrorCode.LEASE_REVOKED:
                 raise
 
-    def stop(self, reason: str) -> int:
-        return self._request(pb.GuardRequest(stop=pb.StopRequest(reason=reason)), independent=True).stop.generation
+    def stop(self, reason: str, *, generation: Optional[int] = None) -> int:
+        request = pb.StopRequest(reason=reason)
+        if generation is not None:
+            request.generation = generation
+        return self._request(pb.GuardRequest(stop=request), independent=True).stop.generation
 
-    def sport(self, *, action: Optional[str] = None, enabled: bool = True,
+    def sport(self, *, generation: Optional[int] = None, action: Optional[str] = None, enabled: bool = True,
               body_pose: Optional[tuple[float, float, float]] = None, control_mode: Optional[str] = None) -> int:
         request = pb.SportRequest()
         if action is not None:
@@ -154,6 +157,7 @@ class MotionClient:
             request.body_pose.CopyFrom(pb.BodyPoseCommand(roll_rad=body_pose[0], pitch_rad=body_pose[1], yaw_rad=body_pose[2]))
         elif control_mode is not None:
             request.control_mode = {"high": pb.CONTROL_MODE_HIGH_LEVEL, "low": pb.CONTROL_MODE_LOW_LEVEL}.get(control_mode, pb.CONTROL_MODE_UNSPECIFIED)
+        request.generation = self.begin() if generation is None else generation
         return self._request(pb.GuardRequest(sport=request)).sport.generation
 
     def setting(self, *, speed_level: Optional[int] = None, obstacle_avoidance: Optional[bool] = None) -> None:

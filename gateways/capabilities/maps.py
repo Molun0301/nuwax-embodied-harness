@@ -2,7 +2,7 @@
 from dataclasses import asdict
 from datetime import datetime, timezone
 import math
-from contracts.forbidden_zones import ForbiddenZone
+from contracts.forbidden_zones import ForbiddenZone, ForbiddenZoneMode
 from contracts.map_workspace import (
     MAP_GEOREFERENCE_SCHEMA_VERSION, MAP_GEOREFERENCE_SOURCE_CRS, MAP_GEOREFERENCE_PROJECTED_CRS,
     MAP_GEOREFERENCE_AXIS_CONVENTION, MAP_GEOREFERENCE_MAX_LATITUDE_DEG, MAP_GEOREFERENCE_MAX_COORDINATE_M,
@@ -57,7 +57,6 @@ def save_map(platform, ctx, args):
     source_name = snap.map_name if snap is not None else ""
     source = platform.maps.get(source_name) if source_name else None
     meta = platform.maps.read_meta(source_name) if source_name else {}
-    zones = platform.maps.read_forbidden_zones(source_name) if source_name else []
     name = args.get("map_name", "") or source_name
     target = platform.maps.root / name
     if name != source_name and (target.exists() or target.is_symlink()):
@@ -65,18 +64,18 @@ def save_map(platform, ctx, args):
     ctx.progress(0.1, "saving", f"正在保存地图 {name}")
     migrating = bool(source_name and name != source_name and not (source is not None and source.saved))
     if migrating:
-        platform.memory.expect_rename(source_name, name)
+        migration = platform.memory.expect_rename(source_name, name)
     try:
         ctx.check()
         # 发出保存后完成全部收尾，不把任务取消或期限传给这段提交过程。
         saved = platform.geometry.save_map(name)
     except BaseException:
         if migrating:
-            platform.memory.clear_expected_rename()
+            platform.memory.clear_expected_rename(name)
         raise
     renamed = bool(source_name and source_name != saved.map_name)
-    if renamed:
-        platform.maps.write_forbidden_zones(saved.map_name, zones)
+    if migrating:
+        platform.memory.finish_rename(source_name, saved.map_name, migration)
     now = datetime.now(timezone.utc).isoformat()
     meta.update(display_name=saved.map_name if renamed else meta.get("display_name", saved.map_name),
                 created_at=now if renamed else meta.get("created_at", now), updated_at=now)
@@ -86,7 +85,6 @@ def save_map(platform, ctx, args):
         meta["georeference"] = {**meta["georeference"], "map_name": saved.map_name}
     platform.maps.write_meta(saved.map_name, meta)
     if migrating:
-        platform.memory.wait_for_library(saved.map_name)
         platform.maps.delete(source_name)
     return asdict(saved)
 
@@ -125,8 +123,9 @@ def delete_map(platform, args):
 
 
 def replace_forbidden_zones(platform, args):
-    platform.maps.write_forbidden_zones(args["map_name"], args["zones"])
-    return {"map_name": args["map_name"], "zones": args["zones"]}
+    zones = [{"mode": ForbiddenZoneMode.INSIDE.value, **zone} for zone in args["zones"]]
+    platform.maps.write_forbidden_zones(args["map_name"], zones)
+    return {"map_name": args["map_name"], "zones": zones}
 
 
 def list_forbidden_zones(platform, args):

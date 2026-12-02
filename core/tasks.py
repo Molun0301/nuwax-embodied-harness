@@ -5,6 +5,7 @@ from collections import deque
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from enum import Enum
+from functools import partial
 import logging
 import threading
 import time
@@ -118,6 +119,7 @@ class TaskRunner:
         self._threads: dict[str, threading.Thread] = {}
         self._history: deque[str] = deque()
         self._motion_task: Optional[str] = None
+        self._motion_action = None
         self._closed = False
 
     def _prepare(self, status: TaskStatus):
@@ -128,19 +130,17 @@ class TaskRunner:
     def _publish(self, publication) -> None:
         self._platform.events.dispatch_prepared(publication)
 
-    def _begin_motion(self, ctx=None) -> int:
+    def _begin_motion(self, check) -> int:
         # 新命令先取消旧任务；延迟返回的旧 Begin 必须排在新 Begin 之前。
         from services.navigation.motion_client import MotionError
         with self._begin_lock:
-            if ctx is not None:
-                ctx.check()
+            check()
             try:
                 generation = self._platform.motion.begin()
             except MotionError as error:
                 raise GatewayError(error.message, error_code="motion_" + error.code.value,
                     http_status=503 if error.code.value in {"unavailable", "not_ready"} else 409) from error
-            if ctx is not None:
-                ctx.check()
+            check()
             return generation
 
     def _update(self, task_id: str, **changes) -> TaskStatus:
@@ -163,6 +163,7 @@ class TaskRunner:
             if self._closed:
                 raise GatewayError("任务执行器已停止。", error_code="unavailable", http_status=503)
             if cap.motion:
+                self._motion_action = None
                 previous = self._cancel_locked(self._motion_task, "新运动命令接管")
             task_id = "task_" + uuid4().hex
             duration = args.get("timeout_sec", cap.timeout_sec) if cap.timeout_from_args else cap.timeout_sec
@@ -196,7 +197,7 @@ class TaskRunner:
             self._platform.ensure(cap.needs, ctx.remaining(), ctx=ctx)
             ctx.check()
             if cap.motion:
-                args["motion_generation"] = self._begin_motion(ctx)
+                args["motion_generation"] = self._begin_motion(ctx.check)
             result = cap.handler(self._platform, ctx, args)
         except Cancelled as error:
             self.cancel(ctx.task_id, str(error) or "任务已取消")
@@ -243,13 +244,37 @@ class TaskRunner:
         with self._lock:
             self._threads.pop(ctx.task_id)
 
-    def take_over_motion(self, reason: str = "新运动命令接管") -> Optional[str]:
+    def admit_motion_action(self):
+        action = object()
+        self.take_over_motion(action=action)
+        return action
+
+    def begin_motion_action(self, action) -> int:
+        def check():
+            with self._lock:
+                if self._motion_action is not action:
+                    raise GatewayError("机体动作已被更新的命令停止",
+                                       error_code="motion_stale_generation", http_status=409)
+        return self._begin_motion(check)
+
+    def _prepare_motion_takeover(self, reason, action=None):
         with self._lock:
+            self._motion_action = action
             task_id = self._motion_task
-            publication = self._cancel_locked(task_id, reason)
+            return task_id, self._cancel_locked(task_id, reason)
+
+    def take_over_motion(self, reason: str = "新运动命令接管", *, action=None) -> Optional[str]:
+        task_id, publication = self._prepare_motion_takeover(reason, action)
         if publication is not None:
             self._publish(publication)
         return task_id
+
+    def prepare_motion_stop(self, reason: str):
+        # 作废受理顺序后先让守卫停车，任务订阅者在停车调用之后再收到事件。
+        _, publication = self._prepare_motion_takeover(reason)
+        if publication is not None:
+            return partial(self._publish, publication)
+        return None
 
     def _cancel_locked(self, task_id, reason):
         ctx = self._contexts.get(task_id)

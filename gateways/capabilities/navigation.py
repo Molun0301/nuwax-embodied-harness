@@ -8,6 +8,7 @@ import math
 import time
 from itertools import chain
 from typing import Any, Dict, List, Optional, Tuple
+from uuid import uuid4
 
 from contracts.spatial_memory import NavigationCandidate, SceneSpace
 from core import clock, components
@@ -22,6 +23,7 @@ from gateways.capabilities.memory import remember_sample, save_sample_photo
 from services.geometry.client import GeometryError, NavigationGoal
 from services.geometry.state import GoalStatus, Pose
 from services.navigation.memory_targets import REGION_YAW_TOLERANCE_RAD
+from services.navigation.motion_client import MotionError, MotionErrorCode
 from services.navigation.places import map_coordinates
 
 LOGGER = logging.getLogger(__name__)
@@ -40,12 +42,22 @@ def navigate_to_pose(platform, ctx, args, *, region=None):
     yaw = args.get("yaw_rad", 0.0)
     pose = Pose(args["x"], args["y"], z, 0.0, 0.0, math.sin(yaw / 2), math.cos(yaw / 2),
                 args.get("frame_id", snapshot.info.map_frame_id), time.time_ns())
+    requested_id = uuid4().hex
+    generation = args["motion_generation"]
     try:
-        goal_id = platform.geometry.set_goal(NavigationGoal(pose, args["motion_generation"],
+        goal_id = platform.geometry.set_goal(NavigationGoal(pose, generation, goal_id=requested_id,
             allow_reverse=args.get("allow_reverse"), position_tolerance_m=args.get("tolerance_position_m", 0.15),
             yaw_tolerance_rad=args.get("tolerance_yaw_rad", 0.3) if "yaw_rad" in args else math.pi),
             timeout_sec=ctx.remaining())
     except GeometryError as error:
+        if error.code in {"DEADLINE_EXCEEDED", "CANCELLED", "UNAVAILABLE"}:
+            try:
+                platform.motion.stop("导航目标未收到应答", generation=generation)
+            except MotionError as stop_error:
+                if stop_error.code != MotionErrorCode.STALE_GENERATION:
+                    LOGGER.exception("结束未应答目标的运动代次失败：%s", requested_id)
+            finally:
+                platform.geometry.cancel_unacknowledged_goal(requested_id)
         if error.code == "FAILED_PRECONDITION":
             raise GatewayError(error.message, error_code="not_localized", http_status=409) from error
         raise

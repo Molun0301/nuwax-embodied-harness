@@ -41,6 +41,7 @@ class LowLevelController:
         self.low_cmd = None
         self.low_state = None
         self.cmd_thread = None
+        self.cmd_publisher = self.state_subscriber = None
         self.crc = CRC()
         self.default_kp = DEFAULT_KP
         self.default_kd = DEFAULT_KD
@@ -123,14 +124,16 @@ class LowLevelController:
     def stop(self):
         """停止控制循环。"""
 
+        if self.cmd_thread is not None:
+            self.cmd_thread.Wait()
+            self.cmd_thread = None
         self.is_running = False
-        if self.cmd_thread:
-            self.cmd_thread.Stop()
         logger.debug("低级别控制循环已停止")
 
     def stop_motion(self):
         """清零低层命令并停止发布循环。"""
 
+        self.stop()
         if self.low_cmd is not None:
             for index in range(20):
                 self.low_cmd.motor_cmd[index].q = 0
@@ -139,14 +142,24 @@ class LowLevelController:
                 self.low_cmd.motor_cmd[index].kd = 0
                 self.low_cmd.motor_cmd[index].tau = 0
             if self.is_initialized:
-                self._control_loop()
+                return self._control_loop()
+
+    def close(self):
+        """停止发布后释放低层通信句柄。"""
         self.stop()
+        if self.state_subscriber is not None:
+            self.state_subscriber.Close()
+            self.state_subscriber = None
+        if self.cmd_publisher is not None:
+            self.cmd_publisher.Close()
+            self.cmd_publisher = None
+        self.is_initialized = False
 
     def _control_loop(self):
         """控制循环。"""
 
         self.low_cmd.crc = self.crc.Crc(self.low_cmd)
-        self.cmd_publisher.Write(self.low_cmd)
+        return self.cmd_publisher.Write(self.low_cmd)
 
     def set_joint_position(self, joint_name: str, position: float, kp: float = None, kd: float = None) -> bool:
         """设置单关节位置。"""

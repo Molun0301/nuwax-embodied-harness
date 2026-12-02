@@ -82,11 +82,12 @@ message ReleaseRequest {
 // 急停：立即零速，作废当前租约，代次加一。任何时候都接受，不需要租约或代次。
 message StopRequest {
   string reason = 1;   // 记日志用
+  optional uint64 generation = 2; // 只结束指定代次，省略时执行急停
 }
 
-// 机体动作：收到即作废当前租约、发零速、代次加一（之前的命令及其执行者全部失效），然后执行动作。
-// 不需要租约或代次；网关调用前先取消当前运动任务。
+// 当前代次的机体动作作废原租约、归零，再执行动作。
 message SportRequest {
+  uint64 generation = 1;
   oneof command {
     SportActionCommand action = 10;   // 站立、坐下、打招呼等
     BodyPoseCommand body_pose = 11;   // 机身姿态

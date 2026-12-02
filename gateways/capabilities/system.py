@@ -1,6 +1,5 @@
 """系统与任务能力。"""
 from dataclasses import asdict
-import asyncio
 
 from core import components
 from core.capability import Capability
@@ -44,8 +43,8 @@ def task_status(platform, args):
     return asdict(status)
 
 
-def wait_task(platform, args):
-    return asyncio.run(platform.agent_tools.wait_task_async(args["task_id"], args.get("timeout_sec", 30)))
+async def wait_task(platform, args):
+    return await platform.agent_tools.wait_task_async(args["task_id"], args["timeout_sec"])
 
 
 def cancel_task(platform, args):

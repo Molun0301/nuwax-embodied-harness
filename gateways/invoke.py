@@ -1,7 +1,10 @@
 """MCP、HTTP 与控制台共用的唯一调用分发。"""
+import asyncio
 from dataclasses import asdict, replace
+from inspect import iscoroutinefunction
 from typing import Any, Mapping
 
+from anyio import CapacityLimiter, to_thread
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import ValidationError
 
@@ -16,7 +19,10 @@ def motion_error(error: MotionError) -> GatewayError:
                         http_status=503 if error.code.value in {"unavailable", "not_ready"} else 409)
 
 
-def invoke(platform, name: str, args: Mapping[str, Any], caller: str) -> dict:
+_STOP_LIMITER = CapacityLimiter(1)
+
+
+def _prepare(platform, name: str, args: Mapping[str, Any]):
     cap = platform.capabilities.get(name)
     if cap is None:
         raise GatewayError(f"未知能力：{name}", error_code="unknown_capability", http_status=404)
@@ -37,16 +43,39 @@ def invoke(platform, name: str, args: Mapping[str, Any], caller: str) -> dict:
         options = cap.before_submit(platform, arguments)
         if options is not None:
             cap = replace(cap, **options)
+    return cap, arguments
+
+
+async def invoke_async(platform, name: str, args: Mapping[str, Any], caller: str) -> dict:
+    cap = platform.capabilities.get(name)
+    if cap is not None and iscoroutinefunction(cap.handler):
+        cap, arguments = _prepare(platform, name, args)
+        return await cap.handler(platform, arguments)
+    limiter = _STOP_LIMITER if name == "stop_all_motion" else None
+    return await to_thread.run_sync(invoke, platform, name, args, caller, limiter=limiter)
+
+
+def invoke(platform, name: str, args: Mapping[str, Any], caller: str) -> dict:
+    cap, arguments = _prepare(platform, name, args)
     if cap.kind == "task":
         return {"task": asdict(platform.tasks.submit(cap, arguments, caller))}
-    if cap.motion:
-        platform.tasks.take_over_motion()
+    action = platform.tasks.admit_motion_action() if cap.motion else None
     platform.ensure(cap.needs, arguments.get("timeout_sec", cap.timeout_sec))
+    if action is not None:
+        arguments["motion_generation"] = platform.tasks.begin_motion_action(action)
+    if iscoroutinefunction(cap.handler):
+        return asyncio.run(cap.handler(platform, arguments))
     return cap.handler(platform, arguments)
 
 
 def stop_all_motion(platform, reason: str) -> dict:
     result = {}
+    publish_cancel = None
+    try:
+        publish_cancel = platform.tasks.prepare_motion_stop(reason)
+        result["task"] = "ok"
+    except Exception as error:
+        result["task"] = str(error)
     try:
         platform.motion.stop(reason)
         result["guard"] = "ok"
@@ -54,11 +83,11 @@ def stop_all_motion(platform, reason: str) -> dict:
         result["guard"] = "守卫未运行" if error.code.value == "unavailable" else error.message
     except Exception as error:
         result["guard"] = str(error)
-    try:
-        platform.tasks.take_over_motion(reason)
-        result["task"] = "ok"
-    except Exception as error:
-        result["task"] = str(error)
+    if publish_cancel is not None:
+        try:
+            publish_cancel()
+        except Exception as error:
+            result["task"] = str(error)
     failures = []
     try:
         if components.status().get("geometry", {}).get("state") == "running":

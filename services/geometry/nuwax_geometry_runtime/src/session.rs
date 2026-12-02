@@ -512,7 +512,7 @@ impl Session {
                     Some(Command::Save(request, reply)) => { let result = self.save(request).await; self.publish(); let _ = reply.send(result); },
                     Some(Command::Load(request, reply)) => { let result = self.load(request).await; self.publish(); let _ = reply.send(result.map(|_| self.snapshot())); },
                     Some(Command::Relocalize(request, reply)) => { let result = self.relocalize(request).await; self.publish(); let _ = reply.send(result); },
-                    Some(Command::Goal(request, reply)) => { let result = self.goal(request).await; self.publish(); let _ = reply.send(result); },
+                    Some(Command::Goal(request, reply)) => self.queued_goal(request, reply).await,
                     Some(Command::Cancel(request, reply)) => { let result = self.cancel(&request.goal_id, GoalStatus::Cancelled).await; self.publish(); let _ = reply.send(result); },
                     Some(Command::Explore(request, reply)) => { let result = self.explore(request).await; self.publish(); let _ = reply.send(result); },
                     Some(Command::StopExplore(request, reply)) => {
@@ -877,20 +877,26 @@ impl Session {
             }
         }
         let store = self.store.clone();
-        let source = self.save_sources.contains(&name).then(|| name.clone());
+        let source = if self.save_sources.contains(&name) {
+            Some(name.clone())
+        } else if name != self.state.map_name {
+            Some(self.state.map_name.clone())
+        } else {
+            None
+        };
         let saved_name = name.clone();
         let replaced = tokio::task::spawn_blocking(move || {
             store.save(&saved_name, source.as_deref(), snapshot)
         })
         .await
         .map_err(|e| Status::internal(e.to_string()))??;
-        mapper.set_map_name(name.clone());
         if let Err(reason) = mapper
             .set_forbidden_zones(self.store.root().join(&name).join("forbidden_zones.json"))
             .await
         {
             self.navigation_input_error(reason);
         }
+        mapper.set_map_name(name.clone());
         if let Some(explorer) = &mut self.explorer {
             explorer.set_map_name(name.clone());
         }
@@ -979,6 +985,35 @@ impl Session {
         }
         Ok(result)
     }
+    async fn queued_goal(&mut self, goal: NavigationGoal, reply: Reply<SetGoalResponse>) {
+        if reply.is_closed() {
+            return;
+        }
+        let previous = self.state.navigation.as_ref()
+            .filter(|current| !current.exploration_child && !terminal(current.status))
+            .map(|current| current.goal_id.clone());
+        let result = self.goal(goal).await;
+        let accepted = result.is_ok();
+        let stop_previous = match reply.send(result) {
+            Ok(()) if accepted => !self.refresh_navigation_input(),
+            Err(Ok(accepted)) => {
+                if let Err(error) = self.cancel(&accepted.goal_id, GoalStatus::Cancelled).await {
+                    tracing::warn!(%error, "取消未应答的导航目标失败");
+                }
+                true
+            }
+            _ => false,
+        };
+        // 新目标仍由导航桥等待输入，按旧目标号结束尚可能在执行的路线。
+        if stop_previous {
+            if let Some(previous) = previous {
+                if let Err(error) = self.nav.cancel(&previous).await {
+                    tracing::warn!(%error, "取消等待接管的旧导航目标失败");
+                }
+            }
+        }
+        self.publish();
+    }
     async fn goal(&mut self, goal: NavigationGoal) -> Result<SetGoalResponse, Status> {
         if !matches!(
             self.phase(),
@@ -990,7 +1025,11 @@ impl Session {
         self.replace_navigation();
         let mapper = self.mapper()?;
         self.nav.set_input_ready(Err("当前导航输入尚未就绪，来源年龄未知".into()));
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = if goal.goal_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            goal.goal_id.clone()
+        };
         self.state.navigation = Some(NavigationStatus {
             goal_id: id.clone(),
             status: GoalStatus::WaitingInput as i32,
@@ -1013,7 +1052,6 @@ impl Session {
         if let Err(error) = self.nav.submit(id.clone(), goal, false).await {
             self.navigation_failed(error.message().into());
         }
-        self.nav.set_input_ready(self.navigation_input_status(&mapper, true, refreshed));
         Ok(SetGoalResponse { goal_id: id })
     }
     async fn apply_correction(&mut self, event: crate::mapper::CorrectionEvent) {
@@ -1165,18 +1203,21 @@ impl Session {
             goal.message = reason;
         }
     }
-    fn refresh_navigation_input(&mut self) {
+    fn refresh_navigation_input(&mut self) -> bool {
         if self.phase() == SessionPhase::Fault {
-            return;
+            return false;
         }
         let Some(route) = self.route.borrow().clone() else {
-            return;
+            return false;
         };
         let refreshed = route.mapper.forbidden_status();
-        self.nav.set_input_ready(self.navigation_input_status(&route.mapper, route.accept_frames, refreshed.clone()));
+        let readiness = self.navigation_input_status(&route.mapper, route.accept_frames, refreshed.clone());
+        let ready = readiness.is_ok();
+        self.nav.set_input_ready(readiness);
         if let Err(reason) = refreshed {
             self.navigation_input_error(reason);
         }
+        ready
     }
     fn navigation_input_status(&self, mapper: &Mapper, accept_frames: bool, forbidden: Result<(), String>) -> Result<(), String> {
         let mut missing = Vec::new();

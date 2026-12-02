@@ -324,6 +324,9 @@ class Go2Actuator:
             return self._motion_feedback
 
     def close(self) -> None:
+        if self._low_level_controller is not None:
+            self._low_level_controller.close()
+            self._low_level_controller = None
         # 守卫拥有方完成停车和退出后才关闭订阅；失败时保留句柄供再次回收。
         with self._feedback_lock:
             self._feedback_closed = True
@@ -569,13 +572,8 @@ class Go2Actuator:
             return target
         if target == pb.CONTROL_MODE_HIGH_LEVEL:
             if self._low_level_controller is not None:
-                try:
-                    _require_success(
-                        self._low_level_controller.stop(),
-                        "LowLevelController.stop",
-                    )
-                finally:
-                    self._low_level_controller = None
+                self._low_level_controller.close()
+                self._low_level_controller = None
             self._active_mode = target
             return target
         raise ActuatorError("INVALID_ARGUMENT", "control mode is unspecified")

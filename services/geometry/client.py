@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import logging
 import threading
 from typing import Any, Iterator, Optional, Tuple
 
@@ -19,6 +20,9 @@ from services.geometry.state import (
 )
 
 
+LOGGER = logging.getLogger(__name__)
+
+
 class GeometryError(RuntimeError):
     def __init__(self, code: str, message: str = "") -> None:
         super().__init__(message)
@@ -33,6 +37,7 @@ class NavigationGoal:
     allow_reverse: Optional[bool] = None
     position_tolerance_m: Optional[float] = None
     yaw_tolerance_rad: Optional[float] = None
+    goal_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -265,7 +270,8 @@ class GeometryClient:
                            for route in reply.routes]}
 
     def set_goal(self, goal: NavigationGoal, *, timeout_sec: Optional[float] = None) -> str:
-        request = pb.NavigationGoal(pose=_pose_message(goal.pose), motion_generation=goal.motion_generation)
+        request = pb.NavigationGoal(pose=_pose_message(goal.pose), motion_generation=goal.motion_generation,
+                                    goal_id=goal.goal_id)
         for field in ("allow_reverse", "position_tolerance_m", "yaw_tolerance_rad"):
             value = getattr(goal, field)
             if value is not None:
@@ -274,6 +280,17 @@ class GeometryClient:
 
     def cancel_goal(self, goal_id: str = "", *, timeout_sec: Optional[float] = None) -> None:
         self._call("CancelGoal", pb.CancelGoalRequest(goal_id=goal_id), timeout_sec)
+
+    def cancel_unacknowledged_goal(self, goal_id: str) -> None:
+        pending = self._stub.CancelGoal.future(pb.CancelGoalRequest(goal_id=goal_id))
+
+        def report(result):
+            try:
+                result.result()
+            except (grpc.RpcError, grpc.FutureCancelledError) as error:
+                LOGGER.warning("取消未应答的导航目标失败：%s：%s", goal_id, error)
+
+        pending.add_done_callback(report)
 
     def start_exploration(self, request: ExplorationRequest, *,
                           timeout_sec: Optional[float] = None) -> str:

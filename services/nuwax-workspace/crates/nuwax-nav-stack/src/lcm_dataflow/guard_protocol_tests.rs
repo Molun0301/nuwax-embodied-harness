@@ -304,6 +304,28 @@ mod guard_protocol {
         h.shutdown().await;
     }
     #[tokio::test]
+    async fn older_schedule_keeps_writing_while_new_generation_waits_outside_stack() {
+        let (guard, h) = harness(17).await;
+        execute(&h, &goal("已有目标", 17)).await;
+        guard.moving().await;
+        let (offset, old_lease) = {
+            let mut state = guard.state.lock().unwrap();
+            state.generation += 1;
+            (state.events.len(), state.lease)
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if guard.state.lock().unwrap().events[offset..].iter().any(|event|
+                    matches!(event, Event::Velocity(lease, value) if *lease == old_lease && *value != 0.)) {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        }).await.expect("新目标在导航栈之外等输入时，未观察到旧目标续租");
+        h.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn b3_stop_revokes_running_lease_and_reports_stopped() {
         let (guard, mut h) = harness(17).await;
         execute(&h, &goal("执行中目标", 17)).await;

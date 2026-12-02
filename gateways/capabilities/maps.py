@@ -2,7 +2,7 @@
 from dataclasses import asdict
 from datetime import datetime, timezone
 import math
-from contracts.forbidden_zones import ForbiddenZone
+from contracts.forbidden_zones import ForbiddenZone, ForbiddenZoneMode
 from contracts.map_workspace import (
     MAP_GEOREFERENCE_SCHEMA_VERSION, MAP_GEOREFERENCE_SOURCE_CRS, MAP_GEOREFERENCE_PROJECTED_CRS,
     MAP_GEOREFERENCE_AXIS_CONVENTION, MAP_GEOREFERENCE_MAX_LATITUDE_DEG, MAP_GEOREFERENCE_MAX_COORDINATE_M,
@@ -125,8 +125,9 @@ def delete_map(platform, args):
 
 
 def replace_forbidden_zones(platform, args):
-    platform.maps.write_forbidden_zones(args["map_name"], args["zones"])
-    return {"map_name": args["map_name"], "zones": args["zones"]}
+    zones = [{"mode": ForbiddenZoneMode.INSIDE.value, **zone} for zone in args["zones"]]
+    platform.maps.write_forbidden_zones(args["map_name"], zones)
+    return {"map_name": args["map_name"], "zones": zones}
 
 
 def list_forbidden_zones(platform, args):

@@ -60,8 +60,9 @@ pub(crate) fn plan_routes(
                 ([v.x, v.y, v.z], [q.x, q.y, q.z, q.w])
             };
             let target = body(goal);
-            let route = config.planner.route_progressive(&map, body(start), target, options, &[],
-                config.follower.body_to_support_z_m, None).map(|route| {
+            let movement = config.follower.planned_translation(&map, options);
+            let route = config.planner.route_progressive_avoiding(&map, body(start), target, options, &[],
+                config.follower.body_to_support_z_m, None, None, movement).map(|route| {
                     let end = route.poses.last().expect("原生路线含末端").0;
                     let reached = position_within_tolerance(end, target.0, options.position_tolerance_m, &map);
                     let reason = if reached { "" } else if route.kind == RouteKind::Approach {

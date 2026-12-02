@@ -19,6 +19,10 @@ const UNUSED_SPEED_WEIGHT_M: f64 = 0.02;
 pub(crate) struct Route {
     points: Vec<[f64; 3]>,
     arc: Vec<f64>,
+    pub(crate) headings: Vec<f64>,
+    turns: Vec<f64>,
+    /// 同一条有向参考上，实际机身已经走到的最早可匹配段。
+    pub(super) first_segment: usize,
 }
 
 impl Route {
@@ -27,7 +31,84 @@ impl Route {
         for (index, pair) in points.windows(2).enumerate() {
             arc[index + 1] = arc[index] + (pair[1][0] - pair[0][0]).hypot(pair[1][1] - pair[0][1]);
         }
-        Self { points, arc }
+        Self { points, arc, ..Self::default() }
+    }
+
+    /// 切线路线沿原前视方向跟踪。侧移、倒退和原地旋转携带独立的机身朝向。
+    pub(crate) fn with_headings(points: Vec<[f64; 3]>, headings: Vec<f64>) -> Self {
+        let mut route = Self::new(points);
+        let guided = route.points.windows(2).zip(headings.windows(2)).enumerate().any(|(index, (pair, angles))| {
+            let dx = pair[1][0] - pair[0][0];
+            let dy = pair[1][1] - pair[0][1];
+            let rotation = angle_delta(angles[1], angles[0]).abs();
+            if dx == 0. && dy == 0. {
+                // 仅最后一个原地转向由原目标末端控制处理。
+                index + 2 < headings.len() && rotation > 1e-6
+            } else {
+                rotation < 1e-6 && angle_delta(angles[1], dy.atan2(dx)).abs() > 1e-6
+            }
+        });
+        if guided {
+            route.turns.push(0.);
+            let mut total = 0.;
+            for angles in headings.windows(2) {
+                total += angle_delta(angles[1], angles[0]).abs();
+                route.turns.push(total);
+            }
+            route.headings = headings;
+        }
+        route
+    }
+
+    /// 位姿投影保留原地旋转的进度；偏航误差用机身最远点的弧长衡量。
+    fn pose_projection(&self, position: [f64; 3], yaw: f64, radius: f64) -> (usize, f64) {
+        let mut minimum = f64::INFINITY;
+        let mut closest = (self.first_segment, 0.);
+        for (i, pair) in self.points.windows(2).enumerate().skip(self.first_segment) {
+            let from = pair[0];
+            let delta = [0, 1, 2].map(|axis| pair[1][axis] - from[axis]);
+            let turn = angle_delta(self.headings[i + 1], self.headings[i]);
+            let norm = squared_distance(pair[0], pair[1]) + (radius * turn).powi(2);
+            if norm == 0. { continue; }
+            let offset_yaw = turn * 0.5 + angle_delta(yaw, self.headings[i] + turn * 0.5);
+            let dot = (0..3).map(|k| (position[k] - from[k]) * delta[k]).sum::<f64>()
+                + radius * radius * offset_yaw * turn;
+            let fraction = (dot / norm).clamp(0., 1.);
+            let projected = [0, 1, 2].map(|k| from[k] + fraction * delta[k]);
+            let error = squared_distance(position, projected) + (radius * (offset_yaw - fraction * turn)).powi(2);
+            if error < minimum {
+                minimum = error;
+                closest = (i, fraction);
+            }
+        }
+        closest
+    }
+
+    /// 平移和旋转共用连续的前视时间；折线中换格、斜向接正向时不会生成额外停车点。
+    fn pose_target(&self, position: [f64; 3], yaw: f64, config: &Config, speed: f64) -> Option<([f64; 3], f64)> {
+        if self.headings.is_empty() { return None; }
+        let (i, fraction) = self.pose_projection(position, yaw, body_radius(config));
+        let turn_scale = speed / config.max_yaw_rate;
+        let distance = |n: usize| self.arc[n] + turn_scale * self.turns[n];
+        let target = distance(i) + fraction * (distance(i + 1) - distance(i)) + speed * PREDICTION_SECONDS;
+        for j in i..self.points.len()-1 {
+            let next = distance(j + 1);
+            if target >= next { continue; }
+            let t = (target - distance(j)) / (next - distance(j));
+            let p = [0, 1, 2].map(|k| self.points[j][k] + t * (self.points[j+1][k] - self.points[j][k]));
+            return Some((p, self.headings[j] + t * angle_delta(self.headings[j+1], self.headings[j])));
+        }
+        Some((*self.points.last().unwrap(), *self.headings.last().unwrap()))
+    }
+
+    pub(crate) fn remaining_motion(&mut self, position: [f64; 3], yaw: f64, config: &Config) -> f64 {
+        if self.headings.is_empty() { return self.length() - self.nearest(position).0; }
+        let radius = body_radius(config);
+        let (i, fraction) = self.pose_projection(position, yaw, radius);
+        // 前视目标和预测候选只读这项进度；只有新实测位姿能推进它。
+        self.first_segment = i;
+        let distance = |n: usize| self.arc[n] + radius * self.turns[n];
+        distance(self.points.len()-1) - distance(i) - fraction * (distance(i+1)-distance(i))
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -39,9 +120,9 @@ impl Route {
     }
 
     pub(crate) fn nearest(&self, position: [f64; 3]) -> (f64, [f64; 3]) {
-        let mut best = (0., self.points[0]);
+        let mut best = (self.arc[self.first_segment], self.points[self.first_segment]);
         let mut distance = squared_distance(best.1, position);
-        for (index, pair) in self.points.windows(2).enumerate() {
+        for (index, pair) in self.points.windows(2).enumerate().skip(self.first_segment) {
             let delta = std::array::from_fn::<_, 3, _>(|i| pair[1][i] - pair[0][i]);
             let norm = delta.iter().map(|v| v * v).sum::<f64>();
             if norm == 0. {
@@ -74,9 +155,12 @@ impl Route {
         }
         let (arc, _) = self.nearest(position);
         let end = arc + LOOKAHEAD_MIN_M.max(PREDICTION_SECONDS * config.max_velocity);
-        let radius = (config.body_length / 2. + config.body_center_x.abs())
-            .hypot(config.body_width / 2. + config.body_center_y.abs());
-        let point_index = self.arc.partition_point(|&value| value <= arc).saturating_sub(1);
+        let radius = body_radius(config);
+        let point_index = if self.headings.is_empty() {
+            self.arc.partition_point(|&value| value <= arc).saturating_sub(1)
+        } else {
+            self.pose_projection(position, yaw, radius).0
+        };
         let mut from = position;
         let mut heading = yaw;
         for (index, edge) in self.points.windows(2).enumerate().skip(point_index) {
@@ -84,7 +168,8 @@ impl Route {
                 break;
             }
             let to = edge[1];
-            let target_yaw = (to[1] - from[1]).atan2(to[0] - from[0]);
+            let target_yaw = self.headings.get(index + 1).copied()
+                .unwrap_or_else(|| (to[1] - from[1]).atan2(to[0] - from[0]));
             let rotation = angle_delta(target_yaw, heading);
             let distance = squared_distance(from, to).sqrt() + radius * rotation.abs();
             let count = (2. * distance / config.resolution).ceil().max(1.) as usize;
@@ -115,6 +200,11 @@ impl Route {
             self.points[before][i] + fraction * (self.points[index][i] - self.points[before][i])
         })
     }
+}
+
+fn body_radius(config: &Config) -> f64 {
+    (config.body_length * 0.5 + config.body_center_x.abs())
+        .hypot(config.body_width * 0.5 + config.body_center_y.abs())
 }
 
 fn squared_distance(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -290,9 +380,14 @@ impl Sampler {
         } else {
             arc + lookahead * speed_cap / config.max_velocity
         };
-        let target = reference.point_at(target_arc);
+        let guide = if !self.terminal && matches!(mode, SelectionMode::Follow | SelectionMode::Departure) {
+            reference.pose_target(position, yaw, config, speed_cap)
+        } else {
+            None
+        };
+        let target = guide.map_or_else(|| reference.point_at(target_arc), |(point, _)| point);
         let delta = [target[0] - position[0], target[1] - position[1]];
-        let heading = turn_to.unwrap_or_else(|| delta[1].atan2(delta[0]));
+        let heading = turn_to.or(guide.map(|(_, yaw)| yaw)).unwrap_or_else(|| delta[1].atan2(delta[0]));
         self.yaw_error = Some(angle_delta(heading, yaw));
         let linear_step = config.max_acceleration * config.sample_dt;
         let angular_step = config.max_yaw_acceleration * config.sample_dt;
@@ -304,10 +399,14 @@ impl Sampler {
         let min_yaw = (previous.angular_z - angular_step).max(-config.max_yaw_rate);
         let max_yaw = (previous.angular_z + angular_step).min(config.max_yaw_rate);
         // 朝向修正也保留可达的平移动作，碰撞扫掠决定是否能边退边转。
-        let forward = samples(min_linear, max_linear, previous.linear.x, LINEAR_INTERVALS);
+        let mut forward = samples(min_linear, max_linear, previous.linear.x, LINEAR_INTERVALS);
         let (sin, cos) = yaw.sin_cos();
+        if guide.is_some() {
+            let vx = (delta[0] * cos + delta[1] * sin) / PREDICTION_SECONDS;
+            forward.push(vx.clamp(min_linear, max_linear));
+        }
         let desired_lateral = (-delta[0] * sin + delta[1] * cos) / PREDICTION_SECONDS;
-        let lateral_velocity = if self.terminal || here.clearance < config.obstacle_clearance_m {
+        let lateral_velocity = if guide.is_some() || self.terminal || here.clearance < config.obstacle_clearance_m {
             config.max_lateral_velocity
         } else {
             0.
@@ -336,7 +435,10 @@ impl Sampler {
                 }
             }
         }
-        let angular = samples(min_yaw, max_yaw, previous.angular_z, ANGULAR_INTERVALS);
+        let mut angular = samples(min_yaw, max_yaw, previous.angular_z, ANGULAR_INTERVALS);
+        if guide.is_some() {
+            angular.push((angle_delta(heading, yaw) / PREDICTION_SECONDS).clamp(min_yaw, max_yaw));
+        }
         // 重规划后的出发候选必须沿路线产生可分辨的平移。
         let distance_to_route = |point: [f64; 3], projection: [f64; 3]| {
             (point[0] - projection[0]).hypot(point[1] - projection[1])
@@ -452,8 +554,7 @@ impl Sampler {
         });
         self.refined_poses.clear();
         self.refined_samples.clear();
-        let radius = (config.body_length / 2. + config.body_center_x.abs())
-            .hypot(config.body_width / 2. + config.body_center_y.abs());
+        let radius = body_radius(config);
         let mut stop = None;
         for Candidate { index, linear, w, .. } in ranked {
             let coarse = &self.poses[index * PREDICTION_STEPS..(index + 1) * PREDICTION_STEPS];
@@ -593,6 +694,69 @@ mod tests {
         let ground = (-20..20).flat_map(|x| (-20..20).map(move |y|
             [(f64::from(x) + 0.5) * 0.05, (f64::from(y) + 0.5) * 0.05, 0.])).collect::<Vec<_>>();
         crate::local_workers::observed_ground_test_source(&ground, &[])
+    }
+
+    #[test]
+    fn returning_past_the_ingress_keeps_following_the_outgoing_leg() {
+        let (config, _) = fixture(&[]);
+        let height = START[2];
+        let pivot = [0.40, 0., height];
+        let back = std::f64::consts::PI;
+        let mut route = Route::with_headings(
+            vec![[0., 0., height], pivot, pivot, [0., 0., height], [-0.5, 0., height]],
+            vec![0., 0., back, back, back],
+        );
+        route.remaining_motion(pivot, 0., &config);
+        route.remaining_motion(pivot, back, &config);
+        route.remaining_motion([0.15, 0., height], back, &config);
+        // 走回同一位置时实际机身受扰偏转，不能重新认作驶入目标。
+        let at_ingress = [0.01, 0., height];
+        let yaw = 1.45;
+        let remaining = route.remaining_motion(at_ingress, yaw, &config);
+        let (target, heading) = route.pose_target(at_ingress, yaw, &config, 0.2).unwrap();
+        assert!(remaining < 0.55);
+        assert!(target[0] < 0.);
+        assert!((heading.abs() - back).abs() < 1e-8);
+    }
+
+    #[test]
+    fn follows_a_sideways_staircase_without_stopping_at_each_grid_corner() {
+        let (mut config, snapshot) = fixture(&[]);
+        config.max_velocity = 0.3;
+        config.max_lateral_velocity = 0.3;
+        config.max_yaw_rate = 0.3;
+        config.max_acceleration = 0.5;
+        let mut points = vec![START];
+        for i in 1..=36 {
+            points.push([0.05 * f64::from(i / 2), 0.05 * f64::from(i), START[2]]);
+        }
+        let route = Route::with_headings(points.clone(), vec![0.; points.len()]);
+        let mut sampler = Sampler::default();
+        let mut applied = Twist2::ZERO;
+        let mut position = START;
+        let mut yaw = 0.;
+        for _ in 0..60 {
+            let next = sampler.select(&snapshot,&config,&route,position,yaw,applied,None).unwrap().command;
+            let pose = arc_pose(position, yaw,
+                Point2::new((applied.linear.x+next.linear.x)/2.,(applied.linear.y+next.linear.y)/2.),
+                (applied.angular_z+next.angular_z)/2.,config.sample_dt);
+            position = [pose[0],pose[1],pose[2]];
+            yaw = pose[3];
+            applied = next;
+        }
+        assert!(position[1] > 0.55, "三秒应连续穿过相邻细格：{position:?}");
+        assert!(yaw.abs() < 0.1, "保留侧移姿态：{yaw}");
+    }
+
+    #[test]
+    fn measured_turn_advances_the_pose_route_while_the_center_is_stationary() {
+        let (config, _) = fixture(&[]);
+        let yaw = std::f64::consts::FRAC_PI_2;
+        let mut route = Route::with_headings(vec![START, START, [0.,1.,START[2]]], vec![0.,yaw,yaw]);
+        let before = route.remaining_motion(START, 0., &config);
+        let turned = route.remaining_motion(START, yaw, &config);
+        assert!((before - turned - body_radius(&config) * yaw).abs() < 1e-8);
+        assert!((turned - 1.).abs()<1e-8);
     }
 
     #[test]

@@ -69,18 +69,18 @@ impl PctPlanner {
     pub fn route(&self, map: &SurfaceSnapshot, start: BodyPose, goal: BodyPose,
         options: GoalOptions, boundary: &[[f64; 2]], offset: f64,
         cancelled: Option<&AtomicBool>) -> Result<Vec<BodyPose>, String> {
-        self.route_inner(map,start,goal,options,boundary,offset,cancelled,false,None).map(|route|route.poses)
+        self.route_inner(map,start,goal,options,boundary,offset,cancelled,false,None,None).map(|route|route.poses)
     }
     pub fn route_progressive(&self, map: &SurfaceSnapshot, start: BodyPose, goal: BodyPose,
         options: GoalOptions, boundary: &[[f64; 2]], offset: f64,
         cancelled: Option<&AtomicBool>) -> Result<SurfaceRoute, String> {
-        self.route_progressive_avoiding(map,start,goal,options,boundary,offset,cancelled,None)
+        self.route_progressive_avoiding(map,start,goal,options,boundary,offset,cancelled,None,None)
     }
     /// 导航执行反馈为本次搜索提供一个有向转接约束。
     pub fn route_progressive_avoiding(&self, map: &SurfaceSnapshot, start: BodyPose, goal: BodyPose,
         options: GoalOptions, boundary: &[[f64; 2]], offset: f64,
-        cancelled: Option<&AtomicBool>, rejected: Option<&[[f64; 3]; 2]>) -> Result<SurfaceRoute, String> {
-        self.route_inner(map, start, goal, options, boundary, offset, cancelled, true, rejected)
+        cancelled: Option<&AtomicBool>, rejected: Option<&[[f64; 3]; 2]>, movement: Option<[bool; 2]>) -> Result<SurfaceRoute, String> {
+        self.route_inner(map, start, goal, options, boundary, offset, cancelled, true, rejected, movement)
     }
 
     fn route_inner(
@@ -94,6 +94,7 @@ impl PctPlanner {
         cancelled: Option<&AtomicBool>,
         progressive: bool,
         rejected: Option<&[[f64; 3]; 2]>,
+        movement: Option<[bool; 2]>,
     ) -> Result<SurfaceRoute, String> {
         let terrain_source = self.terrain_source;
         let mut cache = self.cached.lock().map_err(|error| error.to_string())?;
@@ -135,10 +136,21 @@ impl PctPlanner {
             start
         };
         let needs_support = progressive && needs_start_support(map, start.0, offset);
+        let can_connect = |anchor| supports_start_connection(map, start.0, start_pose.yaw, anchor, offset);
         let route = if progressive {
-            cached
-                .planner()
-                .plan_progressive_avoiding(planned_start, goal, cancelled, rejected)
+            let [x,y,z,w] = goal.1;
+            let goal_yaw = nuwax_nav_types_messages::Quaternion { x,y,z,w }.yaw();
+            let constraints = nuwax_nav_pct_native::RouteConstraints {
+                rejected, accept_start: needs_support.then_some(&can_connect),
+                motion: movement.map(|[lateral, reverse]| nuwax_nav_pct_native::PoseSearch {
+                    start_yaw: start_pose.yaw,
+                    goal_yaw: if options.requires_orientation() { goal_yaw } else { f64::NAN },
+                    position_tolerance: options.position_tolerance_m,
+                    yaw_tolerance: options.yaw_tolerance_rad,
+                    lateral, reverse,
+                }),
+            };
+            cached.planner().plan_progressive_constrained(planned_start, goal, cancelled, constraints)
                 .map_err(|error| if needs_support && !error.contains("取消") { UNOBSERVED_EXIT.into() } else { error })?
         } else {
             match cancelled {
@@ -153,7 +165,7 @@ impl PctPlanner {
             "PCT原生全局搜索完成"
         );
         let mut path = route.path;
-        if route.kind == RouteKind::Complete {
+        if route.headings.is_none() && route.kind == RouteKind::Complete {
             if let Some(last) = path.last_mut() {
                 *last = goal_bound_endpoint(*last, goal.0, resolution);
             }
@@ -162,8 +174,10 @@ impl PctPlanner {
             .iter()
             .enumerate()
             .map(|(index, &point)| {
-                let next = path.get(index + 1).copied().unwrap_or(point);
-                let yaw = (next[1] - point[1]).atan2(next[0] - point[0]);
+                let yaw = route.headings.as_ref().map_or_else(|| {
+                    let next = path.get(index + 1).copied().unwrap_or(point);
+                    (next[1] - point[1]).atan2(next[0] - point[0])
+                }, |headings| headings[index]);
                 (point, [0.0, 0.0, (yaw * 0.5).sin(), (yaw * 0.5).cos()])
             })
             .collect();
@@ -176,7 +190,7 @@ impl PctPlanner {
         } else {
             poses[0] = start;
         }
-        if route.kind == RouteKind::Complete && options.requires_orientation() {
+        if route.headings.is_none() && route.kind == RouteKind::Complete && options.requires_orientation() {
             if let Some(last) = poses.last_mut() {
                 last.1 = goal.1;
             }

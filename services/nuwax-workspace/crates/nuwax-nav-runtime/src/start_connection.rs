@@ -62,9 +62,15 @@ pub fn supports_start_connection(
     anchor: [f64; 3],
     offset: f64,
 ) -> bool {
-    has_route_support(surface, anchor, offset)
+    let body = surface.body_envelope().unwrap();
+    let rise = anchor[2] - start[2];
+    let step = if rise >= 0. { body.max_step_up_m } else { body.max_step_down_m };
+    let travel = (anchor[0] - start[0]).hypot(anchor[1] - start[1]);
+    let slope_rise = travel * body.max_cross_slope_deg.to_radians().tan();
+    in_initial_footprint(surface, start, yaw, anchor)
+        && rise.abs() <= step.max(slope_rise) + 1e-8
+        && has_route_support(surface, anchor, offset)
         && support_in_stance(surface, start, yaw, offset)
-        && in_initial_footprint(surface, start, yaw, anchor)
 }
 
 pub(crate) fn departure_command(

@@ -19,7 +19,8 @@ pub fn position_within_tolerance(position: [f64; 3], goal: [f64; 3], tolerance: 
     }
 }
 
-pub(super) fn orientation_within_tolerance(pose: &PoseStamped, goal: &PoseStamped, options: GoalOptions) -> bool {
+/// 按原目标的朝向要求核对实际或已规划的机身方向。
+pub fn orientation_within_tolerance(pose: &PoseStamped, goal: &PoseStamped, options: GoalOptions) -> bool {
     if !options.requires_orientation() {
         true
     } else if options.yaw_tolerance_rad == 0. {
@@ -123,6 +124,17 @@ impl SurfaceFollowerConfig {
             .map(MotionLimits::kinematics)
             .or(self.basic_kinematics)
     }
+    /// 能跟踪独立机身朝向的执行配置，以及该目标允许的横移和倒退通道。
+    pub fn planned_translation(&self, map: &SurfaceSnapshot, options: GoalOptions) -> Option<[bool; 2]> {
+        let motion = self.kinematics()?;
+        if self.local_planner != nuwax_config::sections::SurfaceLocalPlanner::Sampling || !motion.can_rotate_in_place {
+            return None;
+        }
+        let lateral = motion.model == nuwax_nav_types_messages::MotionModel::Omnidirectional;
+        let limits = self.native_config(map, options, lateral);
+        Some([limits.max_lateral_velocity > 0., limits.max_reverse_velocity > 0.])
+    }
+
     pub(super) fn native_config(&self, map: &SurfaceSnapshot, options: GoalOptions, lateral: bool) -> nuwax_nav_scan_native::Config {
         let mut config = self.scan;
         config.resolution = map.navigation_source_columns(None).0;

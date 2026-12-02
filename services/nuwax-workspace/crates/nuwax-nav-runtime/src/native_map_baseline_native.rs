@@ -147,6 +147,7 @@ impl Baseline {
                     .collect();
                 Ok(Route {
                     path,
+                    headings: None,
                     elapsed_ms: result.elapsed_ms,
                     expanded: result.expanded,
                     kind: if result.kind == 0 {

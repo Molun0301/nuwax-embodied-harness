@@ -32,6 +32,7 @@ class MotionGuardCore:
         self._generation = secrets.randbits(64)
         self._lease_sequence = secrets.randbits(64)
         self._lease_id = 0
+        self._lease_generation = None
         self._lease_source = pb.SOURCE_UNSPECIFIED
         self._velocity_deadline_ns = None
         self._zeroed = False
@@ -64,6 +65,7 @@ class MotionGuardCore:
     def _revoke(self) -> bool:
         revoked = self._lease_id != 0
         self._lease_id = 0
+        self._lease_generation = None
         self._lease_source = pb.SOURCE_UNSPECIFIED
         self._velocity_deadline_ns = None
         return revoked
@@ -107,6 +109,7 @@ class MotionGuardCore:
             self._require_ready()
             self._lease_sequence = (self._lease_sequence + 1) & MAX_UINT64 or 1
             self._lease_id = self._lease_sequence
+            self._lease_generation = request.generation
             self._lease_source = request.source
             self._velocity_deadline_ns = self._monotonic_ns() + OWNER_TIMEOUT_NS
             return pb.AcquireResponse(lease_id=self._lease_id)
@@ -141,8 +144,11 @@ class MotionGuardCore:
 
     def _stop(self, request) -> pb.StopResponse:
         with self._state_lock:
+            current = not request.HasField("generation") or request.generation == self._generation
+            if not current and request.generation != self._lease_generation:
+                raise GuardFailure(pb.ERROR_CODE_STALE_GENERATION, "运动代次已过期")
             revoked = self._revoke()
-            generation = self._advance()
+            generation = self._advance() if current else self._generation
             _LOGGER.info("运动急停：%s", request.reason)
             self._zero()
             return pb.StopResponse(generation=generation, lease_revoked=revoked)

@@ -812,6 +812,7 @@ impl Explorer {
             allow_reverse: Some(options.allow_reverse),
             position_tolerance_m: Some(options.position_tolerance_m),
             yaw_tolerance_rad: Some(options.yaw_tolerance_rad),
+            goal_id: String::new(),
         }
     }
     fn status(&self, message: &str) -> proto::ExplorationStatus {

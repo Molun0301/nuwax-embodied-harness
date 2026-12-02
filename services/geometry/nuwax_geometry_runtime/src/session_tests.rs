@@ -91,7 +91,7 @@ async fn correction_event_moves_target_with_nearest_old_body_pose_and_resubmits_
     capture.inject_status("", 17, nuwax_codec::lcm::schema::NAVIGATION_GOAL_STATUS_PLANNING);
     let target = pose_from_isometry(Isometry3::translation(10.5, 1., 0.), "map", 100);
     let goal = NavigationGoal { pose: Some(target.clone()), motion_generation: 7,
-        allow_reverse: Some(true), position_tolerance_m: Some(0.2), yaw_tolerance_rad: Some(0.3) };
+        allow_reverse: Some(true), position_tolerance_m: Some(0.2), yaw_tolerance_rad: Some(0.3), ..Default::default() };
     session.state.navigation = Some(NavigationStatus { goal_id: "原目标号".into(),
         target: Some(target), status: GoalStatus::Executing as i32, ..Default::default() });
     session.navigation_goal = Some((goal.clone(), vec![[0., 0.], [20., 0.], [20., 20.]]));
@@ -1127,4 +1127,28 @@ async fn planar_localized_session_still_rejects_save() {
     session.end_current().await.unwrap();
     session.nav.shutdown().await;
     std::fs::remove_dir_all(root).unwrap();
+}
+
+
+#[tokio::test]
+async fn dropped_goal_reply_does_not_replace_an_existing_target() {
+    let mapper = Mapper::start(924, MapperConfig::default()).unwrap();
+    let mut session = actor(mapper, PathBuf::new()).await;
+    session.state.navigation = Some(NavigationStatus {
+        goal_id: "现有目标".into(),
+        status: GoalStatus::Executing as i32,
+        ..Default::default()
+    });
+    let (reply, receiver) = oneshot::channel();
+    drop(receiver);
+    session.queued_goal(NavigationGoal {
+        goal_id: "迟到目标".into(),
+        pose: Some(pose_from_isometry(nalgebra::Isometry3::identity(), "map", 0)),
+        motion_generation: 7,
+        ..Default::default()
+    }, reply).await;
+    assert_eq!(session.state.navigation.as_ref().unwrap().goal_id, "现有目标");
+    assert!(session.state.previous_navigation.is_none());
+    session.end_current().await.unwrap();
+    session.nav.shutdown().await;
 }

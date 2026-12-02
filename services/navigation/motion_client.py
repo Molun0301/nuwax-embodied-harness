@@ -137,8 +137,11 @@ class MotionClient:
             if exc.code != MotionErrorCode.LEASE_REVOKED:
                 raise
 
-    def stop(self, reason: str) -> int:
-        return self._request(pb.GuardRequest(stop=pb.StopRequest(reason=reason)), independent=True).stop.generation
+    def stop(self, reason: str, *, generation: Optional[int] = None) -> int:
+        request = pb.StopRequest(reason=reason)
+        if generation is not None:
+            request.generation = generation
+        return self._request(pb.GuardRequest(stop=request), independent=True).stop.generation
 
     def sport(self, *, generation: Optional[int] = None, action: Optional[str] = None, enabled: bool = True,
               body_pose: Optional[tuple[float, float, float]] = None, control_mode: Optional[str] = None) -> int:

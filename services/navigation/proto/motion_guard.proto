@@ -82,6 +82,7 @@ message ReleaseRequest {
 // 急停：立即零速，作废当前租约，代次加一。任何时候都接受，不需要租约或代次。
 message StopRequest {
   string reason = 1;   // 记日志用
+  optional uint64 generation = 2; // 只结束指定代次，省略时执行急停
 }
 
 // 当前代次的机体动作作废原租约、归零，再执行动作。

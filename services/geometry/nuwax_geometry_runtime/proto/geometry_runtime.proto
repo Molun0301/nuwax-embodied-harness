@@ -310,10 +310,12 @@ message NavigationGoal {
   optional bool allow_reverse = 3;
   optional double position_tolerance_m = 4;
   optional double yaw_tolerance_rad = 5;
+  // 调用方可在请求发出前分配目标号，便于应答丢失时取消同一目标。
+  string goal_id = 6;
 }
 
 message SetGoalResponse {
-  string goal_id = 1;   // Geometry 生成；调用方用它在状态里找到自己的目标、取消目标
+  string goal_id = 1;   // 未指定时由 Geometry 分配
 }
 
 message CancelGoalRequest {

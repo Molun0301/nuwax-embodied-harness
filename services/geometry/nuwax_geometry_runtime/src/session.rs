@@ -512,7 +512,7 @@ impl Session {
                     Some(Command::Save(request, reply)) => { let result = self.save(request).await; self.publish(); let _ = reply.send(result); },
                     Some(Command::Load(request, reply)) => { let result = self.load(request).await; self.publish(); let _ = reply.send(result.map(|_| self.snapshot())); },
                     Some(Command::Relocalize(request, reply)) => { let result = self.relocalize(request).await; self.publish(); let _ = reply.send(result); },
-                    Some(Command::Goal(request, reply)) => { let result = self.goal(request).await; self.publish(); let _ = reply.send(result); },
+                    Some(Command::Goal(request, reply)) => self.queued_goal(request, reply).await,
                     Some(Command::Cancel(request, reply)) => { let result = self.cancel(&request.goal_id, GoalStatus::Cancelled).await; self.publish(); let _ = reply.send(result); },
                     Some(Command::Explore(request, reply)) => { let result = self.explore(request).await; self.publish(); let _ = reply.send(result); },
                     Some(Command::StopExplore(request, reply)) => {
@@ -979,6 +979,22 @@ impl Session {
         }
         Ok(result)
     }
+    async fn queued_goal(&mut self, goal: NavigationGoal, reply: Reply<SetGoalResponse>) {
+        if reply.is_closed() {
+            return;
+        }
+        let result = self.goal(goal).await;
+        match reply.send(result) {
+            Ok(()) => self.refresh_navigation_input(),
+            Err(Ok(accepted)) => {
+                if let Err(error) = self.cancel(&accepted.goal_id, GoalStatus::Cancelled).await {
+                    tracing::warn!(%error, "取消未应答的导航目标失败");
+                }
+            }
+            Err(Err(_)) => {}
+        }
+        self.publish();
+    }
     async fn goal(&mut self, goal: NavigationGoal) -> Result<SetGoalResponse, Status> {
         if !matches!(
             self.phase(),
@@ -990,7 +1006,11 @@ impl Session {
         self.replace_navigation();
         let mapper = self.mapper()?;
         self.nav.set_input_ready(Err("当前导航输入尚未就绪，来源年龄未知".into()));
-        let id = uuid::Uuid::new_v4().to_string();
+        let id = if goal.goal_id.is_empty() {
+            uuid::Uuid::new_v4().to_string()
+        } else {
+            goal.goal_id.clone()
+        };
         self.state.navigation = Some(NavigationStatus {
             goal_id: id.clone(),
             status: GoalStatus::WaitingInput as i32,
@@ -1013,7 +1033,6 @@ impl Session {
         if let Err(error) = self.nav.submit(id.clone(), goal, false).await {
             self.navigation_failed(error.message().into());
         }
-        self.nav.set_input_ready(self.navigation_input_status(&mapper, true, refreshed));
         Ok(SetGoalResponse { goal_id: id })
     }
     async fn apply_correction(&mut self, event: crate::mapper::CorrectionEvent) {

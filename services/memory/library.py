@@ -61,7 +61,7 @@ class LibraryWriter:
         return MemoryStore(directory, name=name, indexer=self._indexer)
 
     def switch(self, name, *, default=False):
-        if self.requested_library == name:
+        if self.requested_library == name and (self.error is None or self.error["operation"] != "open"):
             return False
         self.requested_library = name
         expected = self.expected_renames.get(name)

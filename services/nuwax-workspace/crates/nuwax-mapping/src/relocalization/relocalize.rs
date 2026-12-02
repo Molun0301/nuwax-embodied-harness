@@ -213,8 +213,9 @@ pub const WALL_NORMAL_Z_MAX: f64 = 0.7;
 
 // Go2 办公室录制针对零错误接受选出的冲突比例。
 const CONFLICT_RATIO_MAX: f64 = 15.0 / 323.0;
+const GLOBAL_CONFLICT_MAX: f64 = 0.002;
 const SEED_CONFLICT_MAX: f64 = 0.0025;
-const SEED_WALL_RANGE_M: f64 = 2.0;
+const NEAR_WALL_RANGE_M: f64 = 2.0;
 const GLOBAL_VOXEL_M: f64 = 0.2;
 
 /// 计算变换相对 world z-up 的倾斜角（度）。
@@ -379,7 +380,7 @@ impl SourceCloud {
 pub struct RelocalizationScore {
     /// 墙面源点中0.15米内有目标点的比例。
     pub wall_fitness: f64,
-    /// 射线中段穿过地图竖向结构体素且终点无对应的比例，人工近域以近距失配加权。
+    /// 射线中段穿过地图竖向结构体素且终点无对应的比例。搜索后的候选以近距失配加权。
     pub penetration: f64,
     /// 墙面内点均方根误差。
     pub rmse: f64,
@@ -446,14 +447,14 @@ pub fn score_relocalization(
     transform: Isometry3<f64>,
     target: &TargetCache,
 ) -> RelocalizationScore {
-    score_alignment(source, transform, target, false)
+    score_alignment(source, transform, target, None)
 }
 
 fn score_alignment(
     source: &SourceCloud,
     transform: Isometry3<f64>,
     target: &TargetCache,
-    caller_seed: bool,
+    near_wall_prior: Option<f64>,
 ) -> RelocalizationScore {
     let mut near_walls = 0_usize;
     let mut near_misses = 0_usize;
@@ -490,7 +491,7 @@ fn score_alignment(
         let origin = transform * origin;
         let direction = point - origin;
         let length = direction.norm();
-        if caller_seed && length < SEED_WALL_RANGE_M {
+        if near_wall_prior.is_some() && length < NEAR_WALL_RANGE_M {
             near_walls += 1;
             near_misses += usize::from(matched.is_none());
         }
@@ -520,10 +521,9 @@ fn score_alignment(
     // 2×2 对称矩阵的较小特征值。
     let smaller = (xx + yy) / 2.0 - (((xx - yy) / 2.0).powi(2) + xy * xy).sqrt();
     let penetration = penetrated as f64 / rays.max(1) as f64;
-    let penetration = if caller_seed {
-        // 同时看全窗的射线冲突与短射线的墙面失配。补计一次失配，防止少量近点
-        // 偶然对上时把远处的冲突清零；没有近墙时失配比例为 1。
-        let near_miss = (near_misses + 1) as f64 / (near_walls + 1) as f64;
+    let penetration = if let Some(prior) = near_wall_prior {
+        // 补计一次失配，避免少量近点偶然对上时把全窗冲突清零。
+        let near_miss = (near_misses + 1) as f64 / (near_walls as f64 + prior);
         penetration * near_miss
     } else {
         penetration
@@ -745,6 +745,15 @@ fn finish_global_candidates(
     } else {
         "调用方初值"
     };
+    let (conflict_limit, near_wall_prior) = if automatic {
+        // 无近墙时，联合冲突与整图门槛的比值等于原始冲突与原门槛的比值。
+        (
+            GLOBAL_CONFLICT_MAX,
+            CONFLICT_RATIO_MAX / GLOBAL_CONFLICT_MAX,
+        )
+    } else {
+        (SEED_CONFLICT_MAX, 1.0)
+    };
     let registrations: Vec<_> = candidates
         .par_iter()
         .map(|&initial| {
@@ -754,7 +763,7 @@ fn finish_global_candidates(
             } else {
                 refine_seed_alignment(source, target, registration.transformation, odom)
             };
-            let score = score_alignment(source, transform, target, !automatic);
+            let score = score_alignment(source, transform, target, Some(near_wall_prior));
             Ok::<_, String>((transform, score, registration.iterations + iterations))
         })
         .collect();
@@ -795,11 +804,6 @@ fn finish_global_candidates(
     result.fitness = score.wall_fitness;
     let agrees_with_local = confirmed_local
         .is_some_and(|pose| !different_positions(&(transformation * odom), &(pose * odom)));
-    let conflict_limit = if automatic {
-        CONFLICT_RATIO_MAX
-    } else {
-        SEED_CONFLICT_MAX
-    };
     if score.accepts_with_conflict_limit(&transformation, conflict_limit) {
         if automatic && !score.constrained() {
             result.one_direction = true;
@@ -1106,6 +1110,35 @@ mod tests {
         let score = score_relocalization(&through, Isometry3::identity(), &endpoints);
         assert_eq!(score.wall_fitness, 0.0);
         assert_eq!(score.penetration, 0.0, "两端排除段不能计为穿透：{score:?}");
+    }
+
+    #[test]
+    fn global_alignment_without_nearby_walls_keeps_the_full_scan_evidence() {
+        let origin = point![0.05, 0.05, 0.05];
+        let mut points = Vec::new();
+        let mut normals = Vec::new();
+        for i in 0..20 {
+            let offset = f64::from(i) * 0.25;
+            points.push(point![3.05, 0.05 + offset, 0.05]);
+            normals.push(Vector3::x());
+            points.push(point![-0.05 - offset, 3.05, 0.05]);
+            normals.push(Vector3::y());
+        }
+        // 两面远墙，首束穿过柱体，另外 39 束均有对应端点。
+        let mut map = points[1..].to_vec();
+        map.extend([-0.05, 0.05, 0.15].map(|z| point![1.05, 0.05, z]));
+        let target = TargetCache::new(&map, RelocalizationConfig::default());
+        let source = SourceCloud {
+            origins: vec![origin; points.len()],
+            walls: vec![true; points.len()],
+            points,
+            normals,
+        };
+        let pose = Isometry3::identity();
+        let raw = score_relocalization(&source, pose, &target);
+        assert_relative_eq!(raw.penetration, 1.0 / 40.0);
+        let result = finish_global_candidates(&source, &target, pose, &[pose], true, None);
+        assert!(result.registration.converged, "{:?}", result.attempts);
     }
 
     #[test]

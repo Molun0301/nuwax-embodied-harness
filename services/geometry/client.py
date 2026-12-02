@@ -253,6 +253,17 @@ class GeometryClient:
             request.seed.CopyFrom(pb.PlanarSeed(x=seed[0], y=seed[1], yaw=seed[2]))
         return _relocalization(self._call("Relocalize", request, timeout_sec))
 
+    def plan_routes(self, map_name, session_id, pairs, *, yaw_tolerance_rad):
+        request = pb.PlanRoutesRequest(map_name=map_name, session_id=session_id,
+            yaw_tolerance_rad=yaw_tolerance_rad,
+            routes=[pb.RouteEndpoints(start=_pose_message(start), goal=_pose_message(goal), position_tolerance_m=tolerance)
+                    for start, goal, tolerance in pairs])
+        reply = self._call("PlanRoutes", request, None)
+        return {"planner": reply.planner, "map_revision": str(reply.map_timestamp_ns),
+                "routes": [{"path": [(p.x, p.y, p.z) for p in route.path], "reason": route.reason,
+                            "goal_position_reached": route.goal_position_reached}
+                           for route in reply.routes]}
+
     def set_goal(self, goal: NavigationGoal, *, timeout_sec: Optional[float] = None) -> str:
         request = pb.NavigationGoal(pose=_pose_message(goal.pose), motion_generation=goal.motion_generation)
         for field in ("allow_reverse", "position_tolerance_m", "yaw_tolerance_rad"):

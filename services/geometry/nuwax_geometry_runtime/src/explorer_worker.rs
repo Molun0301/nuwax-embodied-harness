@@ -207,7 +207,8 @@ impl Worker {
                     let mask = mapper.forbidden_mask();
                     if self.masked_surface_cache.as_ref().is_none_or(|(current, _)| *current != mask) {
                         let physical = self.surface_cache.as_ref().unwrap().1.clone();
-                        self.masked_surface_cache = Some((mask.clone(), apply_forbidden(physical, mask)?));
+                        let effective = apply_forbidden(physical, mask.as_ref())?;
+                        self.masked_surface_cache = Some((mask, effective));
                     }
                     Ok(self.masked_surface_cache.as_ref().unwrap().1.clone())
                 }

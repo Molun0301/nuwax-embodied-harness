@@ -161,7 +161,7 @@ NEAR = schema({key: {"type": "number", "description": title} for key, title in
                 ("radius_m", "与中心的最大平面距离，米。"))}, ("x", "y", "radius_m"))
 NEAR["properties"]["radius_m"]["minimum"] = 0
 QUERY_TOOLS = [
-    Capability("get_map_overview", "概括当前地图、机器人所在区域、主要物品和区域连接。连接未经导航规划验证。",
+    Capability("get_map_overview", "概括当前地图、机器人所在区域和主要物品，列出全局规划确认的连接、路长或不可达原因。",
         schema({"include_image": {"type": "boolean", "description": "是否附同编号地图图片。默认只返回短文本和区域表。"}}),
         "query", lambda p, a: p.scene_mapping.graph.overview(**a)),
     Capability("search_memory", "在当前地图按名称、别名或描述查物品、地点、场景和区域。物品给出存在状态、支撑和邻近关系。可用 approach_pose 前往检查，未命中可用 recall_keyframes 回查照片。",

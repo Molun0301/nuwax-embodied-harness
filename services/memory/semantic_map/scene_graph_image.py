@@ -76,7 +76,8 @@ def render_scene_graph_image(index, grid, *, node_id=None, width=1280):
     raster[assigned] = palette[(labels[assigned] - 1) % 6 + 1]
     x0, y0 = (width - draw_width) // 2, 68 + (height - 144 - draw_height) // 2
     canvas = Image.new("RGB", (width, height), "#ffffff")
-    canvas.paste(Image.fromarray(raster[::-1]).resize((draw_width, draw_height), Image.Resampling.NEAREST), (x0, y0))
+    map_image = Image.fromarray(raster[::-1]).resize((draw_width, draw_height), Image.Resampling.NEAREST)
+    map_draw = ImageDraw.Draw(map_image)
     draw = ImageDraw.Draw(canvas)
     font, chinese = _font(16)
     title_font, _ = _font(22)
@@ -84,30 +85,23 @@ def render_scene_graph_image(index, grid, *, node_id=None, width=1280):
     draw.text((24, 16), title, fill="#172027", font=title_font)
     draw.text((24, 45), "Graph " + index.snapshot.graph_revision[:16] + "  |  " + grid.frame_id, fill="#56616b", font=font)
 
-    def project(position):
-        gx, gy = _local(position.x, position.y, geometry.origin, geometry.resolution)
+    def project(x, y):
+        gx, gy = _local(x, y, geometry.origin, geometry.resolution)
         return x0 + (gx - left) * draw_width / (right - left), y0 + (top - gy) * draw_height / (top - bottom)
 
     for relation in index.snapshot.edges:
-        if relation.kind != "access":
-            continue
-        a, b = index.nodes[relation.source], index.nodes[relation.target]
-        if a.position and b.position:
-            p, q = project(a.position), project(b.position)
-            if all(x0 <= pnt[0] <= x0 + draw_width and y0 <= pnt[1] <= y0 + draw_height for pnt in (p, q)):
-                # 点线只表示拓扑关系，图片下方明确不表示实际运动路径。
-                distance = max(abs(q[0] - p[0]), abs(q[1] - p[1]))
-                steps = max(1, round(distance / 5))
-                for i in range(0, steps, 2):
-                    u, v = i / steps, min(1, (i + 1) / steps)
-                    draw.line((p[0] + (q[0] - p[0]) * u, p[1] + (q[1] - p[1]) * u,
-                               p[0] + (q[0] - p[0]) * v, p[1] + (q[1] - p[1]) * v), fill="#56616b", width=1)
+        if relation.kind == "planned_route":
+            points = [project(x, y) for x, y, _ in relation.evidence["path"]]
+            # 在地图图层内裁剪路线，局部导图不覆盖标题和图例。
+            if len(points) > 1:
+                map_draw.line([(x - x0, y - y0) for x, y in points], fill="#4982aa", width=2)
+    canvas.paste(map_image, (x0, y0))
     legend, boxes = [], []
     ordered = sorted(index.nodes.values(), key=lambda n: (n.kind != "passage", n.node_id != node_id, n.kind != "region", n.node_id))
     for node in ordered:
         if node.position is None or node.kind == "observation":
             continue
-        x, y = project(node.position)
+        x, y = project(node.position.x, node.position.y)
         if not x0 <= x <= x0 + draw_width or not y0 <= y <= y0 + draw_height:
             continue
         code = node.properties.get("display_code") or "O%d" % (len(legend) + 1)
@@ -126,7 +120,7 @@ def render_scene_graph_image(index, grid, *, node_id=None, width=1280):
         boxes.append(rect)
         draw.rectangle(rect, fill="#ffffff", outline="#263743" if node.node_id == node_id else "#aeb8c0")
         draw.text((rect[0] + 4, rect[1] + 4 - bbox[1]), text, fill="#172027", font=font)
-    note = "虚线表示区域关系；非运动轨迹。连接口尚未检查实际通行。" if chinese else "Dashed links: topology only. Robot passage not checked."
+    note = "蓝线为全局规划路线，橙点标记分区边界的连接口。" if chinese else "Blue: globally planned routes. Orange: region boundaries."
     draw.text((24, height - 52), note, fill="#56616b", font=font)
     scale_x = draw_width / (right - left)
     scale_y = draw_height / (top - bottom)
@@ -137,4 +131,4 @@ def render_scene_graph_image(index, grid, *, node_id=None, width=1280):
             "coordinate_mapping": {"frame_id": grid.frame_id, "grid_origin": geometry.origin,
                                    "resolution_m": geometry.resolution, "crop_cells": [left, bottom, right, top],
                                    "pixel_origin": [x0, y0], "pixels_per_cell": [scale_x, scale_y], "image_y_points_down": True},
-            "map_snapshot_timestamp": grid.timestamp.isoformat(), "navigation_checked": False}
+            "map_snapshot_timestamp": grid.timestamp.isoformat()}

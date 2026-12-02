@@ -106,7 +106,7 @@ DESCRIPTIONS = {'list_memory_libraries': '列出当前可用的命名记忆库�
  'start_scene_mapping': '启动受管后台，基于当前地图和已记录观察自动产生区域与标签候选。',
  'stop_scene_mapping': '请求后台停止，迟到结果拒收；stop_pending表示仍在等待在途调用退出。',
  'refresh_semantic_map': '异步提取几何区域并用配置模型评估；不会启动机器人运动。',
- 'plan_scene_graph_route': '按最少连接口数量查询区域链及出入口位置；基于二维几何连接，实际机器人通行未检查，不执行运动。',
+ 'plan_scene_graph_route': '查询两区域间的全局规划路线，返回可达性、经过区域、路长（米）或原因。使用地图概览中的区域 ID 和 graph_revision。',
  'render_scene_graph_image': '将同一图版本渲染为带区域编号和关系的地图图片，返回制品和编号对照；可指定节点取得局部图。',
  'update_scene_space_label': '按预期修订设置区域名称并保护该显式修改，不伪造人工审核或导航就绪。'}
 
@@ -246,7 +246,7 @@ CAPABILITIES = [
         "action" if name in {"tag_location", "remember_current_scene", "review_scene_space", "delete_memory_library",
                             "start_scene_mapping", "stop_scene_mapping", "render_scene_graph_image",
                             "update_scene_space_label"} else "query",
-        globals()[name], agent_tool=name not in {"review_scene_space", "list_semantic_instances", "plan_scene_graph_route",
+        globals()[name], agent_tool=name not in {"review_scene_space", "list_semantic_instances",
                                              "render_scene_graph_image"},
         timeout_sec=300 if name == "refresh_semantic_map" else None,
         normalize_names=tuple(key for key in ("map_name", "library_name") if key in input_schema["properties"]),

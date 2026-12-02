@@ -10,15 +10,17 @@ export class SceneGraphLayer {
   update(detail) {
     const graph = detail?.graph;
     this.group.visible = detail?.visible === true && Boolean(graph);
-    const key = graph?.graph_revision || null;
-    if (key !== this.key) {
-      this._reconcileGraph(graph);
-      this.key = key;
+    const revision = graph?.graph_revision || null;
+    const selected = detail?.route;
+    if (revision !== this.key || (revision && graph !== this.graph) || selected !== this.selectedRoute) {
+      this._reconcileGraph(revision ? graph : null, selected);
+      this.key = revision;
+      this.graph = graph;
+      this.selectedRoute = selected;
     }
-
-    const route = new Set([...(detail?.route?.region_ids || []),...(detail?.route?.passages || []).map(p=>p.node_id)]);
+    const route = new Set(selected?.region_ids || []);
     for (const node of this.nodes) { node.selected=node.id===detail?.selectedId;node.marker.material.color.set(node.selected || route.has(node.id) ? '#4a9cda' : node.color); node.marker.scale.setScalar(node.selected ? 1.5 : 1); }
-    for (const edge of this.edges) { const selected=route.has(edge.source)&&route.has(edge.target);edge.line.material.color.set(selected?'#4a9cda':'#85939f');edge.line.material.opacity=selected?1:.65; }
+    for (const edge of this.edges) { const active=selected?.from_region_id===edge.source && selected?.to_region_id===edge.target;edge.line.material.color.set(active?'#4a9cda':'#85939f');edge.line.material.opacity=active?1:.65; }
   }
 
   _disposeObject(object) {
@@ -27,7 +29,7 @@ export class SceneGraphLayer {
     object.material.dispose();
   }
 
-  _reconcileGraph(graph) {
+  _reconcileGraph(graph, selected) {
     const nodeBuckets = new Map();
     for (const node of this.nodes) {
       let bucket = nodeBuckets.get(node.id);
@@ -73,34 +75,60 @@ export class SceneGraphLayer {
       bucket.records.push(edge);
     }
     const edges = [];
-    for (const edge of graph?.edges || []) {
-      if (edge.kind !== 'access' || !positions.has(edge.source) || !positions.has(edge.target)) continue;
-      const start = positions.get(edge.source), end = positions.get(edge.target);
-      const bucket = edgeBuckets.get(edge.source)?.get(edge.target);
+    const routes = (graph?.edges || []).filter(edge => edge.kind === 'planned_route').map(edge => edge.evidence);
+    if (selected?.reachable) {
+      const old = routes.findIndex(r => r.from_region_id === selected.from_region_id && r.to_region_id === selected.to_region_id);
+      if (old >= 0) routes[old] = selected; else routes.push(selected);
+    }
+    for (const route of routes) {
+      const source = route.from_region_id, target = route.to_region_id;
+      if (!positions.has(source) || !positions.has(target)) continue;
+      const bucket = edgeBuckets.get(source)?.get(target);
       let record = bucket?.records[bucket.used++];
       if (!record) {
-        const geometry = new THREE.BufferGeometry().setFromPoints([start, end]);
-        const line = new THREE.Line(geometry, new THREE.LineDashedMaterial({
+        const line = new THREE.Line(new THREE.BufferGeometry(), new THREE.LineDashedMaterial({
           color: '#85939f', dashSize: .18, gapSize: .16,
           transparent: true, opacity: .65, depthTest: false, depthWrite: false,
         }));
-        line.computeLineDistances(); line.renderOrder = 10; this.group.add(line);
-        record = { source: edge.source, target: edge.target, line };
-      } else {
-        const geometry = record.line.geometry, position = geometry.attributes.position;
-        if (position.getX(0) !== Math.fround(start.x) || position.getY(0) !== Math.fround(start.y)
-          || position.getZ(0) !== Math.fround(start.z) || position.getX(1) !== Math.fround(end.x)
-          || position.getY(1) !== Math.fround(end.y) || position.getZ(1) !== Math.fround(end.z)) {
-          position.setXYZ(0, start.x, start.y, start.z); position.setXYZ(1, end.x, end.y, end.z);
-          position.needsUpdate = true;
-          // Match computeLineDistances' Float32 endpoints without replacing its buffer.
-          const dx = position.getX(1) - position.getX(0), dy = position.getY(1) - position.getY(0);
-          const dz = position.getZ(1) - position.getZ(0);
-          geometry.attributes.lineDistance.setX(1, Math.sqrt(dx * dx + dy * dy + dz * dz));
-          geometry.attributes.lineDistance.needsUpdate = true;
+        line.renderOrder = 10;
+        this.group.add(line);
+        record = { source, target, line };
+      }
+      if (record.path !== route.path) {
+        let geometry = record.line.geometry;
+        let positions = geometry.attributes.position;
+        const sizeChanged = !positions || positions.count !== route.path.length;
+        if (sizeChanged) {
+          if (positions) {
+            geometry.dispose();
+            geometry = record.line.geometry = new THREE.BufferGeometry();
+          }
+          positions = new THREE.Float32BufferAttribute(route.path.length * 3, 3);
+          geometry.setAttribute('position', positions);
+          geometry.setAttribute('lineDistance', new THREE.Float32BufferAttribute(route.path.length, 1));
+        }
+        let changed = sizeChanged;
+        for (let i = 0; i < route.path.length; i++) {
+          const [x, y, z] = route.path[i];
+          if (sizeChanged || positions.getX(i) !== Math.fround(x) || positions.getY(i) !== Math.fround(y)
+              || positions.getZ(i) !== Math.fround(z)) {
+            positions.setXYZ(i, x, y, z);
+            changed = true;
+          }
+        }
+        if (changed) {
+          let distance = 0;
+          const distances = geometry.attributes.lineDistance;
+          for (let i = 1; i < positions.count; i++) {
+            distance += Math.hypot(positions.getX(i) - positions.getX(i-1), positions.getY(i) - positions.getY(i-1),
+              positions.getZ(i) - positions.getZ(i-1));
+            distances.setX(i, distance);
+          }
+          positions.needsUpdate = distances.needsUpdate = true;
           geometry.computeBoundingSphere();
           if (geometry.boundingBox) geometry.computeBoundingBox();
         }
+        record.path = route.path;
       }
       edges.push(record);
     }
@@ -166,6 +194,6 @@ export class SceneGraphLayer {
     return this.raycaster.intersectObjects(this.nodes.map(n=>n.marker),false)[0]?.object.userData.graphNodeId || null;
   }
 
-  clear() { this.group.traverse(object=>{object.geometry?.dispose();object.material?.dispose();});this.group.clear();this.nodes=[];this.edges=[];this.key=null; }
+  clear() { this.group.traverse(object=>{object.geometry?.dispose();object.material?.dispose();});this.group.clear();this.nodes=[];this.edges=[];this.key=null;this.graph=null;this.selectedRoute=null; }
   dispose() { this.clear();this.group.parent?.remove(this.group); }
 }

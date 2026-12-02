@@ -165,6 +165,28 @@ impl GeometryRuntime for GeometryApi {
                 .await?,
         ))
     }
+    async fn plan_routes(
+        &self,
+        request: Request<PlanRoutesRequest>,
+    ) -> Result<Response<PlanRoutesResponse>, Status> {
+        let request = request.into_inner();
+        let mapper = self.session.mapper()?;
+        let state = self.session.state();
+        let session_id = request.session_id;
+        if mapper.session_id() != session_id || state.map_name != request.map_name {
+            return Err(Status::failed_precondition("区域所属的地图会话已切换"));
+        }
+        mapper.forbidden_status().map_err(Status::failed_precondition)?;
+        let publication = mapper.publication().await.map_err(Status::failed_precondition)?;
+        let surface_mode = state.info.unwrap().pipeline == "lio_3d";
+        let routes = tokio::task::spawn_blocking(move ||
+            crate::route_query::plan_routes(request, publication, surface_mode))
+            .await.map_err(|e| Status::internal(e.to_string()))??;
+        if self.session.mapper()?.session_id() != session_id {
+            return Err(Status::failed_precondition("规划期间地图会话已切换"));
+        }
+        Ok(Response::new(routes))
+    }
     async fn get_state(&self, _: Request<Empty>) -> Result<Response<GeometryState>, Status> {
         Ok(Response::new(self.session.state()))
     }
@@ -287,7 +309,7 @@ pub(crate) fn map_name(name: &str) -> Result<(), Status> {
     Ok(())
 }
 
-fn validate_pose(pose: &Pose) -> Result<(), Status> {
+pub(crate) fn validate_pose(pose: &Pose) -> Result<(), Status> {
     let p = pose
         .position
         .as_ref()

@@ -37,10 +37,14 @@ try {
   }
   let revision = 0;
   const node = (id, x = 0, kind = 'region') => ({ node_id: id, kind, position: { x, y: .2, z: 0 } });
-  const edge = (source, target, id = 'edge') => ({ edge_id: id, source, target, kind: 'access' });
+  const edge = (source, target, id = 'edge') => ({ edge_id: id, source, target, kind: 'planned_route' });
   let graph = { nodes: [node('a'), node('b', 1), node('c', 2)], edges: [edge('a', 'b')] };
   function update(options = {}, bump = true) {
     if (bump) graph.graph_revision = String(++revision);
+    const coords = new Map(graph.nodes.filter(n => n.position).map(n => [n.node_id, Object.values(n.position)]));
+    for (const e of graph.edges) {
+      e.evidence = { from_region_id: e.source, to_region_id: e.target, path: [coords.get(e.source), coords.get(e.target)] };
+    }
     layer.update({ visible: true, graph, ...options }); watch(); assertOrder();
   }
   layer.update({ visible: true, graph }); assert.equal(layer.nodes.length, 0, 'initial missing revision retains legacy gate');
@@ -94,7 +98,7 @@ try {
   const wrappersAfterPeer = layer.group.children.slice(); update();
   assert.deepEqual(layer.group.children, wrappersAfterPeer, 'older external peer does not repeatedly rewrap');
   peer.removeFromParent(); peer.geometry.dispose(); peer.material.dispose();
-  update({ selectedId: 'a', route: { region_ids: ['a', 'inserted'], passages: [] } });
+  update({ selectedId: 'a', route: { region_ids: ['a', 'inserted'], from_region_id: 'a', to_region_id: 'inserted' } });
   const a = layer.nodes.find(n => n.id === 'a'), selectedEdge = layer.edges.find(e => e.source === 'a' && e.target === 'inserted');
   assert.equal(a.selected, true); assert.equal(a.marker.scale.x, 1.5); assert.equal(a.marker.material.color.getHex(), 0x4a9cda);
   assert.equal(selectedEdge.line.material.color.getHex(), 0x4a9cda); assert.equal(selectedEdge.line.material.opacity, 1);

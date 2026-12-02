@@ -220,7 +220,7 @@ fn forbidden_mask_changes_surface_input_without_changing_physical_snapshot() {
         data: vec![100],
     };
     assert!(physical.navigation_column_allowed([10, 10], 0.1));
-    let effective = apply_forbidden(physical.clone(), Some(mask)).unwrap();
+    let effective = apply_forbidden(physical.clone(), Some(&mask)).unwrap();
     assert!(!effective.navigation_column_allowed([10, 10], 0.1));
     assert!(physical.navigation_column_allowed([10, 10], 0.1));
 }

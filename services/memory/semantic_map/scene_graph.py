@@ -3,23 +3,21 @@ from __future__ import annotations
 
 import threading
 import uuid
-from collections import Counter, defaultdict, deque
-from dataclasses import dataclass
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from contracts.base import utc_now
 from contracts.scene_graph import SceneGraphEdge, SceneGraphNode, SceneGraphSnapshot
-from core import clock
 from core.errors import GatewayError
 from services.memory.semantic_map.scene_graph_geometry import build_scene_graph_geometry
 from services.memory.semantic_map.scene_mapping_state import same_scope
 from services.memory.semantic_map.scene_revisions import binding_value
+from services.memory.semantic_map.scene_routes import plan_region_routes
 
-_LIMITATIONS = ["连接依据当前二维已知自由格；门状态、真实净高和机体通行尚未检查。",
-                "单格接触保留为区域关系，不进入候选路线。",
-                "高度范围沿现有地图切片归属，不表示已建立多楼层连接。",
-                "图路径是区域与连接口的候选顺序，不能直接作为运动轨迹。"]
+_LIMITATIONS = ["规划路长来自查询时的导航地图。实际行进时会根据新障碍重新规划。",
+                "连接口和单格接触记录分区边界，经过的区域沿全局规划折线读取。"]
 
 
 @dataclass
@@ -28,9 +26,12 @@ class SceneGraphIndex:
     geometry: Any
     nodes: Dict[str, SceneGraphNode]
     adjacency: Dict[str, List[SceneGraphEdge]]
-    region_neighbors: Dict[str, List[Any]]
     search_text: Dict[str, str]
     valid_until: Optional[float] = None
+    routes: Dict = field(default_factory=dict)
+    planning_source: Optional[Dict] = None
+    route_origin: Optional[str] = None
+    current_region: Optional[str] = None
 
 
 class SceneGraphService:
@@ -85,16 +86,14 @@ class SceneGraphService:
             capture = self.memory.capture_scene_graph_state(segmenter=self._segmenter)
             binding = capture["binding"]
             self._library_name = capture["library_name"]
-            spaces = sorted((space for space in capture["spaces"]
-                if same_scope(space.metadata.get("map_binding", {}), binding)
-                and str(space.review_status.value) not in ("stale", "rejected")), key=lambda value: value.scene_space_id)
+            spaces = self._regions(capture)
             from services.memory.semantic_map.scene_revisions import graph_geometry_value
             geometry_key = (binding_value(binding), tuple(graph_geometry_value(space) for space in spaces))
             geometry = self._geometry
             if geometry is None or geometry_key != self._geometry_key:
                 geometry = build_scene_graph_geometry(capture["grid"], spaces, max_cells=self.max_cells)
             sequence = self._publication_sequence + 1
-            revision = f"graph_v2_{self._graph_epoch}_{sequence}"
+            revision = f"graph_v3_{self._graph_epoch}_{sequence}"
             index = self._build(capture, spaces, geometry, graph_revision=revision)
             self._assert_capture(capture)
             self._geometry, self._geometry_key = geometry, geometry_key
@@ -107,6 +106,18 @@ class SceneGraphService:
         records = capture["memory_snapshot"].records
         return (binding_value(capture["binding"]), tuple(space.scene_space_id for space in capture["spaces"]),
                 *(records[kind] for kind in ("scene_space", "memory", "instance")))
+
+    @staticmethod
+    def _regions(capture):
+        active = (space for space in capture["spaces"]
+                  if same_scope(space.metadata.get("map_binding", {}), capture["binding"])
+                  and space.review_status.value not in ("stale", "rejected"))
+        return sorted(active, key=lambda space: space.scene_space_id)
+
+    def navigation_regions(self):
+        """按图中编号提供当前分区，按名导航无需构建物品、连接口或查询路线。"""
+        capture = self.memory.capture_scene_partition(segmenter=self._segmenter)
+        return self._regions(capture)
 
     @staticmethod
     def _within_deadline(valid_until):
@@ -148,14 +159,14 @@ class SceneGraphService:
                             "has_label": bool(space.primary_label),
                             "category": space.metadata.get("category"), "label_source": space.metadata.get("label_source"),
                             "candidate_labels": [candidate.model_dump(mode="json") for candidate in space.candidate_labels],
-                            "geometry_source": "current_free_cell_region", "navigation_state": "unchecked"})
+                            "geometry_source": "current_free_cell_region"})
         for ordinal, passage in enumerate(geometry.passages, 1):
             identifier = passage["node_id"]
             title = "单格接触" if passage["geometry_status"] == "single_cell_contact" else "连接口"
             nodes[identifier] = SceneGraphNode(node_id=identifier, kind="passage", name=f"{title} {ordinal}",
                                               position=passage["position"], properties={**passage, "display_code": f"P{ordinal}"})
             for region_id in passage["region_ids"]:
-                edge("access", region_id, identifier, {"source": "shared_free_cell_edges",
+                edge("boundary_contact", region_id, identifier, {"source": "shared_free_cell_edges",
                      "geometry_status": passage["geometry_status"], "navigation_state": "unchecked"})
 
         evidence_counts = defaultdict(int)
@@ -227,19 +238,13 @@ class SceneGraphService:
                     "observation_records_truncated": capture["entry_total"] > len(capture["entries"]),
                     "known_free_cells": geometry.known_free_cells, "assigned_free_cells": assigned_cells,
                     "geometry_connectivity_complete": assigned_cells == geometry.known_free_cells}
-        graph = SceneGraphSnapshot(schema_version=2, graph_epoch=self._graph_epoch,
+        graph = SceneGraphSnapshot(schema_version=3, graph_epoch=self._graph_epoch,
                                    map_binding=binding, graph_revision=graph_revision, nodes=ordered_nodes,
                                    edges=edges, coverage=coverage, limitations=_LIMITATIONS)
-        adjacency, neighbors = defaultdict(list), defaultdict(list)
+        adjacency = defaultdict(list)
         for relation in edges:
             adjacency[relation.source].append(relation)
             adjacency[relation.target].append(relation)
-        for passage in geometry.passages:
-            if passage["geometry_status"] == "single_cell_contact":
-                continue
-            a, b = passage["region_ids"]
-            neighbors[a].append((b, passage["node_id"]))
-            neighbors[b].append((a, passage["node_id"]))
         search = {node.node_id: " ".join([node.name, *node.aliases, str(node.properties.get("summary", "")),
                   str(node.properties.get("category", "")), str(node.properties.get("display_code", ""))]).casefold()
                   for node in ordered_nodes}
@@ -247,7 +252,23 @@ class SceneGraphService:
         for relation in edges:
             if relation.kind == "contains":
                 search[relation.source] += " " + search[relation.target]
-        return SceneGraphIndex(graph, geometry, nodes, adjacency, neighbors, search, capture.get("valid_until"))
+        return SceneGraphIndex(graph, geometry, nodes, adjacency, search, capture.get("valid_until"))
+
+    def _with_routes(self, capture, index):
+        routes, source, origin, current = plan_region_routes(self.memory, capture, index)
+        edges = list(index.snapshot.edges)
+        adjacency = defaultdict(list, {key: list(rows) for key, rows in index.adjacency.items()})
+        for (a, b), route in routes.items():
+            if route["reachable"]:
+                edge = SceneGraphEdge(edge_id=f"route_{a}_{b}", kind="planned_route", source=a, target=b,
+                    directed=True, evidence=route)
+                edges.append(edge)
+                adjacency[a].append(edge)
+                adjacency[b].append(edge)
+        checked = bool(routes) and all(route["navigation_checked"] for route in routes.values())
+        snapshot = index.snapshot.model_copy(update={"edges": edges, "navigation_checked": checked})
+        return replace(index, snapshot=snapshot, adjacency=adjacency, routes=routes, planning_source=source,
+                       route_origin=origin, current_region=current)
 
     @staticmethod
     def _check_revision(index, expected):
@@ -270,27 +291,32 @@ class SceneGraphService:
             return {"map_name": name, "summary": f"{name or '当前'}暂无可读的占据地图。",
                     "rooms": [], "current_room": None, "room_count": 0, "truncated": False}
         capture, index = self._capture()
+        index = self._with_routes(capture, index)
         nodes = index.nodes
         regions = [node for node in nodes.values() if node.kind == "region"]
         counts = defaultdict(Counter)
         for node in nodes.values():
             if node.kind == "object":
                 counts[node.properties["region_id"]][node.properties["label"]] += 1
-        pose = self.memory.geometry.pose()
-        current = None
-        if (pose and pose.frame_id == capture["binding"]["frame_id"] and state.can_navigate
-                and -1 <= (clock.source_now_ns() - pose.timestamp_ns) / 1e9 <= 2):
-            current = index.geometry.region_at({"x": pose.x, "y": pose.y, "z": pose.z})
+        current = index.current_region
         current_code = nodes[current].properties["display_code"] if current else None
         map_name = capture["library_name"]
         status = {"mapping": "建图中", "exploring": "探索中", "localized": "已定位",
                   "loaded": "已加载"}.get(state.phase.value, state.phase.value)
         lines = [f"地图 {map_name[:50]}（{status}），共 {len(regions)} 个区域、"
                  f"{index.snapshot.coverage['object_count']} 件物品。当前区域 {current_code or '未知'}。"]
+        origin = index.route_origin
+        if origin:
+            lines.append(f"规划起点 {nodes[origin].properties['display_code']}（{'当前机位' if current else '区域导航点'}）。")
         rooms = []
         for node in sorted(regions, key=lambda n: n.node_id != current):
             code = node.properties["display_code"]
-            exits = sorted({nodes[other].properties["display_code"] for other, _ in index.region_neighbors[node.node_id]})
+            route = index.routes.get((origin, node.node_id))
+            connections = [{"to": nodes[edge.target].properties["display_code"],
+                            "path_length_m": edge.evidence["path_length_m"]}
+                           for edge in index.adjacency[node.node_id] if edge.kind == "planned_route"
+                           and edge.source == node.node_id and edge.evidence["region_ids"] == [edge.source, edge.target]]
+            exits = [row["to"] for row in connections]
             objects = counts[node.node_id].most_common(4)
             area = node.properties["boundary"]["area_m2"]
             label = node.name[:28]
@@ -299,21 +325,31 @@ class SceneGraphService:
                 parts.append(f"约 {area:.0f} 平方米")
             if objects:
                 parts.append("物品 " + "、".join(f"{key[:24]}×{n}" for key, n in objects))
-            if exits:
-                parts.append("通往 " + "、".join(exits[:8]) + (" 等" if len(exits) > 8 else ""))
+            if route:
+                if route["reachable"]:
+                    via = "→".join(nodes[key].properties["display_code"] for key in route["region_ids"])
+                    arrival = "（可到区内）" if route["arrival"] == "region" else ""
+                    parts.append(f"{via} {route['path_length_m']:.2f} 米{arrival}")
+                else:
+                    parts.append(("不可达：" if route["navigation_checked"] else "未能规划：") + route["reason"][:70])
+            if connections and node.node_id == origin:
+                parts.append("通往 " + "、".join(f"{row['to']} {row['path_length_m']:.2f} 米" for row in connections[:8]))
             line = "　".join(parts)
             if sum(len(text) + 1 for text in lines) + len(line) > 675:
                 break
             lines.append(line)
             rooms.append({"id": node.record_id, "code": code, "name": label, "area_m2": area,
-                          "objects": dict(objects), "exits": exits[:8], "exit_count": len(exits)})
+                          "objects": dict(objects), "exits": exits[:8], "exit_count": len(exits),
+                          "connections": connections[:8], "route": ({k: v for k, v in route.items() if k != "path"}
+                                                                  if route else None)})
         if len(rooms) < len(regions):
             lines.append(f"另有 {len(regions) - len(rooms)} 个区域。")
         result = {"map_name": map_name, "summary": "\n".join(lines), "current_room": current_code,
                   "rooms": rooms, "room_count": len(regions), "truncated": len(rooms) < len(regions),
-                  "graph_revision": index.snapshot.graph_revision, "navigation_checked": False}
+                  "graph_revision": index.snapshot.graph_revision, "navigation_checked": index.snapshot.navigation_checked,
+                  "planning_source": index.planning_source, "route_origin_id": origin}
         if include_image:
-            result["artifact"] = self.image(expected_graph_revision=index.snapshot.graph_revision)["artifact"]
+            result["artifact"] = self._image(capture, index, node_id=None, width=1280)["artifact"]
         self._assert_capture(capture)
         return result
 
@@ -339,6 +375,7 @@ class SceneGraphService:
             raise GatewayError("未知节点类型。", error_code="invalid_params", http_status=422)
         capture, index = self._capture()
         self._check_revision(index, expected_graph_revision)
+        index = self._with_routes(capture, index)
         matched = [identifier for identifier, value in index.search_text.items() if query.casefold().strip() in value]
         if node_id:
             if node_id not in index.nodes:
@@ -361,7 +398,10 @@ class SceneGraphService:
                   "nodes": [self._public_node(index.nodes[identifier]) for identifier in matched[:limit]],
                   "edges": [edge.model_dump(mode="json") for edge in index.snapshot.edges if edge.source in chosen and edge.target in chosen],
                   "total_matches": len(matched), "limit": limit, "truncated": len(matched) > limit,
-                  "coverage": index.snapshot.coverage, "navigation_checked": False, "limitations": _LIMITATIONS}
+                  "coverage": index.snapshot.coverage, "navigation_checked": index.snapshot.navigation_checked,
+                  "planning_source": index.planning_source, "route_origin_id": index.route_origin,
+                  "unavailable_routes": [row for (a, b), row in index.routes.items()
+                                         if a in chosen and b in chosen and not row["reachable"]], "limitations": _LIMITATIONS}
         self._assert_capture(capture)
         return result
 
@@ -370,6 +410,7 @@ class SceneGraphService:
         self._check_revision(index, expected_graph_revision)
         if node_id not in index.nodes:
             raise GatewayError("当前关系图没有该节点。", error_code="scene_graph_node_not_found", http_status=404)
+        index = self._with_routes(capture, index)
         node = index.nodes[node_id]
         images = []
         for artifact_id in node.artifact_ids:
@@ -386,7 +427,8 @@ class SceneGraphService:
                 "edges": [edge.model_dump(mode="json") for edge in index.adjacency[node_id]],
                 "neighbors": [self._public_node(index.nodes[identifier]) for identifier in sorted({
                     edge.target if edge.source == node_id else edge.source for edge in index.adjacency[node_id]})],
-                "navigation_checked": False}
+                "navigation_checked": index.snapshot.navigation_checked, "planning_source": index.planning_source,
+                "unavailable_routes": [row for pair, row in index.routes.items() if node_id in pair and not row["reachable"]]}
 
     def route(self, *, from_node_id: str, to_node_id: str, expected_graph_revision: str):
         capture, index = self._capture()
@@ -405,42 +447,24 @@ class SceneGraphService:
             raise GatewayError("节点没有唯一的区域归属，请选择区域节点。", error_code="scene_graph_region_unknown", http_status=409)
 
         start, goal = region(from_node_id), region(to_node_id)
-        queue, previous = deque([start]), {start: None}
-        while queue and goal not in previous:
-            current = queue.popleft()
-            for neighbor, passage in sorted(index.region_neighbors[current]):
-                if neighbor not in previous:
-                    previous[neighbor] = (current, passage)
-                    queue.append(neighbor)
-        result = {**self._public_identity(index),
-                  "from_node_id": from_node_id, "to_node_id": to_node_id, "metric": "fewest_passages",
-                  "navigation_checked": False, "executable": False, "requires_navigation_validation": True,
-                  "coverage": index.snapshot.coverage, "limitations": _LIMITATIONS,
-                  "status": "candidate_route" if goal in previous else "no_known_route", "region_ids": [], "passages": []}
-        if goal in previous:
-            regions, passages = [goal], []
-            current = goal
-            while previous[current] is not None:
-                parent, passage_id = previous[current]
-                passage = index.nodes[passage_id]
-                entrances = {entry["region_id"]: entry["position"] for entry in passage.properties["entrances"]}
-                passages.append({"node_id": passage_id, "name": passage.name, "from_region_id": parent,
-                                 "to_region_id": current, "entry_position": entrances[parent],
-                                 "exit_position": entrances[current], "navigation_state": "unchecked"})
-                regions.append(parent)
-                current = parent
-            result.update({"region_ids": list(reversed(regions)), "passages": list(reversed(passages)),
-                           "passage_count": len(passages),
-                           "region_names": [index.nodes[identifier].name for identifier in reversed(regions)]})
+        plans, source, _, _ = plan_region_routes(self.memory, capture, index, (start, goal))
+        route = plans[start, goal]
+        status = "reachable" if route["reachable"] else ("unreachable" if route["navigation_checked"] else "unavailable")
+        result = {**self._public_identity(index), **route, "status": status, "planning_source": source,
+                  "from_node_id": from_node_id, "to_node_id": to_node_id, "metric": "path_length_m",
+                  "region_names": [index.nodes[identifier].name for identifier in route["region_ids"]]}
         self._assert_capture(capture)
         return result
 
     def image(self, *, node_id: Optional[str] = None, expected_graph_revision: Optional[str] = None, width: int = 1280):
-        from services.memory.semantic_map.scene_graph_image import render_scene_graph_image
         capture, index = self._capture()
         self._check_revision(index, expected_graph_revision)
         if node_id and node_id not in index.nodes:
             raise GatewayError("当前关系图没有该节点。", error_code="scene_graph_node_not_found", http_status=404)
+        return self._image(capture, self._with_routes(capture, index), node_id=node_id, width=width)
+
+    def _image(self, capture, index, *, node_id, width):
+        from services.memory.semantic_map.scene_graph_image import render_scene_graph_image
         rendered = render_scene_graph_image(index, capture["grid"], node_id=node_id, width=width)
         self._assert_capture(capture)
         from contracts.naming import build_artifact_id
@@ -449,6 +473,8 @@ class SceneGraphService:
         if artifact is None:
             raise GatewayError("记忆库已切换，关系图图片未保存。", error_code="memory_library_changed", http_status=409)
         artifact = artifact.model_copy(update={"metadata": {**artifact.metadata, "source": "semantic_scene_graph",
-            **self._public_identity(index), "node_id": node_id, **rendered}})
+            **self._public_identity(index), "node_id": node_id, "planning_source": index.planning_source,
+            "navigation_checked": index.snapshot.navigation_checked, **rendered}})
         return {**self._public_identity(index), "artifact": artifact.model_dump(mode="json"), **rendered,
-                "navigation_checked": False, "image_is_new_observation": False}
+                "planning_source": index.planning_source, "navigation_checked": index.snapshot.navigation_checked,
+                "image_is_new_observation": False}

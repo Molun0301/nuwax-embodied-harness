@@ -728,9 +728,14 @@ impl SurfaceFollower {
             None
         };
         self.submit_map();
+        // 停稳后跟踪器仍可能输出趋近零的制动命令。沿用实测停稳门槛，受阻分支会发送明确的零速。
+        let stopped_command = checked.command == [0.; 3]
+            || (state.stopped()
+                && checked.command[0].hypot(checked.command[1]) < nuwax_nav_scan_native::STOPPED_LINEAR_MPS
+                && checked.command[2].abs() < nuwax_nav_scan_native::STOPPED_YAW_RPS);
         if self.terminal_phase == TerminalPhase::Travel
             && (checked.no_candidate() || curve_rejected)
-            && checked.command == [0.; 3]
+            && stopped_command
             && self.map.as_ref().is_some_and(|source| source.same_body_query_view(&map.source))
         {
             let route = crate::sampling_controller::Route::new(self.reference.as_ref().clone());

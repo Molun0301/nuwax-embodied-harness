@@ -30,6 +30,10 @@ ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8",
        "DEBIAN_FRONTEND": "noninteractive"}
 
 # 配方使用稳定逻辑名称，由本机适配为发行版包名；没有映射时明确失败。
+_APT_ALIASES = {
+    "libglib2.0-0": "libglib2.0-0t64",
+    "libturbojpeg0": "libturbojpeg",
+}
 _COMMON_RPM = {
     "libturbojpeg0": ("turbojpeg",),
     "python3-venv": ("python3",), "python3-dev": ("python3-devel",),
@@ -132,8 +136,8 @@ def dependency_plan(payload):
             command = ["apk", "info", "-e", "--", package]
         result = run(command, check=False, timeout=30)
         installed = not result.returncode and (manager != "apt-get" or result.stdout.strip() == "install ok installed")
-        if manager == "apt-get" and package == "libglib2.0-0" and not installed:
-            alias = "libglib2.0-0t64"
+        alias = _APT_ALIASES.get(package) if manager == "apt-get" else None
+        if alias and not installed:
             checked = run(["dpkg-query", "-W", "-f=${Status}", "--", alias], check=False, timeout=30)
             alias_installed = not checked.returncode and checked.stdout.strip() == "install ok installed"
             available = alias_installed or "Package: " + alias in run(["apt-cache", "show", "--", alias], check=False, timeout=30).stdout
@@ -152,7 +156,7 @@ def install_dependencies(payload):
     if missing:
         if manager == "apt-get":
             refresh = run([manager, "update"], check=False)
-            # 空镜像可能尚无包索引；刷新后重新解析t64等实际包名。
+            # 空镜像可能尚无包索引；刷新后重新解析发行版包名。
             missing = dependency_plan(payload)["missing"]
             if not missing:
                 return {"installed": [], "message": "系统依赖检查完成"}

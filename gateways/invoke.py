@@ -59,9 +59,10 @@ def invoke(platform, name: str, args: Mapping[str, Any], caller: str) -> dict:
     cap, arguments = _prepare(platform, name, args)
     if cap.kind == "task":
         return {"task": asdict(platform.tasks.submit(cap, arguments, caller))}
-    if cap.motion:
-        platform.tasks.take_over_motion()
+    action = platform.tasks.admit_motion_action() if cap.motion else None
     platform.ensure(cap.needs, arguments.get("timeout_sec", cap.timeout_sec))
+    if action is not None:
+        arguments["motion_generation"] = platform.tasks.begin_motion_action(action)
     if iscoroutinefunction(cap.handler):
         return asyncio.run(cap.handler(platform, arguments))
     return cap.handler(platform, arguments)
@@ -69,6 +70,12 @@ def invoke(platform, name: str, args: Mapping[str, Any], caller: str) -> dict:
 
 def stop_all_motion(platform, reason: str) -> dict:
     result = {}
+    publish_cancel = None
+    try:
+        publish_cancel = platform.tasks.prepare_motion_stop(reason)
+        result["task"] = "ok"
+    except Exception as error:
+        result["task"] = str(error)
     try:
         platform.motion.stop(reason)
         result["guard"] = "ok"
@@ -76,11 +83,11 @@ def stop_all_motion(platform, reason: str) -> dict:
         result["guard"] = "守卫未运行" if error.code.value == "unavailable" else error.message
     except Exception as error:
         result["guard"] = str(error)
-    try:
-        platform.tasks.take_over_motion(reason)
-        result["task"] = "ok"
-    except Exception as error:
-        result["task"] = str(error)
+    if publish_cancel is not None:
+        try:
+            publish_cancel()
+        except Exception as error:
+            result["task"] = str(error)
     failures = []
     try:
         if components.status().get("geometry", {}).get("state") == "running":

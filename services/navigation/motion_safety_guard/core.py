@@ -148,9 +148,11 @@ class MotionGuardCore:
             return pb.StopResponse(generation=generation, lease_revoked=revoked)
 
     def _sport(self, request) -> pb.SportResponse:
+        generation = request.generation
         with self._state_lock:
+            if generation != self._generation:
+                raise GuardFailure(pb.ERROR_CODE_STALE_GENERATION, "机体动作已被更新的命令停止")
             self._revoke()
-            generation = self._advance()
             self._zero()
         with self._execution_lock:
             with self._state_lock:

@@ -30,18 +30,18 @@ def relative_move(platform, ctx, args):
 
 @rpc_errors
 def sport(platform, args):
-    generation = platform.motion.sport(action=args["action"], enabled=args.get("params", {}).get("flag", True))
+    generation = platform.motion.sport(generation=args["motion_generation"], action=args["action"], enabled=args.get("params", {}).get("flag", True))
     return {"action": args["action"], "generation": generation}
 
 
 @rpc_errors
 def body_pose(platform, args):
-    return {"generation": platform.motion.sport(body_pose=(args.get("roll", 0), args.get("pitch", 0), args.get("yaw", 0)))}
+    return {"generation": platform.motion.sport(generation=args["motion_generation"], body_pose=(args.get("roll", 0), args.get("pitch", 0), args.get("yaw", 0)))}
 
 
 @rpc_errors
 def control_mode(platform, args):
-    generation = platform.motion.sport(control_mode=args["mode"])
+    generation = platform.motion.sport(generation=args["motion_generation"], control_mode=args["mode"])
     return {"mode": args["mode"], "generation": generation}
 
 

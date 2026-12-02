@@ -18,7 +18,7 @@ class LibraryWriter:
         self.maps_root = Path(maps_root)
         self.default_root = Path(default_root)
         self.store = None
-        self.expected_rename = None
+        self.expected_renames = {}
         self.last_map_name = None
         self.requested_library = object()
         self.error = None
@@ -64,14 +64,11 @@ class LibraryWriter:
         if self.requested_library == name:
             return False
         self.requested_library = name
-        old = self.store.name if self.store is not None else None
+        expected = self.expected_renames.get(name)
         try:
-            if self.expected_rename == (old, name):
-                try:
-                    self.rename(old, name)
-                finally:
-                    self.expected_rename = None
-            else:
+            if expected is not None:
+                self.finish_rename(expected[0], name, expected[1], notify=False)
+            if self.store is None or self.store.name != name:
                 if self.store is not None:
                     self.store.close()
                     self.store = None
@@ -83,7 +80,7 @@ class LibraryWriter:
                 self._opened(self.store)
             return True
         except Exception as error:
-            self.error = {'operation': 'rename' if self.store is not None and self.store.name == old else 'open',
+            self.error = {'operation': 'rename' if expected is not None and expected[1].exception() is not None else 'open',
                           'library_name': name, 'reason': str(error)}
             raise
 
@@ -122,10 +119,29 @@ class LibraryWriter:
             raise
 
     def expect_rename(self, old, new):
-        self.expected_rename = (old, new)
+        completion = Future()
+        self.expected_renames[new] = (old, completion)
+        return completion
 
-    def clear_expected_rename(self):
-        self.expected_rename = None
+    def clear_expected_rename(self, new):
+        self.expected_renames.pop(new, None)
+
+    def finish_rename(self, old, new, completion, *, notify=True):
+        if not completion.done():
+            self.clear_expected_rename(new)
+            try:
+                current = self.store is not None and self.store.name == old
+                self.rename(old, new)
+                if current:
+                    self.requested_library = new
+                    self.error = None
+                    if notify and self._opened is not None:
+                        self._opened(self.store)
+            except Exception as error:
+                completion.set_exception(error)
+            else:
+                completion.set_result(None)
+        completion.result()
 
     def _run(self):
         while True:

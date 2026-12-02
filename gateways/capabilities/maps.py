@@ -65,18 +65,20 @@ def save_map(platform, ctx, args):
     ctx.progress(0.1, "saving", f"正在保存地图 {name}")
     migrating = bool(source_name and name != source_name and not (source is not None and source.saved))
     if migrating:
-        platform.memory.expect_rename(source_name, name)
+        migration = platform.memory.expect_rename(source_name, name)
     try:
         ctx.check()
         # 发出保存后完成全部收尾，不把任务取消或期限传给这段提交过程。
         saved = platform.geometry.save_map(name)
     except BaseException:
         if migrating:
-            platform.memory.clear_expected_rename()
+            platform.memory.clear_expected_rename(name)
         raise
     renamed = bool(source_name and source_name != saved.map_name)
     if renamed:
         platform.maps.write_forbidden_zones(saved.map_name, zones)
+    if migrating:
+        platform.memory.finish_rename(source_name, saved.map_name, migration)
     now = datetime.now(timezone.utc).isoformat()
     meta.update(display_name=saved.map_name if renamed else meta.get("display_name", saved.map_name),
                 created_at=now if renamed else meta.get("created_at", now), updated_at=now)
@@ -86,7 +88,6 @@ def save_map(platform, ctx, args):
         meta["georeference"] = {**meta["georeference"], "map_name": saved.map_name}
     platform.maps.write_meta(saved.map_name, meta)
     if migrating:
-        platform.memory.wait_for_library(saved.map_name)
         platform.maps.delete(source_name)
     return asdict(saved)
 

@@ -37,8 +37,8 @@ class Platform:
         self.robot.start()
         self.robot_state.start()
         self.streams.start()
-        if self.config.scene_mapping.enabled and self.config.scene_mapping.auto_start:
-            self.scene_mapping.start()
+        if self.config.scene_mapping.enabled:
+            self.scene_mapping.start(name_regions=self.config.scene_mapping.auto_start)
 
     def stop(self) -> None:
         operations = [self.tasks.shutdown, self.streams.stop, self.input_bridge.stop,

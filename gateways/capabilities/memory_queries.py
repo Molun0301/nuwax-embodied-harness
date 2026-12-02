@@ -12,6 +12,13 @@ from services.memory.presence import item_presence
 from services.memory.object_relations import attach_item_relations
 
 
+KEYFRAME_RECALL_GUIDANCE = (
+    "如果物品以前可能出现在当前地图保存的照片里，可显式调用 recall_keyframes。"
+    "默认逐张检查最多 24 帧，任务限时 120 秒。每帧运行一次机器人端开放词汇检测，"
+    "耗时随设备和帧数变化。可用 room 或 max_frames 缩小范围。"
+)
+
+
 KINDS = {
     "object": (MemoryRecordKind.OBJECT_INSTANCE, MemoryRecordKind.OBSERVATION_EVENT),
     "place": (MemoryRecordKind.TAGGED_LOCATION,),
@@ -133,7 +140,12 @@ def search_memory(platform, args):
     items = [present_match(memory, match, rooms, navigation_frame, snapshot) for match in result.matches]
     attach_item_relations(snapshot, items)
     images = first_photo(memory, library, (item["photo_id"] for item in items if item["photo_id"]))
-    return {"map_name": library, "items": items, "images": images}
+    response = {"map_name": library, "items": items, "images": images}
+    if not items:
+        response["message"] = "当前记忆查询没有命中。"
+        if args.get("kind") in (None, "object"):
+            response["message"] += KEYFRAME_RECALL_GUIDANCE
+    return response
 
 
 def get_memory_item(platform, args):
@@ -164,7 +176,8 @@ QUERY_TOOLS = [
     Capability("get_map_overview", "概括当前地图、机器人所在区域和主要物品，列出全局规划确认的连接、路长或不可达原因。",
         schema({"include_image": {"type": "boolean", "description": "是否附同编号地图图片。默认只返回短文本和区域表。"}}),
         "query", lambda p, a: p.scene_mapping.graph.overview(**a)),
-    Capability("search_memory", "在当前地图按名称、别名或描述查物品、地点、场景和区域。物品给出存在状态、支撑和邻近关系。可用 approach_pose 前往检查，未命中可用 recall_keyframes 回查照片。",
+    Capability("search_memory", "在当前地图按名称、别名或描述查物品、地点、场景和区域。物品给出存在状态、支撑和邻近关系。"
+        "可用 approach_pose 前往检查。物品未命中时返回何时值得显式回查及其开销。",
         schema({"query": {"type": "string", "pattern": r"\S", "description": "要找的名称或描述。"},
                 "kind": {"type": "string", "enum": list(KINDS), "description": "object 物品及观察、place 命名地点、scene 场景、room 区域；省略时混合检索。"},
                 "room": {"type": "string", "description": "限于该区域的名称、编号或标识。省略时不限区域。"},

@@ -164,13 +164,14 @@ export function mountSemantic(root, ctx) {
     if (!service) return '';
     if (service.enabled === false) return '自动识别未启用，可在设置“记忆与语义”中启用';
     if (service.running) return '持续识别中，' + (service.auto_apply ? '达标名称自动采用' : '名称保留为候选');
+    if (service.partitioning) return '自动划分区域中';
     return service.busy ? '正在识别' : '持续识别已停止';
   }
   function renderRecog() {
     const list = regions.active, named = list.filter(r => r.primary_label).length;
     recogSub.textContent = `已命名 ${named} 个，未命名 ${list.length - named} 个` + (regionServiceText() ? '；' + regionServiceText() : '');
     const service = regions.service;
-    runningBox.checked = Boolean(service?.running || service?.busy);
+    runningBox.checked = Boolean(service?.running || (service?.busy && !service?.partitioning));
     runningBox.disabled = state.busy || service?.enabled === false;
     refreshBtn.disabled = state.busy || Boolean(state.task) || service?.enabled === false;
     applyBox.disabled = state.busy || Boolean(state.task);

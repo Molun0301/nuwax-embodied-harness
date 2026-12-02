@@ -1693,8 +1693,8 @@ category = "语义地图"
 [semantic_map.NUWAX_SCENE_MAPPING_AUTO_START]
 type = "boolean"
 default = false
-description = "网关启动后自动开始后台语义处理。需同时开启语义地图。"
-title = "语义处理自动启动"
+description = "网关启动后除区域划分外，也自动开始用模型识别区域用途。需同时开启语义地图。"
+title = "模型命名自动启动"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",
 ]
@@ -1768,8 +1768,8 @@ advanced = true
 
 [semantic_map.NUWAX_SCENE_MAPPING_ENABLED]
 type = "boolean"
-default = false
-description = "开启语义地图（区域划分与命名）。保存设置不会启动模型服务。"
+default = true
+description = "开启语义地图。按占据栅格自动划分区域，可另行启用模型命名。"
 title = "语义地图"
 consumers = [
     "core/settings.py:_load_scene_mapping_config",

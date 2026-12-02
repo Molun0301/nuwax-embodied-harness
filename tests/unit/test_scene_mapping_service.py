@@ -613,3 +613,107 @@ def test_recall_persists_historical_evidence_and_uses_only_matching_cloud(setup,
         assert not setup.memory.records("instance")
     finally:
         service.close()
+
+
+def test_empty_object_search_explains_explicit_recall_cost(setup):
+    from gateways.capabilities.keyframes import KEYFRAME_RECALL
+    from gateways.capabilities.memory_queries import search_memory
+
+    runtime = SimpleNamespace(memory=setup.memory, geometry_state=setup.view, scene_mapping=setup.service)
+    for kind in ({}, {"kind": "object"}, {"kind": "room"}):
+        response = search_memory(runtime, {"query": "refrigerator", **kind})
+        assert response["items"] == []
+        if kind.get("kind") == "room":
+            assert response["message"] == "当前记忆查询没有命中。"
+        else:
+            assert all(word in response["message"] for word in ("显式调用 recall_keyframes", "24 帧", "120 秒", "每帧运行"))
+    assert all(word in KEYFRAME_RECALL.description for word in ("24 帧", "120 秒", "机器人端", "max_frames"))
+    assert setup.memory.records("observation") == ()
+
+
+def test_default_first_map_has_overview_and_navigable_region(tmp_path, platform_factory, geometry_service, monkeypatch):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from gateways.mcp.protocol import build_mcp_router
+    from services.geometry.proto_gen import geometry_runtime_pb2 as pb
+    from tests.conftest import isolated_platform_config
+
+    def reject_model(_config):
+        pytest.fail("默认区域分割不应构造模型后端")
+
+    config = isolated_platform_config(tmp_path / "first-map")
+    assert config.scene_mapping.enabled and not config.scene_mapping.auto_start
+    assert config.scene_mapping.interval_sec == 10
+    server = geometry_service.server
+    config.geometry.external.port = int(server.target.rsplit(":", 1)[1])
+    monkeypatch.setattr("gateways.platform.GeometryStateView", lambda *_: geometry_service.state)
+    monkeypatch.setattr("gateways.platform.components.ensure", lambda *_: None)
+    monkeypatch.setattr(SceneMappingService, "_build_backend", staticmethod(reject_model))
+    platform = platform_factory(config=config, start=True)
+    monkeypatch.setattr(platform.motion, "begin", lambda: 7)
+    assert platform.scene_mapping.status()["partitioning"]
+
+    def wait_until(predicate, timeout):
+        deadline = time.monotonic() + timeout
+        while not predicate():
+            assert time.monotonic() < deadline, platform.scene_mapping.status()
+            time.sleep(.01)
+
+    with server.lock:
+        server.state.phase = pb.SESSION_PHASE_MAPPING
+        server.state.map_name = "首张地图"
+        server.state.pose.CopyFrom(pb.Pose(frame_id="map", timestamp_ns=time.time_ns(),
+            position=pb.Vec3(x=2., y=2.), orientation=pb.Quat(w=1.)))
+    server.publish()
+    wait_until(lambda: platform.memory.current_library == "首张地图" and bool(server.subscribers["map"]), 3)
+    cells = np.full((60, 60), 100, dtype=np.int8)
+    cells[5:55, 5:55] = 0
+    data = cells.tobytes()
+    server.publish_map(pb.MapUpdate(map_name="首张地图", data=data, raw_data=data,
+        meta=pb.OccupancyGridMeta(width=60, height=60, resolution=.1, frame_id="map", timestamp_ns=time.time_ns())))
+    wait_until(lambda: bool(platform.memory.records("scene_space")), config.scene_mapping.interval_sec + 3)
+
+    app = FastAPI()
+    app.include_router(build_mcp_router(platform))
+    with TestClient(app) as client:
+        def call(name, arguments):
+            reply = client.post("/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}}).json()["result"]
+            assert not reply["isError"], reply
+            return reply["structuredContent"]
+
+        overview = call("get_map_overview", {})
+        room, = overview["rooms"]
+        assert room["code"] == "R1" and room["area_m2"] == pytest.approx(25.)
+        assert "R1" in overview["summary"]
+        saved, = platform.memory.records("scene_space")
+        assert saved.scene_space_id == room["id"] and not saved.primary_label
+        assert platform.scene_mapping.status()["last_error"] is None
+        task = call("call_extended_tool", {"name": "navigate_to_named_location",
+            "arguments": {"target_name": room["id"], "timeout_sec": 5}})["task"]
+        finished = call("wait_task", {"task_id": task["task_id"], "timeout_sec": 5})["task"]
+        assert finished["state"] == "succeeded", finished
+        assert finished["result"]["verification"] == {"verified": True, "method": "inside_region"}
+        goal, = server.goals
+        assert goal["map_name"] == "首张地图"
+
+
+def test_partitioning_worker_can_start_model_naming(setup):
+    service = setup.service
+    remember(setup, 2)
+    remember(setup, 3)
+    service.config.interval_sec = .1
+    try:
+        assert service.start(name_regions=False)["partitioning"]
+        deadline = time.monotonic() + 3
+        while service.status()["cycles"] == 0:
+            assert time.monotonic() < deadline, service.status()
+            time.sleep(.01)
+        assert setup.backend.last_request is None
+        called = threading.Event()
+        setup.backend.hook = called.set
+        status = service.start()
+        assert status["running"] and not status["partitioning"]
+        assert called.wait(3)
+    finally:
+        service.stop()

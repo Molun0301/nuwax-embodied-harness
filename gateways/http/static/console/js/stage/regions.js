@@ -97,7 +97,7 @@ export function createRegions({ api, stream, binding, mode, requestDraw }) {
   // 语义后台运行时每 10 秒重读一次；页面在后台时延后。
   function scheduleStatus() {
     clearTimeout(state.statusTimer);
-    if (interested() && (state.service?.running || state.service?.busy)) {
+    if (interested() && (state.service?.running || state.service?.partitioning || state.service?.busy)) {
       state.statusTimer = setTimeout(() => { if (document.visibilityState !== 'hidden') load(); else scheduleStatus(); }, 10000);
     }
   }

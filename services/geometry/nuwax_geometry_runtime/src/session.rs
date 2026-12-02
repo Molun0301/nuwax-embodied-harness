@@ -989,15 +989,28 @@ impl Session {
         if reply.is_closed() {
             return;
         }
+        let previous = self.state.navigation.as_ref()
+            .filter(|current| !current.exploration_child && !terminal(current.status))
+            .map(|current| current.goal_id.clone());
         let result = self.goal(goal).await;
-        match reply.send(result) {
-            Ok(()) => self.refresh_navigation_input(),
+        let accepted = result.is_ok();
+        let stop_previous = match reply.send(result) {
+            Ok(()) if accepted => !self.refresh_navigation_input(),
             Err(Ok(accepted)) => {
                 if let Err(error) = self.cancel(&accepted.goal_id, GoalStatus::Cancelled).await {
                     tracing::warn!(%error, "取消未应答的导航目标失败");
                 }
+                true
             }
-            Err(Err(_)) => {}
+            _ => false,
+        };
+        // 新目标仍由导航桥等待输入，按旧目标号结束尚可能在执行的路线。
+        if stop_previous {
+            if let Some(previous) = previous {
+                if let Err(error) = self.nav.cancel(&previous).await {
+                    tracing::warn!(%error, "取消等待接管的旧导航目标失败");
+                }
+            }
         }
         self.publish();
     }
@@ -1190,18 +1203,21 @@ impl Session {
             goal.message = reason;
         }
     }
-    fn refresh_navigation_input(&mut self) {
+    fn refresh_navigation_input(&mut self) -> bool {
         if self.phase() == SessionPhase::Fault {
-            return;
+            return false;
         }
         let Some(route) = self.route.borrow().clone() else {
-            return;
+            return false;
         };
         let refreshed = route.mapper.forbidden_status();
-        self.nav.set_input_ready(self.navigation_input_status(&route.mapper, route.accept_frames, refreshed.clone()));
+        let readiness = self.navigation_input_status(&route.mapper, route.accept_frames, refreshed.clone());
+        let ready = readiness.is_ok();
+        self.nav.set_input_ready(readiness);
         if let Err(reason) = refreshed {
             self.navigation_input_error(reason);
         }
+        ready
     }
     fn navigation_input_status(&self, mapper: &Mapper, accept_frames: bool, forbidden: Result<(), String>) -> Result<(), String> {
         let mut missing = Vec::new();

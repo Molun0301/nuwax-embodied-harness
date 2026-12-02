@@ -218,6 +218,9 @@ class Supervisor:
                     item.state, item.error = "running", None
                     return {"ok": True}
                 if time.monotonic() >= deadline:
+                    await self.stop_component(item)
+                    if isinstance(item.ready, Path):
+                        item.ready.unlink(missing_ok=True)
                     raise TimeoutError("等待就绪超时（%s秒）" % READY_TIMEOUT)
                 await asyncio.sleep(0.05)
             raise RuntimeError("业务正在停止" if self.stopping.is_set() else "进程退出，退出码 %s" % item.process.returncode)
@@ -290,22 +293,29 @@ class Supervisor:
             except ConnectionError:
                 pass
 
+    async def stop_component(self, item):
+        process = item.process
+        if process is None:
+            return
+        if process.returncode is None:
+            try:
+                process.terminate()
+                await asyncio.wait_for(process.wait(), STOP_TIMEOUT)
+            except asyncio.TimeoutError:
+                process.kill()
+                await process.wait()
+            except ProcessLookupError:
+                await process.wait()
+        await item.output_task
+
     async def stop(self):
         self.stopping.set()
         # 先结束在途创建，保证关闭顺序开始后不会再出现新子进程。
         await asyncio.gather(*(item.task for item in self.components.values() if item.task), return_exceptions=True)
         for name in STOP_ORDER:
             item = self.components.get(name)
-            if item is None or item.process is None or item.process.returncode is not None:
-                continue
-            try:
-                item.process.terminate()
-                await asyncio.wait_for(item.process.wait(), STOP_TIMEOUT)
-            except asyncio.TimeoutError:
-                item.process.kill()
-                await item.process.wait()
-            except ProcessLookupError:
-                pass
+            if item is not None:
+                await self.stop_component(item)
         await asyncio.gather(*self.background, return_exceptions=True)
 
     async def run(self):
